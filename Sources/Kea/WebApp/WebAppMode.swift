@@ -392,9 +392,18 @@ enum WebAppInfo {
 struct WebAppRoot: View {
     let page: WebAppPage
 
+    /// How light a colour looks, 0 (black) to 1 (white). Unknown colours count as white.
+    static func brightness(of colour: NSColor) -> CGFloat {
+        guard let rgb = colour.usingColorSpace(.sRGB) else { return 1 }
+        let red: CGFloat = 0.2126 * rgb.redComponent
+        let green: CGFloat = 0.7152 * rgb.greenComponent
+        let blue: CGFloat = 0.0722 * rgb.blueComponent
+        return red + green + blue
+    }
+
     var body: some View {
         let colour = page.barColor ?? NSColor.windowBackgroundColor
-        let dark = (colour.usingColorSpace(.sRGB).map { 0.2126 * $0.redComponent + 0.7152 * $0.greenComponent + 0.0722 * $0.blueComponent } ?? 1) < 0.55
+        let dark = Self.brightness(of: colour) < 0.55
         let ink: Color = dark ? .white : .black
         VStack(spacing: 0) {
             HStack(spacing: 4) {
