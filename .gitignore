@@ -6,3 +6,12 @@ build/
 DerivedData/
 *.xcuserstate
 xcuserdata/
+
+# Signing keys and certificates never go in the repo.
+*.p12
+*.p8
+*.cer
+*.pem
+*.key
+*.mobileprovision
+*.provisionprofile

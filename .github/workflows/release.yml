@@ -139,6 +139,11 @@ jobs:
           fi
           NOTARY_KEY_ID=$(printf '%s' "$NOTARY_KEY_ID" | tr -d '[:space:]')
           NOTARY_ISSUER=$(printf '%s' "$NOTARY_ISSUER" | tr -d '[:space:]')
+          if [ -z "$NOTARY_KEY_ID" ]; then echo "::error::APPLE_NOTARY_KEY_ID is empty."; exit 1; fi
+          if ! printf '%s' "$NOTARY_ISSUER" | grep -Eqi '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'; then
+            echo "::error::APPLE_NOTARY_ISSUER is empty or not an Issuer ID (it looks like 69a6de8e-xxxx-xxxx-xxxx-xxxxxxxxxxxx). Copy it from App Store Connect › Users and Access › Integrations › App Store Connect API."
+            exit 1
+          fi
           key="$RUNNER_TEMP/notary.p8"
           printf '%s\n' "$NOTARY_KEY" > "$key"
           ditto -c -k --keepParent build/Kea.app "$RUNNER_TEMP/notarize.zip"
