@@ -25,6 +25,16 @@ enum DebugTools {
             Task { @MainActor in DebugState.authorized = String(await app.agents.authorize(agent: value, evenIfOff: true)) }
             try? await Task.sleep(for: .milliseconds(300))
             return ToolOutput("card=\(app.agents.approval?.title ?? "none") remember=\(app.agents.approval?.canRemember ?? false)")
+        case "update_check":  // a background check, as the timer does (no windows)
+            await Updater.shared.check(manual: false)
+            return ToolOutput("phase=\(Updater.shared.phase) version=\(AppInfo.version)")
+        case "update_state":
+            return ToolOutput("phase=\(Updater.shared.phase) version=\(AppInfo.version) enabled=\(Updater.shared.enabled) auto=\(app.settings.autoUpdate)")
+        case "update_verify":  // checks the app at path `value` the way a download is checked
+            do { try Updater.verify(URL(fileURLWithPath: value), version: Bundle(url: URL(fileURLWithPath: value))?.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "") ; return ToolOutput("accepted") }
+            catch { return ToolOutput("refused: \(error.localizedDescription)") }
+        case "update_restart": Updater.shared.restartToUpdate()
+        case "quit": NSApp.terminate(nil)
         case "authorized":
             return ToolOutput("result=\(DebugState.authorized) always=\(app.settings.alwaysAllowedAgents)")
         case "user_input": if let tab = app.browser.tab { app.browser.userInputInPage(tab) }
@@ -144,9 +154,16 @@ enum DebugTools {
             return ToolOutput("page has: \(got)")
         case "external":
             // What Kea does with a link to another app; asks are noted, never shown, in test runs.
-            guard let tab = app.browser.tab, let url = URL(string: value) else { return ToolOutput("No tab") }
+            guard let tab = app.browser.tab else { return ToolOutput("No tab") }
+            // "url|frame-host" acts as if the link was in an embedded frame from that host.
             ExternalLinks.lastAsked = ""
-            ExternalLinks.open(url, from: tab)
+            let parts = value.split(separator: "|", maxSplits: 1).map(String.init)
+            guard let link = URL(string: parts[0]) else { return ToolOutput("Bad link") }
+            if parts.count == 2 {
+                ExternalLinks.open(link, from: tab, origin: .init(scheme: "https", host: parts[1], port: 443), mainFrame: false)
+            } else {
+                ExternalLinks.open(link, from: tab)
+            }
             return ToolOutput("asked=\(ExternalLinks.lastAsked)")
         case "tab_rename":
             // "start" opens the name field on the current tab in the sidebar; "clear" goes back to the page title;
@@ -414,6 +431,10 @@ enum DebugTools {
         case "clip": await app.clips.clipSelection(in: app.browser.tab)
         case "find": app.browser.findOpen = true
         case "settings": (NSApp.delegate as? AppDelegate)?.showSettings(pane: value.isEmpty ? nil : value)
+        case "settings_behind":  // "pane" or "pane|scroll y"
+            let parts = value.split(separator: "|").map(String.init)
+            (NSApp.delegate as? AppDelegate)?.showSettingsBehind(pane: parts.first.flatMap { $0.isEmpty ? nil : $0 },
+                                                                 scrolledTo: parts.count > 1 ? Double(parts[1]).map { CGFloat($0) } : nil)
         case "new_desk": app.browser.switchDesk(app.addDesk(name: value.isEmpty ? "Work" : value, symbol: "briefcase")); app.browser.newTab()
         case "close_tab": app.browser.closeCurrentTab()
         case "desk":

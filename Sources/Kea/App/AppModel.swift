@@ -7,7 +7,8 @@ import SwiftUI
 
 enum AppInfo {
     static let name = "Kea"
-    static let version = "0.1.0"
+    /// From Info.plist, which the release build stamps with the tag's version.
+    static let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "0.1.0"
     static let bundleID = "app.kea.desktop"
 }
 
@@ -40,6 +41,10 @@ struct AppSettings: Codable, Equatable {
     var knownAgents: [String] = []
     /// Outside agents you chose Always Allow for: Kea does not ask when they connect.
     var alwaysAllowedAgents: [String] = []
+    /// New versions download by themselves and go in place when Kea quits.
+    var autoUpdate = true
+    /// When Kea last asked GitHub for a new version (seconds since 1970). 0: never.
+    var lastUpdateCheck: Double = 0
     var installedSamples = false
     var removedWordCount = false
     /// In the default look, the whole window takes the colours of the open site.
@@ -107,6 +112,8 @@ struct AppSettings: Codable, Equatable {
         agentDesks = try c.decodeIfPresent([String: String].self, forKey: .agentDesks) ?? [:]
         knownAgents = try c.decodeIfPresent([String].self, forKey: .knownAgents) ?? []
         alwaysAllowedAgents = try c.decodeIfPresent([String].self, forKey: .alwaysAllowedAgents) ?? []
+        autoUpdate = try c.decodeIfPresent(Bool.self, forKey: .autoUpdate) ?? true
+        lastUpdateCheck = try c.decodeIfPresent(Double.self, forKey: .lastUpdateCheck) ?? 0
         installedSamples = try c.decodeIfPresent(Bool.self, forKey: .installedSamples) ?? false
         removedWordCount = try c.decodeIfPresent(Bool.self, forKey: .removedWordCount) ?? false
         pageAccess = try c.decodeIfPresent([String: String].self, forKey: .pageAccess) ?? [:]

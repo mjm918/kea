@@ -571,7 +571,11 @@ extension WebTab: WKNavigationDelegate, WKUIDelegate, WKDownloadDelegate {
         }
         // mailto:, tel: and app links go to the app that handles them, but only after a real click, and
         // most ask first. kea:// links run routines and switch desks: web pages may not use them.
-        if action.navigationType == .linkActivated, scheme != "kea" { ExternalLinks.open(url, from: self) }
+        if action.navigationType == .linkActivated, scheme != "kea" {
+            let origin = action.sourceFrame.securityOrigin
+            ExternalLinks.open(url, from: self, origin: ExternalLinks.Origin(scheme: origin.protocol, host: origin.host, port: origin.port),
+                               mainFrame: action.sourceFrame.isMainFrame)
+        }
         return .cancel
     }
 

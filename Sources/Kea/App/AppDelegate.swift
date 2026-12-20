@@ -39,6 +39,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         rebuildCommandsMenu()
         makeWindow()
         launched = true
+        Updater.shared.start()
         // Addresses given on the command line open too: Kea https://example.com
         let typed = CommandLine.arguments.dropFirst().compactMap { arg in
             arg.hasPrefix("http://") || arg.hasPrefix("https://") ? URL(string: arg) : nil
@@ -69,6 +70,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     }
 
     func applicationWillTerminate(_ notification: Notification) {
+        Updater.shared.installOnQuit()
         Downloads.shared.stopAll()
         model.saveNow()
         model.mcp.stop()
@@ -125,6 +127,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         model.activate(fresh)
     }
 
+    /// For test runs: shows Settings behind every other window, without bringing Kea forward.
+    func showSettingsBehind(pane: String? = nil, scrolledTo y: CGFloat? = nil) {
+        if settingsWindow == nil { settingsWindow = SettingsWindow.make() }
+        if let pane { SettingsWindow.select(pane, in: settingsWindow) }
+        settingsWindow?.orderBack(nil)
+        guard let y, let root = settingsWindow?.contentView else { return }
+        func all(_ view: NSView) -> [NSView] { [view] + view.subviews.flatMap(all) }
+        for scroll in all(root).compactMap({ $0 as? NSScrollView }) {
+            scroll.contentView.scroll(to: NSPoint(x: 0, y: y))
+            scroll.reflectScrolledClipView(scroll.contentView)
+        }
+    }
+
     func showSettings(pane: String? = nil) {
         if settingsWindow == nil { settingsWindow = SettingsWindow.make() }
         if let pane { SettingsWindow.select(pane, in: settingsWindow) }
@@ -139,6 +154,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
         let appMenu = NSMenu()
         appMenu.addItem(withTitle: "About Kea", action: #selector(NSApplication.orderFrontStandardAboutPanel(_:)), keyEquivalent: "")
+        appMenu.addItem(BlockMenuItem("Check for Updates…", key: "") {
+            Task { @MainActor in await Updater.shared.check(manual: true) }
+        })
         appMenu.addItem(.separator())
         appMenu.addItem(BlockMenuItem("Settings…", key: ",") { [weak self] in self?.showSettings() })
         appMenu.addItem(.separator())

@@ -21,7 +21,7 @@ enum SettingsWindow {
     }
 
     static let panes: [Pane] = [
-        Pane(id: "general", title: "General", symbol: "gearshape.fill", words: "search engine new tab google start page colours version"),
+        Pane(id: "general", title: "General", symbol: "gearshape.fill", words: "search engine new tab google start page colours version updates update install"),
         Pane(id: "looks", title: "Looks", symbol: "paintbrush.fill", words: "theme look glass colour color dark light"),
         Pane(id: "plugins", title: "Plugins", symbol: "puzzlepiece.extension.fill", words: "features history go back remove"),
         Pane(id: "agents", title: "Agents", symbol: "point.3.filled.connected.trianglepath.dotted", words: "mcp claude code codex cursor connect disconnect terminal"),
@@ -196,7 +196,7 @@ private struct GeneralPane: View {
                 Text("Hold Shift while Kea starts to run with built-in plugins only.")
                     .foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
             }
-            LabeledContent("Version") { Text(AppInfo.version).foregroundStyle(.secondary) }
+            UpdatesSection()
             MadeAppsList()
         }
         .formStyle(.grouped)
@@ -208,6 +208,79 @@ private struct GeneralPane: View {
         .onChange(of: app.settings.spotlight) { _, _ in app.save(); Task { await SpotlightIndex.shared.indexNow() } }
         .onChange(of: app.settings.spotlightHistory) { _, _ in app.save(); Task { await SpotlightIndex.shared.indexNow() } }
         .onChange(of: app.settings.newTabPage) { _, _ in app.save() }
+    }
+}
+
+/// The version, "Install updates by themselves", and the check button with what it last found.
+private struct UpdatesSection: View {
+    private let app = AppModel.shared
+    private var updater: Updater { .shared }
+
+    var body: some View {
+        @Bindable var app = app
+        Section("Updates") {
+            LabeledContent("Version") { Text(AppInfo.version).foregroundStyle(.secondary) }
+            if updater.enabled {
+                Toggle(isOn: $app.settings.autoUpdate) {
+                    Text("Install updates by themselves")
+                    Text("New versions download in the background and go in place when you quit Kea.")
+                }
+                .onChange(of: app.settings.autoUpdate) { _, on in
+                    app.save()
+                    if on, case .available(let info) = updater.phase { Task { await updater.download(info) } }
+                }
+                LabeledContent {
+                    action
+                } label: {
+                    Text(title)
+                    Text(detail)
+                }
+            } else {
+                LabeledContent {
+                    Text("Off in this copy").foregroundStyle(.secondary)
+                } label: {
+                    Text("Updates")
+                    Text("This Kea was built on this Mac. Kea installed from its download page updates itself.")
+                }
+            }
+        }
+    }
+
+    @ViewBuilder private var action: some View {
+        switch updater.phase {
+        case .ready:
+            Button("Restart to Update") { updater.restartToUpdate() }
+        case .available(let info):
+            Button("Install and Restart") { Task { await updater.install(info, restart: true) } }
+        case .checking, .downloading, .installing:
+            ProgressView().controlSize(.small)
+        default:
+            Button("Check Now") { Task { await updater.check(manual: true) } }
+        }
+    }
+
+    private var title: String {
+        switch updater.phase {
+        case .checking: "Checking…"
+        case .available(let info): "Kea \(info.version) is out"
+        case .downloading(let info, let share): "Downloading Kea \(info.version)… \(Int(share * 100))%"
+        case .ready(let info, _): "Kea \(info.version) is ready"
+        case .installing: "Updating…"
+        default: "Check for updates"
+        }
+    }
+
+    private var detail: String {
+        switch updater.phase {
+        case .failed(let reason): return "Last check failed: \(reason)"
+        case .ready: return app.settings.autoUpdate ? "It goes in place when you quit, or now if you restart." : "Restart Kea to use it."
+        default:
+            guard let last = updater.lastChecked else { return "Not checked yet." }
+            let time = last.formatted(date: .omitted, time: .shortened)
+            if Calendar.current.isDateInToday(last) { return "Last checked today at \(time)." }
+            if Calendar.current.isDateInYesterday(last) { return "Last checked yesterday at \(time)." }
+            return "Last checked \(last.formatted(date: .abbreviated, time: .shortened))."
+        }
     }
 }
 

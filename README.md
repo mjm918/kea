@@ -93,7 +93,16 @@ every time.
 
 ## Get started
 
-You need **macOS 26** and **Xcode 27**.
+You need **macOS 26** on a Mac with Apple silicon.
+
+**Install:** download `Kea-<version>.dmg` from [Releases](https://github.com/mjm918/kea/releases/latest), open it,
+and drag Kea to Applications. Kea is signed with a Developer ID and checked by Apple, so it opens with no warning.
+
+**Updates:** Kea checks for new versions by itself. With **Install updates by themselves** on (the default), a new
+version downloads in the background and goes in place when you quit. **Kea › Check for Updates…** checks now.
+Kea only installs an update signed by the same developer, so your Keychain keeps trusting it and never asks again.
+
+**Build it yourself** (needs Xcode 27):
 
 ```sh
 git clone https://github.com/mjm918/kea.git
@@ -102,9 +111,11 @@ scripts/build-app.sh release
 open build/Kea.app
 ```
 
-`scripts/run.sh` builds a debug copy and opens it. `swift test` runs the tests.
+`scripts/run.sh` builds a debug copy and opens it. `swift test` runs the tests. A copy you build updates only when
+you build it again. `scripts/make-dmg.sh build/Kea.app Kea.dmg` makes the installer; releases come from
+`.github/workflows/release.yml` when a `v1.2.3` tag is pushed.
 
-To use Claude, add your API key in **Settings › Models**. Without a key, Apple's on-device model answers what it
+To use Claude, add your API key in **Settings › Assistant**. Without a key, Apple's on-device model answers what it
 can, right on your Mac.
 
 ## Shortcuts worth learning
