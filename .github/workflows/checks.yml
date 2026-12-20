@@ -1,0 +1,40 @@
+# Builds Kea and runs its tests on every push to main and every pull request.
+name: Checks
+
+on:
+  push:
+    branches: [main]
+    paths-ignore: ["**.md", "docs/**"]
+  pull_request:
+    paths-ignore: ["**.md", "docs/**"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: checks-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  mac:
+    runs-on: macos-26
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Use the newest Xcode
+        run: |
+          xcode="$(ls -d /Applications/Xcode*.app | sort -V | tail -n 1)"
+          sudo xcode-select -s "$xcode"
+          xcodebuild -version
+
+      - name: Tests
+        run: swift test
+
+      - name: Build the app
+        # Signed for one Mac only: this checks that the app is put together, nothing is shipped.
+        run: |
+          KEA_SIGN_ID=- scripts/build-app.sh release
+          codesign --verify --deep --strict build/Kea.app
+          test -x build/Kea.app/Contents/Helpers/kea

@@ -253,39 +253,69 @@ enum VideoFinder {
         })();
         """
 
-    /// Videos on the page and streams it loaded.
+    /// Videos on the page and streams it loaded. Each <video> gives one file, though sites list the same clip in
+    /// several sizes and formats: an MP4 (it opens everywhere on a Mac, WebM doesn't), the one for the widest
+    /// screens, else the file it plays. Its size is known only when that is the file playing.
     static let collectScript = """
-        const videos = [...document.querySelectorAll('video')].map(v => ({
-          srcs: [v.currentSrc, v.src, ...[...v.querySelectorAll('source')].map(s => s.src)].filter(s => s && /^https?:/.test(s)),
-          w: v.videoWidth, h: v.videoHeight, duration: isFinite(v.duration) ? v.duration : 0
-        }));
+        const minWidth = m => { const x = /min-width:\\s*(\\d+)/.exec(m || ''); return x ? +x[1] : 0; };
+        const isMP4 = s => /mp4|m4v|quicktime/i.test(s.type || '') || /\\.(mp4|m4v|mov)(\\?|#|$)/i.test(s.src);
+        const pick = v => {
+          const sources = [...v.querySelectorAll('source')].filter(s => s.src);
+          const mp4 = sources.filter(isMP4).sort((a, b) => minWidth(b.media) - minWidth(a.media));
+          if (mp4.length) return mp4[0].src;
+          return v.currentSrc || v.src || (sources[0] || {}).src || '';
+        };
+        const label = v => (v.getAttribute('aria-label') || v.getAttribute('title')
+          || v.closest('figure')?.querySelector('figcaption')?.innerText || '').trim().slice(0, 120);
+        const videos = [...document.querySelectorAll('video')].map(v => {
+          const src = pick(v);
+          return {src, label: label(v), h: src === v.currentSrc ? v.videoHeight : 0, duration: isFinite(v.duration) ? v.duration : 0};
+        });
         const names = performance.getEntriesByType('resource').map(e => e.name);
         const streams = [...new Set(names.filter(n => /\\.m3u8(\\?|#|$)/i.test(n) || /[?&](format|type)=m3u8/i.test(n)))].slice(-12);
-        const files = [...new Set(names.filter(n => /\\.(mp4|webm|m4v|mov)(\\?|#|$)/i.test(n) && !/[?&](range|bytestart|byterange)=/i.test(n)))].slice(-12);
+        // Files loaded by script only: any copy of a <video> above is already one of its rows.
+        const known = new Set([...document.querySelectorAll('video, video source')].flatMap(e => [e.currentSrc, e.src]).filter(Boolean));
+        const files = [...new Set(names.filter(n => /\\.(mp4|webm|m4v|mov)(\\?|#|$)/i.test(n) && !/[?&](range|bytestart|byterange)=/i.test(n)))]
+          .filter(n => !known.has(n)).slice(-12);
         return {videos, streams, files, title: document.title};
         """
 
     static func find(in tab: WebTab) async -> [VideoChoice] {
         let found = await tab.webView.run(collectScript)
         let title = found["title"]?.stringValue.map { $0.isEmpty ? "Video" : $0 } ?? "Video"
-        var choices: [VideoChoice] = []
         var seen = Set<URL>()
 
-        // Files a <video> plays. A stream address there joins the streams below.
+        // One file per <video>, with that video's own size and length. A stream address there joins the streams below.
+        struct Found { let url: URL; let label: String; let height: Double; let length: Double }
+        var files: [Found] = []
         var streamAddresses: [String] = []
         var length = 0.0
         for video in found["videos"]?.arrayValue ?? [] {
-            let h = video["h"]?.doubleValue ?? 0
-            length = max(length, video["duration"]?.doubleValue ?? 0)
-            for src in video["srcs"]?.arrayValue ?? [] {
-                guard let text = src.stringValue, let url = URL(string: text) else { continue }
-                if isStream(url) { streamAddresses.append(text); continue }
-                guard seen.insert(url).inserted else { continue }
-                var detail = [h > 0 ? "\(Int(h))p" : nil, length > 0 ? clock(length) : nil, url.pathExtension.uppercased()].compactMap { $0 }
-                if detail.isEmpty { detail = ["Video file"] }
-                choices.append(VideoChoice(title: title, detail: detail.joined(separator: " · "), source: .file(url)))
-            }
+            guard let text = video["src"]?.stringValue, text.hasPrefix("http"), let url = URL(string: text) else { continue }
+            let duration = video["duration"]?.doubleValue ?? 0
+            length = max(length, duration)
+            if isStream(url) { streamAddresses.append(text); continue }
+            guard seen.insert(plain(url)).inserted else { continue }
+            files.append(Found(url: url, label: video["label"]?.stringValue ?? "", height: video["h"]?.doubleValue ?? 0, length: duration))
         }
+        // Files the page loaded that no <video> shows (players that swap files in by script).
+        for text in (found["files"]?.arrayValue ?? []).compactMap(\.stringValue) {
+            guard let url = URL(string: text), seen.insert(plain(url)).inserted else { continue }
+            files.append(Found(url: url, label: "", height: 0, length: 0))
+        }
+
+        // With one video the page's title names it; with more, each is named after itself.
+        var choices: [VideoChoice] = []
+        for (index, file) in files.enumerated() {
+            let name = !file.label.isEmpty ? file.label
+                : files.count == 1 ? title
+                : MediaName.fromFile(file.url) ?? "Video \(index + 1)"
+            var detail = [file.height > 0 ? "\(Int(file.height))p" : nil, file.length > 0 ? clock(file.length) : nil,
+                          file.url.pathExtension.isEmpty ? nil : file.url.pathExtension.uppercased()].compactMap { $0 }
+            if detail.isEmpty { detail = ["Video file"] }
+            choices.append(VideoChoice(title: name, detail: detail.joined(separator: " · "), source: .file(file.url)))
+        }
+
         streamAddresses += (found["streams"]?.arrayValue ?? []).compactMap(\.stringValue)
         let runtime = length > 0 ? " · " + clock(length) : ""
 
@@ -313,13 +343,14 @@ enum VideoFinder {
                 streamChoices.append(VideoChoice(title: title, detail: "Video\(runtime)", source: .stream(url, audio: nil)))
             }
         }
-        choices += streamChoices
+        return streamChoices + choices
+    }
 
-        for text in (found["files"]?.arrayValue ?? []).compactMap(\.stringValue) {
-            guard let url = URL(string: text), seen.insert(url).inserted else { continue }
-            choices.append(VideoChoice(title: title, detail: "\(url.pathExtension.uppercased()) file", source: .file(url)))
-        }
-        return choices
+    /// The address without its "#t=…" part, so one file played from two spots counts once.
+    static func plain(_ url: URL) -> URL {
+        guard var parts = URLComponents(url: url, resolvingAgainstBaseURL: false) else { return url }
+        parts.fragment = nil
+        return parts.url ?? url
     }
 
     static func isStream(_ url: URL) -> Bool {
