@@ -4,12 +4,37 @@ import JavaScriptCore
 /// Network access for script plugins. Only to the sites a plugin listed, never with the user's cookies.
 public protocol PluginFetcher: Sendable {
     func fetch(url: URL, method: String, headers: [String: String], body: String?) async throws -> JSONValue
+    /// The same, following redirects only to https addresses on `allowedHosts`.
+    func fetch(url: URL, method: String, headers: [String: String], body: String?, allowedHosts: Set<String>) async throws -> JSONValue
+}
+
+extension PluginFetcher {
+    public func fetch(url: URL, method: String, headers: [String: String], body: String?, allowedHosts: Set<String>) async throws -> JSONValue {
+        try await fetch(url: url, method: method, headers: headers, body: body)
+    }
+}
+
+/// Stops a plugin's request from being redirected off the sites it listed, or to plain http.
+/// A redirect that is not allowed is not followed: the plugin gets the redirect answer itself.
+final class PluginRedirects: NSObject, URLSessionTaskDelegate, Sendable {
+    let allowed: Set<String>
+    init(allowed: Set<String>) { self.allowed = allowed }
+
+    func urlSession(_ session: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse,
+                    newRequest request: URLRequest) async -> URLRequest? {
+        guard let url = request.url, url.scheme == "https", let host = url.host?.lowercased(), allowed.contains(host) else { return nil }
+        return request
+    }
 }
 
 public struct URLSessionPluginFetcher: PluginFetcher {
     public init() {}
 
     public func fetch(url: URL, method: String, headers: [String: String], body: String?) async throws -> JSONValue {
+        try await fetch(url: url, method: method, headers: headers, body: body, allowedHosts: [url.host?.lowercased() ?? ""])
+    }
+
+    public func fetch(url: URL, method: String, headers: [String: String], body: String?, allowedHosts: Set<String>) async throws -> JSONValue {
         let config = URLSessionConfiguration.ephemeral
         config.httpCookieStorage = nil
         config.httpShouldSetCookies = false
@@ -21,7 +46,7 @@ public struct URLSessionPluginFetcher: PluginFetcher {
         request.httpMethod = method
         for (k, v) in headers { request.setValue(v, forHTTPHeaderField: k) }
         request.httpBody = body?.data(using: .utf8)
-        let (data, response) = try await session.data(for: request)
+        let (data, response) = try await session.data(for: request, delegate: PluginRedirects(allowed: allowedHosts))
         let status = (response as? HTTPURLResponse)?.statusCode ?? 0
         let text = String(data: data.prefix(2_000_000), encoding: .utf8) ?? ""
         return ["status": .number(Double(status)), "text": .string(text)]
@@ -315,13 +340,15 @@ final class ScriptRuntime {
             guard let text = a["url"]?.stringValue, let url = URL(string: text), url.scheme == "https", let host = url.host?.lowercased() else {
                 throw ScriptError(message: "net.fetch needs an https address")
             }
-            guard ctx.manifest.hosts.map({ $0.lowercased() }).contains(host) else {
+            let listed = Set(ctx.manifest.hosts.map { $0.lowercased() })
+            guard listed.contains(host) else {
                 throw ScriptError(message: "this plugin did not list \(host) as a site it sends to")
             }
             var headers: [String: String] = [:]
             for (k, v) in a["headers"]?.objectValue ?? [:] { if let s = v.stringValue { headers[k] = s } }
+            // Redirects are followed only to other sites the plugin listed, over https.
             return try await ctx.host.fetcher.fetch(url: url, method: a["method"]?.stringValue ?? "GET",
-                                                    headers: headers, body: a["body"]?.stringValue)
+                                                    headers: headers, body: a["body"]?.stringValue, allowedHosts: listed)
 
         default:
             throw ScriptError(message: "kea has no \"\(method)\"")

@@ -202,13 +202,10 @@ final class Vault {
         return host.hasPrefix("www.") ? String(host.dropFirst(4)) : host
     }
 
-    /// The part of a name that belongs to one owner: "github.com", "bbc.co.uk".
+    /// The part of a name that belongs to one owner, by the Public Suffix List: "github.com", "bbc.co.uk",
+    /// and "alice.github.io", so a login for one github.io site is never offered on another.
     static func base(of host: String) -> String {
-        let parts = host.split(separator: ".")
-        guard parts.count > 2 else { return host }
-        let short = ["co", "com", "net", "org", "gov", "edu", "ac", "or", "ne", "go"]
-        let take = parts[parts.count - 1].count == 2 && short.contains(String(parts[parts.count - 2])) ? 3 : 2
-        return parts.suffix(take).joined(separator: ".")
+        PublicSuffix.registrableDomain(of: host)
     }
 
     /// Logins for a page: its own site first, then others of the same owner (accounts.google.com for google.com).

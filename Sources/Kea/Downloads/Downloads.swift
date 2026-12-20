@@ -220,6 +220,8 @@ final class Downloads {
             }
         }
         guard item.state == .starting else { return }
+        let headers = item.url.host == headers[DownloadSession.cookieHostKey] || headers["Cookie"] == nil
+            ? headers : await self.headers(for: item)
         let transfer = FileTransfer(url: item.url, headers: headers, parts: item.parts, ranged: item.ranged, etag: item.etag,
                                     folder: item.folder, connections: settings.downloadConnections)
         transfer.finished = { [weak self, weak item] result in
@@ -316,10 +318,14 @@ final class Downloads {
 
     /// The desk's cookies for the address, the browser's name and the page it came from: what the site expects.
     private func headers(for item: DownloadItem) async -> [String: String] {
-        await headers(for: item.url, page: item.page, deskID: item.deskID)
+        // A file is fetched as if you opened its link; a stream's pieces as a page fetches them.
+        await headers(for: item.url, page: item.page, deskID: item.deskID, topLevel: item.kind == .file)
     }
 
-    func headers(for url: URL, page: URL?, deskID: String?) async -> [String: String] {
+    /// Headers for a download, with the desk's cookies for that host, picked as Safari would send them:
+    /// all of them on the page's own site; on another site only those meant to go there (none marked
+    /// SameSite=Strict for a link you open; only Secure ones with no SameSite for what a page fetches).
+    func headers(for url: URL, page: URL?, deskID: String?, topLevel: Bool) async -> [String: String] {
         var out: [String: String] = ["Accept": "*/*", "Accept-Encoding": "identity"]
         if Self.userAgent == nil, let web = AppModel.shared.browser.tab?.webView {
             Self.userAgent = try? await web.evaluateJavaScript("navigator.userAgent") as? String
@@ -331,14 +337,18 @@ final class Downloads {
         let cookies = await desk.dataStore.httpCookieStore.allCookies()
         let host = url.host?.lowercased() ?? ""
         let path = url.path.isEmpty ? "/" : url.path
+        let sameSite = page?.host.map { PublicSuffix.sameSite($0, host) } ?? true
         let fits = cookies.filter { cookie in
             let domain = cookie.domain.lowercased()
             let bare = domain.hasPrefix(".") ? String(domain.dropFirst()) : domain
             let domainOK = host == bare || host.hasSuffix("." + bare)
             let expired = cookie.expiresDate.map { $0 < Date() } ?? false
-            return domainOK && path.hasPrefix(cookie.path) && (!cookie.isSecure || url.scheme == "https") && !expired
+            let siteOK = sameSite || (topLevel ? cookie.sameSitePolicy != .sameSiteStrict
+                                               : cookie.sameSitePolicy == nil && cookie.isSecure)
+            return domainOK && siteOK && path.hasPrefix(cookie.path) && (!cookie.isSecure || url.scheme == "https") && !expired
         }
         for (key, value) in HTTPCookie.requestHeaderFields(with: fits) { out[key] = value }
+        if out["Cookie"] != nil { out[DownloadSession.cookieHostKey] = host }
         return out
     }
 

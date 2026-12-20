@@ -569,9 +569,9 @@ extension WebTab: WKNavigationDelegate, WKUIDelegate, WKDownloadDelegate {
             }
             return action.shouldPerformDownload ? .download : .allow
         }
-        // mailto:, tel: and app links go to the app that handles them, but only after a real click.
-        // kea:// links run routines and switch desks: web pages may not use them.
-        if action.navigationType == .linkActivated, scheme != "kea" { NSWorkspace.shared.open(url) }
+        // mailto:, tel: and app links go to the app that handles them, but only after a real click, and
+        // most ask first. kea:// links run routines and switch desks: web pages may not use them.
+        if action.navigationType == .linkActivated, scheme != "kea" { ExternalLinks.open(url, from: self) }
         return .cancel
     }
 

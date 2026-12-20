@@ -14,6 +14,7 @@
   <img alt="Swift 6.2" src="https://img.shields.io/badge/Swift-6.2-F05138?logo=swift&logoColor=white">
   <img alt="MCP server" src="https://img.shields.io/badge/MCP-server-5A45FF">
   <img alt="Version" src="https://img.shields.io/badge/version-0.1.0-blue">
+  <img alt="MIT License" src="https://img.shields.io/badge/license-MIT-green">
 </p>
 
 <p align="center">
@@ -145,3 +146,8 @@ Kea is young (0.1.0) and Mac only for now. iPad and iPhone come later. iCloud sy
 are waiting on a paid Apple developer account. See [TODO.md](TODO.md) for what is built and what is next.
 
 Ideas and bug reports are welcome in [Issues](https://github.com/mjm918/kea/issues).
+
+## License
+
+MIT. See [LICENSE](LICENSE). The built-in copy of the [Public Suffix List](https://publicsuffix.org)
+(`Sources/KeaCore/Safety/PublicSuffixData.swift`) is under the Mozilla Public License 2.0.

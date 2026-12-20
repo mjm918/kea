@@ -296,7 +296,7 @@ enum VideoFinder {
         var plainStreams: [URL] = []
         for text in streamAddresses {
             guard let url = URL(string: text), seen.insert(url).inserted,
-                  let (data, _) = try? await session.data(for: DownloadSession.request(url, headers: await Downloads.shared.headers(for: url, page: tab.url, deskID: tab.desk.id))) else { continue }
+                  let (data, _) = try? await session.data(for: DownloadSession.request(url, headers: await Downloads.shared.headers(for: url, page: tab.url, deskID: tab.desk.id, topLevel: false))) else { continue }
             let list = String(decoding: data, as: UTF8.self)
             if HLS.isMaster(list) {
                 for variant in HLS.variants(list, base: url) {

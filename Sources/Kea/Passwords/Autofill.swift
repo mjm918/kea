@@ -23,7 +23,7 @@ enum Autofill {
             let made = PasswordGenerator.make()
             entries.append(("Use Strong Password  \(made)", "wand.and.stars", { [weak tab] in
                 guard let tab else { return }
-                Task { await fill(tab, mode: "new", ["password": made]) }
+                Task { await fill(tab, mode: "new", ["password": made], site: host) }
             }))
         }
         switch vault.state {
@@ -55,7 +55,7 @@ enum Autofill {
                     let code = TOTP.code(setup)
                     entries.append(("Code for \(item.username.isEmpty ? item.name : item.username)  \(code.prefix(3)) \(code.dropFirst(3))", "clock.badge.checkmark", { [weak tab] in
                         guard let tab else { return }
-                        Task { await fill(tab, mode: "code", ["code": TOTP.code(setup)]) }
+                        Task { await fill(tab, mode: "code", ["code": TOTP.code(setup)], site: host) }
                     }))
                 }
             case "card":
@@ -64,7 +64,7 @@ enum Autofill {
                         guard let tab else { return }
                         Task {
                             await fill(tab, mode: "card", ["holder": card.cardholder, "number": card.number.filter(\.isNumber),
-                                                           "month": card.expiryMonth, "year": card.expiryYear, "csc": card.code])
+                                                           "month": card.expiryMonth, "year": card.expiryYear, "csc": card.code], site: host)
                         }
                     }))
                 }
@@ -74,7 +74,7 @@ enum Autofill {
                     entries.append((item.sites.contains(site) ? title : "\(title)  (\(item.sites.first ?? ""))", "key.fill", { [weak tab] in
                         guard let tab else { return }
                         Task {
-                            await fill(tab, mode: "login", ["username": item.username, "password": item.password])
+                            await fill(tab, mode: "login", ["username": item.username, "password": item.password], site: host)
                             // As Bitwarden does: the two-factor code waits on the clipboard for the next page.
                             if let setup = TOTP.setup(item.totp) { Vault.shared.copy(TOTP.code(setup), "the 2FA code") }
                         }
@@ -102,8 +102,13 @@ enum Autofill {
     }
 
     /// Fills the form that has focus, the way typing would. Checks the page is still on the same site first.
-    static func fill(_ tab: WebTab, mode: String, _ values: [String: String]) async {
-        guard let url = tab.webView.url, url.scheme == "https" || isLocal(url.host ?? "") else { return }
+    /// `site` is the host the values were chosen for: if the page has moved to another owner since, nothing is filled.
+    static func fill(_ tab: WebTab, mode: String, _ values: [String: String], site: String) async {
+        guard let url = tab.webView.url, let host = url.host?.lowercased(), url.scheme == "https" || isLocal(host) else { return }
+        guard Vault.base(of: host) == Vault.base(of: site) else {
+            AppModel.shared.toast("The page moved to \(host), so Kea didn’t fill in what was meant for \(site)")
+            return
+        }
         var arguments: [String: Any] = ["mode": mode]
         for key in ["username", "password", "code", "holder", "number", "month", "year", "csc"] { arguments[key] = values[key] ?? "" }
         _ = await tab.webView.run(fillScript, arguments)

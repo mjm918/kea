@@ -136,6 +136,18 @@ enum DebugTools {
             }
             let switcher = app.browser.switcher.map { "switcher=\($0.index)/\($0.tabs.count)" } ?? "switcher=-"
             return ToolOutput("tab=\(app.browser.tab?.title ?? "-") tabs=\(app.browser.desk.tabs.count) closed=\(TabKeys.closed.count) \(switcher)\(passed ? " passed-on, focus=\(app.browser.window?.firstResponder.map { String(describing: type(of: $0)) } ?? "-") page=\(app.browser.tab?.pageFocused ?? false)" : "")")
+        case "fill_guard":
+            // Fills a test name and password as if they were offered for site `value`; says what the page got.
+            guard let tab = app.browser.tab else { return ToolOutput("No tab") }
+            await Autofill.fill(tab, mode: "login", ["username": "guard-test", "password": "guard-pass"], site: value)
+            let got = await tab.webView.run("return Array.from(document.querySelectorAll('input')).map(i => i.value).join('|');").stringValue ?? ""
+            return ToolOutput("page has: \(got)")
+        case "external":
+            // What Kea does with a link to another app; asks are noted, never shown, in test runs.
+            guard let tab = app.browser.tab, let url = URL(string: value) else { return ToolOutput("No tab") }
+            ExternalLinks.lastAsked = ""
+            ExternalLinks.open(url, from: tab)
+            return ToolOutput("asked=\(ExternalLinks.lastAsked)")
         case "tab_rename":
             // "start" opens the name field on the current tab in the sidebar; "clear" goes back to the page title;
             // anything else becomes the name.
@@ -249,8 +261,10 @@ enum DebugTools {
             return ToolOutput("attachments=" + list.joined(separator: ", "))
         case "login_offer": return ToolOutput("offered=" + Vault.shared.lastOffer)
         case "login_fill":
+            // "for:host" fills as if the entry had been offered for another site, to check the guard.
             if let tab = app.browser.tab, let login = Vault.shared.logins(for: tab.url?.host ?? "").first {
-                await Autofill.fill(tab, mode: "login", ["username": login.username, "password": login.password])
+                let site = value.hasPrefix("for:") ? String(value.dropFirst(4)) : (tab.url?.host ?? "")
+                await Autofill.fill(tab, mode: "login", ["username": login.username, "password": login.password], site: site)
             }
         case "vault":
             // "create:pw", "unlock:pw", "lock", "state", "pending", "save".

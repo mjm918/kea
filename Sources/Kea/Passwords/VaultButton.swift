@@ -271,10 +271,10 @@ private struct VaultPopoverRow: View {
     }
 
     private func fill() {
-        guard let tab = browser.tab else { return }
+        guard let tab = browser.tab, let host = tab.webView.url?.host?.lowercased() else { return }
         close()
         Task {
-            await Autofill.fill(tab, mode: "login", ["username": item.username, "password": item.password])
+            await Autofill.fill(tab, mode: "login", ["username": item.username, "password": item.password], site: host)
             if let setup = TOTP.setup(item.totp) { vault.copy(TOTP.code(setup), "the 2FA code") }
         }
     }

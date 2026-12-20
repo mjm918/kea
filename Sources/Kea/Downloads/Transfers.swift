@@ -3,6 +3,9 @@ import KeaCore
 
 /// A session that sends only the headers Kea gives it: the desk's cookies go in by hand, nothing is kept.
 enum DownloadSession {
+    /// Names the host the Cookie header was made for. Kea's own mark: it never leaves the Mac.
+    static let cookieHostKey = "X-Kea-Cookie-Host"
+
     static func make(connections: Int, delegate: URLSessionDelegate? = nil, queue: OperationQueue? = nil) -> URLSession {
         let config = URLSessionConfiguration.ephemeral
         config.httpCookieStorage = nil
@@ -12,13 +15,40 @@ enum DownloadSession {
         config.httpMaximumConnectionsPerHost = max(2, connections)
         config.timeoutIntervalForRequest = 30
         config.timeoutIntervalForResource = 60 * 60 * 24
-        return URLSession(configuration: config, delegate: delegate, delegateQueue: queue)
+        return URLSession(configuration: config, delegate: delegate ?? DownloadRedirects.shared, delegateQueue: queue)
     }
 
+    /// A request with the download's headers. Cookies go only to the host they were picked for: a stream's
+    /// pieces on another server, or anywhere a page points Kea, never get them.
     static func request(_ url: URL, headers: [String: String]) -> URLRequest {
         var request = URLRequest(url: url)
-        for (key, value) in headers { request.setValue(value, forHTTPHeaderField: key) }
+        for (key, value) in headers where key != cookieHostKey {
+            if key == "Cookie", headers[cookieHostKey] != url.host?.lowercased() { continue }
+            request.setValue(value, forHTTPHeaderField: key)
+        }
         return request
+    }
+}
+
+/// Follows redirects without taking cookies along: when a download moves to another host, or from https to
+/// plain http, its Cookie and Authorization headers are dropped.
+final class DownloadRedirects: NSObject, URLSessionTaskDelegate, Sendable {
+    static let shared = DownloadRedirects()
+
+    static func safe(_ new: URLRequest, from response: HTTPURLResponse) -> URLRequest {
+        var request = new
+        let fromHost = response.url?.host?.lowercased(), toHost = new.url?.host?.lowercased()
+        let downgrade = response.url?.scheme == "https" && new.url?.scheme != "https"
+        if fromHost != toHost || downgrade {
+            request.setValue(nil, forHTTPHeaderField: "Cookie")
+            request.setValue(nil, forHTTPHeaderField: "Authorization")
+        }
+        return request
+    }
+
+    func urlSession(_ session: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse,
+                    newRequest request: URLRequest) async -> URLRequest? {
+        Self.safe(request, from: response)
     }
 }
 
@@ -116,6 +146,11 @@ final class FileTransfer: NSObject, URLSessionDataDelegate, @unchecked Sendable 
         let task = session.dataTask(with: request)
         running[task.taskIdentifier] = i
         task.resume()
+    }
+
+    func urlSession(_ session: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse,
+                    newRequest request: URLRequest) async -> URLRequest? {
+        DownloadRedirects.safe(request, from: response)
     }
 
     func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive response: URLResponse) async -> URLSession.ResponseDisposition {
