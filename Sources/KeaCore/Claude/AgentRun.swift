@@ -1,0 +1,321 @@
+import Foundation
+import Observation
+
+/// One task the Assistant is doing: the talk with the model, the steps taken, and the
+/// pause / resume / stop controls. The app draws this; the logic has no UI in it.
+@MainActor @Observable
+public final class AgentRun {
+    public enum State: Equatable, Sendable {
+        case idle
+        case running
+        /// Paused. The text says why ("You took over", "This site is checking you are human", …).
+        case paused(String)
+        case finished
+        case stopped
+        case failed(String)
+
+        public var isActive: Bool {
+            switch self {
+            case .running, .paused: return true
+            default: return false
+            }
+        }
+    }
+
+    public struct Step: Identifiable, Equatable, Sendable {
+        public enum Status: Equatable, Sendable { case running, done, failed }
+        public let id: String
+        public var title: String
+        public var status: Status
+        public var note: String?
+    }
+
+    /// A picture sent with a message, such as a marked-up screenshot.
+    /// A picture, PDF or text file sent with a message. Pictures without a name are parts of one screenshot.
+    public struct Attachment: Equatable, Sendable, Identifiable {
+        public var id = UUID()
+        public var data: Data
+        public var mediaType: String
+        /// The file's name, when it came from a file.
+        public var name: String
+        public init(data: Data, mediaType: String, name: String = "") { self.data = data; self.mediaType = mediaType; self.name = name }
+
+        public var isImage: Bool { mediaType.hasPrefix("image/") }
+
+        /// How it goes to Claude: a picture, a PDF, or plain text, each as its own block.
+        var block: JSONValue {
+            if isImage {
+                return ["type": "image", "source": ["type": "base64", "media_type": .string(mediaType), "data": .string(data.base64EncodedString())]]
+            }
+            if mediaType == "application/pdf" {
+                return ["type": "document", "title": .string(name),
+                        "source": ["type": "base64", "media_type": "application/pdf", "data": .string(data.base64EncodedString())]]
+            }
+            return ["type": "document", "title": .string(name),
+                    "source": ["type": "text", "media_type": "text/plain", "data": .string(String(decoding: data, as: UTF8.self))]]
+        }
+    }
+
+    public enum Entry: Identifiable, Equatable, Sendable {
+        case user(id: Int, text: String)
+        /// The pictures sent with one message. A tall page comes as several parts of one picture.
+        case images(id: Int, attachments: [Attachment])
+        case assistant(id: Int, text: String)
+        case steps(id: Int, steps: [Step])
+        case notice(id: Int, text: String)
+
+        public var id: Int {
+            switch self {
+            case .user(let id, _), .images(let id, _), .assistant(let id, _), .steps(let id, _), .notice(let id, _): return id
+            }
+        }
+    }
+
+    public private(set) var state: State = .idle
+    public private(set) var entries: [Entry] = []
+    public private(set) var inputTokens = 0
+    public private(set) var outputTokens = 0
+    /// A short line for the take-over bar: what is happening right now.
+    public private(set) var currentActivity = ""
+
+    @ObservationIgnored public var client: ClaudeClient
+    @ObservationIgnored public var tools: () -> [ToolSpec]
+    @ObservationIgnored public var system: () -> String
+    /// Plain words for a tool call, for the steps list ("Click Publish").
+    @ObservationIgnored public var describe: (String, JSONValue) -> String = { name, _ in name }
+    /// Extra facts added to each user message (the open page, the date). Not cached.
+    @ObservationIgnored public var context: () -> String = { "" }
+
+    @ObservationIgnored private var messages: [JSONValue] = []
+    @ObservationIgnored private var task: Task<Void, Never>?
+    @ObservationIgnored private var nextID = 1
+    @ObservationIgnored private var resumeWaiters: [CheckedContinuation<Void, Never>] = []
+    @ObservationIgnored private var pendingNote: String?
+
+    public init(client: ClaudeClient, tools: @escaping () -> [ToolSpec], system: @escaping () -> String) {
+        self.client = client; self.tools = tools; self.system = system
+    }
+
+    public var hasHistory: Bool { !messages.isEmpty }
+
+    // MARK: Controls
+
+    /// `hidden` goes to the model after the text but is not shown in the talk: a transcript, the
+    /// words inside a circle.
+    public func send(_ text: String, images: [Attachment] = [], hidden: String? = nil) {
+        guard !state.isActive else { return }
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        var content: [JSONValue] = []
+        if !images.isEmpty { entries.append(.images(id: newID(), attachments: images)) }
+        for attachment in images { content.append(attachment.block) }
+        entries.append(.user(id: newID(), text: trimmed))
+        let extra = context()
+        let asked = hidden.map { trimmed + "\n\n" + $0 } ?? trimmed
+        let full = extra.isEmpty ? asked : asked + "\n\n<context>\n" + extra + "\n</context>"
+        content.append(["type": "text", "text": .string(full)])
+        messages.append(["role": "user", "content": .array(content)])
+        state = .running
+        currentActivity = "Thinking"
+        task = Task { [weak self] in await self?.loop() }
+    }
+
+    /// A turn answered by another model, such as Apple's on this Mac: text only, no steps on pages.
+    /// `answer` gets the question and calls back with the reply so far.
+    public func sendLocal(_ text: String, notice: String? = nil,
+                          answer: @escaping @MainActor (String, @escaping @MainActor (String) -> Void) async throws -> Void) {
+        guard !state.isActive else { return }
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        entries.append(.user(id: newID(), text: trimmed))
+        state = .running
+        currentActivity = "Thinking on this Mac"
+        let id = newID()
+        task = Task { [weak self] in
+            do {
+                try await answer(trimmed) { partial in self?.setAssistantText(id, partial) }
+                guard let self, self.state == .running else { return }
+                if let notice { self.entries.append(.notice(id: self.newID(), text: notice)) }
+                self.finish(.finished)
+            } catch {
+                guard let self, self.state == .running else { return }
+                self.finish(.failed(error.localizedDescription))
+            }
+        }
+    }
+
+    /// Pauses after the step in flight. Used when the user takes over, or a human check shows.
+    public func pause(_ reason: String) {
+        guard state == .running else { return }
+        state = .paused(reason)
+    }
+
+    /// `note` is passed to the model, so it knows the page may have changed.
+    public func resume(note: String? = "The user took over the page for a moment and has now handed it back. The page may have changed: read it again before you go on.") {
+        guard case .paused = state else { return }
+        pendingNote = note
+        state = .running
+        let waiters = resumeWaiters
+        resumeWaiters.removeAll()
+        for waiter in waiters { waiter.resume() }
+    }
+
+    public func stop() {
+        guard state.isActive else { return }
+        state = .stopped
+        currentActivity = ""
+        task?.cancel()
+        let waiters = resumeWaiters
+        resumeWaiters.removeAll()
+        for waiter in waiters { waiter.resume() }
+        // A stopped turn may have left tool calls without results. Close them so the talk can go on later.
+        closeOpenToolCalls(with: "The user stopped the task before this step ran.")
+        entries.append(.notice(id: newID(), text: "Stopped."))
+    }
+
+    public func reset() {
+        stop()
+        messages.removeAll()
+        entries.removeAll()
+        state = .idle
+        inputTokens = 0
+        outputTokens = 0
+    }
+
+    // MARK: The loop
+
+    private struct Halt: Error {}
+    @MainActor private final class TextBuffer { var text = "" }
+
+    private func gate() async throws {
+        while case .paused = state {
+            await withCheckedContinuation { resumeWaiters.append($0) }
+        }
+        if state != .running || Task.isCancelled { throw Halt() }
+    }
+
+    private func loop() async {
+        do {
+            while true {
+                try await gate()
+                currentActivity = "Thinking"
+                let textID = newID()
+                let shown = TextBuffer()
+                let reply = try await client.send(system: system(), tools: tools(), messages: messages) { [weak self] piece in
+                    Task { @MainActor in
+                        guard let self, self.state.isActive else { return }
+                        shown.text += piece
+                        self.setAssistantText(textID, shown.text)
+                    }
+                }
+                try await gate()
+                try await Task.sleep(nanoseconds: 1)  // let the last text pieces land first
+                inputTokens += reply.inputTokens + reply.cacheReadTokens + reply.cacheWriteTokens
+                outputTokens += reply.outputTokens
+                let finalText = reply.text.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !finalText.isEmpty { setAssistantText(textID, finalText) }
+                messages.append(["role": "assistant", "content": .array(ClaudeHistory.echo(reply.content))])
+
+                switch reply.stopReason {
+                case "tool_use":
+                    try await runTools(reply)
+                case "pause_turn":
+                    continue
+                case "refusal":
+                    // Never run tools from a declined turn.
+                    closeOpenToolCalls(with: "This step was not run.")
+                    return finish(.failed("Claude declined this request."))
+                case "max_tokens":
+                    closeOpenToolCalls(with: "This step was not run: the reply was cut off.")
+                    return finish(.failed("The reply was cut off before it ended. Ask again in smaller parts."))
+                default:
+                    return finish(.finished)
+                }
+            }
+        } catch is Halt {
+            return
+        } catch is CancellationError {
+            return
+        } catch {
+            if state == .stopped { return }
+            closeOpenToolCalls(with: "This step was not run.")
+            finish(.failed(error.localizedDescription))
+        }
+    }
+
+    private func runTools(_ reply: ClaudeReply) async throws {
+        let available = tools()
+        var results: [JSONValue] = []
+        var steps: [Step] = []
+        let stepsID = newID()
+        for use in reply.toolUses {
+            var step = Step(id: use.id, title: describe(use.name, use.input), status: .running, note: nil)
+            steps.append(step)
+            setSteps(stepsID, steps)
+            currentActivity = step.title
+
+            // Paused part-way: wait here, then carry on with the rest. Stopped: `stop()` has closed the turn.
+            try await gate()
+            let output: ToolOutput
+            if let raw = reply.brokenInputs[use.id] {
+                output = .error(JSONValue.object(["INVALID_JSON": .string(raw)]).serialized())
+            } else if let tool = available.first(where: { $0.name == use.name }) {
+                let problems = SchemaCheck.problems(in: use.input, schema: tool.inputSchema)
+                output = problems.isEmpty ? await tool.run(use.input, .assistant) : .error("Bad input: " + problems.joined(separator: "; "))
+            } else {
+                output = .error("There is no tool named \(use.name).")
+            }
+            step.status = output.isError ? .failed : .done
+            step.note = output.isError ? String(output.text.prefix(160)) : nil
+            steps[steps.count - 1] = step
+            setSteps(stepsID, steps)
+            results.append(toolResult(use.id, output))
+        }
+        if let note = pendingNote {
+            pendingNote = nil
+            results.append(["type": "text", "text": .string(note)])
+        }
+        messages.append(["role": "user", "content": .array(results)])
+    }
+
+    private func toolResult(_ id: String, _ output: ToolOutput) -> JSONValue {
+        var content: [JSONValue] = [["type": "text", "text": .string(output.text.isEmpty ? "Done." : output.text)]]
+        if let png = output.png {
+            content.append(["type": "image", "source": ["type": "base64", "media_type": "image/png", "data": .string(png.base64EncodedString())]])
+        }
+        var block: [String: JSONValue] = ["type": "tool_result", "tool_use_id": .string(id), "content": .array(content)]
+        if output.isError { block["is_error"] = true }
+        return .object(block)
+    }
+
+    /// Every tool call must have a result before the next message. This fills in any that are missing.
+    private func closeOpenToolCalls(with text: String) {
+        guard let last = messages.last, last["role"]?.stringValue == "assistant" else { return }
+        let ids = (last["content"]?.arrayValue ?? []).compactMap { $0["type"]?.stringValue == "tool_use" ? $0["id"]?.stringValue : nil }
+        guard !ids.isEmpty else { return }
+        messages.append(["role": "user", "content": .array(ids.map { toolResult($0, .error(text)) })])
+    }
+
+    private func finish(_ state: State) {
+        self.state = state
+        currentActivity = ""
+        if case .failed(let why) = state { entries.append(.notice(id: newID(), text: why)) }
+    }
+
+    // MARK: Entries
+
+    private func newID() -> Int { nextID += 1; return nextID }
+
+    private func setAssistantText(_ id: Int, _ text: String) {
+        if let i = entries.firstIndex(where: { $0.id == id }) { entries[i] = .assistant(id: id, text: text) }
+        else { entries.append(.assistant(id: id, text: text)) }
+    }
+
+    private func setSteps(_ id: Int, _ steps: [Step]) {
+        if let i = entries.firstIndex(where: { $0.id == id }) { entries[i] = .steps(id: id, steps: steps) }
+        else { entries.append(.steps(id: id, steps: steps)) }
+    }
+
+    /// The history as it would be sent. For tests.
+    var sentMessages: [JSONValue] { messages }
+}

@@ -1,0 +1,315 @@
+import Foundation
+import Testing
+@testable import KeaCore
+
+/// Plays back canned streams, one per request, and records what was sent.
+final class FakeTransport: LineTransport, @unchecked Sendable {
+    var replies: [(Int, [String])]
+    var requests: [JSONValue] = []
+    var headers: [[String: String]] = []
+    let lock = NSLock()
+
+    init(_ replies: [(Int, [String])]) { self.replies = replies }
+
+    func open(_ request: URLRequest) async throws -> (status: Int, headers: [String: String], lines: AsyncThrowingStream<String, Error>) {
+        lock.lock()
+        requests.append((try? JSONValue.parse(request.httpBody ?? Data())) ?? .null)
+        headers.append(request.allHTTPHeaderFields ?? [:])
+        let (status, lines) = replies.isEmpty ? (500, [#"{"error":{"type":"api_error","message":"no more canned replies"}}"#]) : replies.removeFirst()
+        lock.unlock()
+        return (status, [:], AsyncThrowingStream { c in for l in lines { c.yield(l) }; c.finish() })
+    }
+}
+
+func sse(_ events: [String]) -> [String] { events.flatMap { ["event: x", "data: " + $0, ""] } }
+
+func textReply(_ text: String) -> (Int, [String]) {
+    (200, sse([
+        #"{"type":"message_start","message":{"model":"claude-opus-5-5","usage":{"input_tokens":10,"output_tokens":0}}}"#,
+        #"{"type":"content_block_start","index":0,"content_block":{"type":"thinking","thinking":"","signature":""}}"#,
+        #"{"type":"content_block_delta","index":0,"delta":{"type":"signature_delta","signature":"sig123"}}"#,
+        #"{"type":"content_block_stop","index":0}"#,
+        #"{"type":"content_block_start","index":1,"content_block":{"type":"text","text":""}}"#,
+        #"{"type":"content_block_delta","index":1,"delta":{"type":"text_delta","text":"\#(text)"}}"#,
+        #"{"type":"content_block_stop","index":1}"#,
+        #"{"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":5}}"#,
+        #"{"type":"message_stop"}"#,
+    ]))
+}
+
+func toolReply(_ calls: [(id: String, name: String, json: [String])], stop: String = "tool_use") -> (Int, [String]) {
+    var events = [#"{"type":"message_start","message":{"model":"claude-opus-5-5","usage":{"input_tokens":10}}}"#]
+    for (i, call) in calls.enumerated() {
+        events.append(#"{"type":"content_block_start","index":\#(i),"content_block":{"type":"tool_use","id":"\#(call.id)","name":"\#(call.name)","input":{}}}"#)
+        for piece in call.json {
+            events.append(JSONValue.object(["type": "content_block_delta", "index": .number(Double(i)),
+                                            "delta": ["type": "input_json_delta", "partial_json": .string(piece)]]).serialized())
+        }
+        events.append(#"{"type":"content_block_stop","index":\#(i)}"#)
+    }
+    events.append(#"{"type":"message_delta","delta":{"stop_reason":"\#(stop)"},"usage":{"output_tokens":7}}"#)
+    events.append(#"{"type":"message_stop"}"#)
+    return (200, sse(events))
+}
+
+@MainActor final class Recorder {
+    var calls: [String] = []
+    var onCall: (() -> Void)?
+}
+
+@MainActor func makeRun(_ transport: FakeTransport, _ recorder: Recorder) -> AgentRun {
+    let click = ToolSpec(name: "click", description: "Click", inputSchema: ToolSpec.schema(["ref": ["type": "string"]], required: ["ref"])) { input, caller in
+        recorder.calls.append("click \(input["ref"]?.stringValue ?? "?") by \(caller.displayName)")
+        recorder.onCall?()
+        return ToolOutput("Clicked.")
+    }
+    var client = ClaudeClient(config: ClaudeConfig(apiKey: "test-key"), transport: transport)
+    client.maxRetries = 0
+    let run = AgentRun(client: client, tools: { [click] }, system: { "You are the Assistant." })
+    run.describe = { name, input in "\(name) \(input["ref"]?.stringValue ?? "")" }
+    return run
+}
+
+@MainActor func waitUntil(_ timeout: Double = 3, _ done: () -> Bool) async {
+    let start = Date()
+    while !done(), Date().timeIntervalSince(start) < timeout { try? await Task.sleep(nanoseconds: 10_000_000) }
+}
+
+@MainActor @Suite struct AgentRunTests {
+    @Test func requestShapeMatchesTheAPI() async {
+        let transport = FakeTransport([textReply("Hello")])
+        let run = makeRun(transport, Recorder())
+        run.send("Say hello")
+        await waitUntil { run.state == .finished }
+        let body = transport.requests[0]
+        #expect(body["model"] == "claude-opus-5-5")
+        #expect(body["stream"] == true)
+        #expect(body["thinking"] == ["type": "adaptive"])
+        #expect(body["output_config"] == ["effort": "medium"])
+        #expect(body["fallbacks"] == "default")
+        #expect(body["cache_control"] == ["type": "ephemeral"])
+        #expect(body["tools"]?[0]?["eager_input_streaming"] == true)
+        #expect(body["tool_choice"] == nil, "forced tool choice is rejected by this model")
+        #expect(body["temperature"] == nil)
+        let headers = transport.headers[0]
+        #expect(headers["x-api-key"] == "test-key")
+        #expect(headers["anthropic-version"] == "2026-10-21")
+        #expect(headers["anthropic-beta"] == "server-side-fallback-2026-07-01")
+        #expect(run.entries.contains(.assistant(id: run.entries.last!.id, text: "Hello")))
+    }
+
+    @Test func toolLoopSendsResultsAndEchoesThinkingUnchanged() async {
+        let transport = FakeTransport([
+            toolReply([("toolu_1", "click", [#"{"re"#, #"f":"e4"}"#]), ("toolu_2", "click", [#"{"ref":"e5"}"#])]),
+            textReply("Done"),
+        ])
+        let recorder = Recorder()
+        let run = makeRun(transport, recorder)
+        run.send("Click both")
+        await waitUntil { run.state == .finished }
+        #expect(recorder.calls == ["click e4 by The Assistant", "click e5 by The Assistant"])
+        let second = transport.requests[1]["messages"]!.arrayValue!
+        #expect(second.count == 3)
+        #expect(second[1]["content"]?[0]?["input"] == ["ref": "e4"])
+        let results = second[2]["content"]!.arrayValue!
+        #expect(results.count == 2, "all results go back in one message")
+        #expect(results[0]["tool_use_id"] == "toolu_1")
+        #expect(results[1]["tool_use_id"] == "toolu_2")
+        // After the last turn the thinking block is still in the history, signature intact.
+        let last = run.sentMessages.last!
+        #expect(last["content"]?[0]?["type"] == "thinking")
+        #expect(last["content"]?[0]?["signature"] == "sig123")
+        guard case .steps(_, let steps) = run.entries.first(where: { if case .steps = $0 { return true }; return false })! else { return }
+        #expect(steps.map(\.title) == ["click e4", "click e5"])
+        #expect(steps.allSatisfy { $0.status == .done })
+    }
+
+    @Test func brokenToolInputIsNotRun() async {
+        let transport = FakeTransport([toolReply([("toolu_1", "click", [#"{"ref": "e4"#])]), textReply("Sorry")])
+        let recorder = Recorder()
+        let run = makeRun(transport, recorder)
+        run.send("Click")
+        await waitUntil { run.state == .finished }
+        #expect(recorder.calls.isEmpty)
+        let result = transport.requests[1]["messages"]![2]!["content"]![0]!
+        #expect(result["is_error"] == true)
+        #expect(result["content"]?[0]?["text"]?.stringValue?.contains("INVALID_JSON") == true)
+    }
+
+    @Test func inputThatFailsTheSchemaIsNotRun() async {
+        let transport = FakeTransport([toolReply([("toolu_1", "click", [#"{"reff":"e4"}"#])]), textReply("Sorry")])
+        let recorder = Recorder()
+        let run = makeRun(transport, recorder)
+        run.send("Click")
+        await waitUntil { run.state == .finished }
+        #expect(recorder.calls.isEmpty)
+        #expect(transport.requests[1]["messages"]![2]!["content"]![0]!["is_error"] == true)
+    }
+
+    @Test func refusalRunsNoTools() async {
+        let transport = FakeTransport([toolReply([("toolu_1", "click", [#"{"ref":"e4"}"#])], stop: "refusal")])
+        let recorder = Recorder()
+        let run = makeRun(transport, recorder)
+        run.send("Click")
+        await waitUntil { if case .failed = run.state { return true }; return false }
+        #expect(recorder.calls.isEmpty)
+        #expect(run.state == .failed("Claude declined this request."))
+    }
+
+    @Test func pauseHoldsTheNextStepAndResumeTellsTheModel() async {
+        let transport = FakeTransport([
+            toolReply([("toolu_1", "click", [#"{"ref":"e1"}"#]), ("toolu_2", "click", [#"{"ref":"e2"}"#])]),
+            textReply("Done"),
+        ])
+        let recorder = Recorder()
+        let run = makeRun(transport, recorder)
+        recorder.onCall = { if recorder.calls.count == 1 { run.pause("You took over") } }
+        run.send("Click both")
+        await waitUntil { run.state == .paused("You took over") }
+        try? await Task.sleep(nanoseconds: 100_000_000)
+        #expect(recorder.calls.count == 1, "the second click waits")
+        run.resume()
+        await waitUntil { run.state == .finished }
+        #expect(recorder.calls.count == 2)
+        let content = transport.requests[1]["messages"]![2]!["content"]!.arrayValue!
+        #expect(content.count == 3)
+        #expect(content[2]["text"]?.stringValue?.contains("took over") == true, "the note comes after the tool results")
+    }
+
+    @Test func stopClosesOpenToolCallsSoTheTalkCanGoOn() async {
+        let transport = FakeTransport([
+            toolReply([("toolu_1", "click", [#"{"ref":"e1"}"#]), ("toolu_2", "click", [#"{"ref":"e2"}"#])]),
+            textReply("OK"),
+        ])
+        let recorder = Recorder()
+        let run = makeRun(transport, recorder)
+        recorder.onCall = { run.stop() }
+        run.send("Click both")
+        await waitUntil { run.state == .stopped }
+        try? await Task.sleep(nanoseconds: 100_000_000)
+        #expect(recorder.calls.count == 1)
+        let closing = run.sentMessages.last!
+        #expect(closing["role"] == "user")
+        #expect(closing["content"]?.arrayValue?.count == 2)
+
+        run.send("Never mind, just say OK")
+        await waitUntil { run.state == .finished }
+        let messages = transport.requests[1]["messages"]!.arrayValue!
+        #expect(messages.map { $0["role"]!.stringValue! } == ["user", "assistant", "user", "user"])
+    }
+
+    @Test func apiErrorsBecomePlainWords() async {
+        let transport = FakeTransport([(401, [#"{"type":"error","error":{"type":"authentication_error","message":"invalid x-api-key"}}"#])])
+        let run = makeRun(transport, Recorder())
+        run.send("Hi")
+        await waitUntil { if case .failed = run.state { return true }; return false }
+        #expect(run.state == .failed("The API key was not accepted. Check it in Settings › Models."))
+    }
+
+    @Test func fallbackTurnsDropEarlierThinkingAndToolCalls() {
+        let content: [JSONValue] = [
+            ["type": "thinking", "thinking": "", "signature": "a"], ["type": "text", "text": "Part one"],
+            ["type": "tool_use", "id": "x", "name": "click", "input": [:]],
+            ["type": "fallback", "from": ["model": "claude-opus-5-5"], "to": ["model": "claude-opus-4-8"]],
+            ["type": "thinking", "thinking": "", "signature": "b"], ["type": "text", "text": "Part two"],
+        ]
+        let echoed = ClaudeHistory.echo(content)
+        #expect(echoed.map { $0["type"]!.stringValue! } == ["text", "fallback", "thinking", "text"])
+    }
+}
+
+@MainActor @Suite struct MCPTests {
+    func server(allow: Bool = true) -> (MCPServer, Recorder) {
+        let recorder = Recorder()
+        let server = MCPServer()
+        server.authorize = { _ in allow }
+        server.tools = {
+            [ToolSpec(name: "click", description: "Click an element", inputSchema: ToolSpec.schema(["ref": ["type": "string"]], required: ["ref"])) { input, caller in
+                recorder.calls.append("click \(input["ref"]?.stringValue ?? "") by \(caller.displayName)")
+                return ToolOutput("Clicked.", png: Data([1, 2, 3]))
+            }]
+        }
+        return (server, recorder)
+    }
+
+    @Test func initializeListAndCall() async {
+        let (server, recorder) = server()
+        let connection: SocketConnection? = nil
+        let hello = await server.handle(["jsonrpc": "2.0", "id": 1, "method": "initialize",
+                                         "params": ["protocolVersion": "2025-06-18", "clientInfo": ["name": "claude-code", "version": "2.1"]]], connection)
+        #expect(hello?["result"]?["protocolVersion"] == "2025-06-18")
+        #expect(hello?["result"]?["capabilities"]?["tools"]?["listChanged"] == true)
+        #expect(await server.handle(["jsonrpc": "2.0", "method": "notifications/initialized"], connection) == nil)
+
+        let list = await server.handle(["jsonrpc": "2.0", "id": 2, "method": "tools/list"], connection)
+        #expect(list?["result"]?["tools"]?[0]?["name"] == "click")
+        #expect(list?["result"]?["tools"]?[0]?["inputSchema"]?["required"] == ["ref"])
+
+        let call = await server.handle(["jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": ["name": "click", "arguments": ["ref": "e7"]]], connection)
+        #expect(call?["result"]?["isError"] == false)
+        #expect(call?["result"]?["content"]?[0]?["text"] == "Clicked.")
+        #expect(call?["result"]?["content"]?[1]?["mimeType"] == "image/png")
+        #expect(recorder.calls.count == 1)
+
+        let bad = await server.handle(["jsonrpc": "2.0", "id": 4, "method": "tools/call", "params": ["name": "click", "arguments": [:]]], connection)
+        #expect(bad?["result"]?["isError"] == true)
+        let unknown = await server.handle(["jsonrpc": "2.0", "id": 5, "method": "resources/list"], connection)
+        #expect(unknown?["error"]?["code"] == -32601)
+    }
+
+    @Test func deniedClientsRunNothing() async {
+        let (server, recorder) = server(allow: false)
+        let call = await server.handle(["jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": ["name": "click", "arguments": ["ref": "e7"]]], nil)
+        #expect(call?["result"]?["isError"] == true)
+        #expect(recorder.calls.isEmpty)
+    }
+
+    @Test func worksOverARealSocket() async throws {
+        let (server, recorder) = server()
+        let path = NSTemporaryDirectory() + "kea-\(UUID().uuidString.prefix(8)).sock"
+        try server.start(socketPath: path)
+        defer { server.stop() }
+        let attributes = try FileManager.default.attributesOfItem(atPath: path)
+        #expect((attributes[.posixPermissions] as? NSNumber)?.intValue == 0o600, "only this user can open the socket")
+
+        let client = try SocketConnection.connect(path: path)
+        let box = LineBox()
+        Thread.detachNewThread { client.readLines { box.add($0) } }
+        client.send(#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2099-01-01","clientInfo":{"name":"Claude Code\n\u0007"}}}"#)
+        client.send(#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"click","arguments":{"ref":"e9"}}}"#)
+        await waitUntil { box.lines.count == 2 }
+        let replies = box.lines.compactMap { try? JSONValue.parse($0) }
+        #expect(replies.first { $0["id"] == 1 }?["result"]?["protocolVersion"] == "2025-06-18", "an unknown version gets the newest one we know")
+        #expect(replies.first { $0["id"] == 2 }?["result"]?["content"]?[0]?["text"] == "Clicked.")
+        #expect(recorder.calls == ["click e9 by Claude Code"])
+        #expect(server.clients.first?.name == "Claude Code")
+        #expect(server.clients.first?.calls == 1)
+        client.close()
+        await waitUntil { server.clients.isEmpty }
+        #expect(server.clients.isEmpty)
+    }
+}
+
+final class LineBox: @unchecked Sendable {
+    private let lock = NSLock()
+    private var stored: [String] = []
+    func add(_ line: String) { lock.lock(); stored.append(line); lock.unlock() }
+    var lines: [String] { lock.lock(); defer { lock.unlock() }; return stored }
+}
+
+@Suite struct AttachmentBlocks {
+    @Test func picturePdfAndTextGoAsTheirOwnBlocks() {
+        let picture = AgentRun.Attachment(data: Data([1, 2, 3]), mediaType: "image/png", name: "a.png")
+        #expect(picture.block["type"]?.stringValue == "image")
+        #expect(picture.block["source"]?["media_type"]?.stringValue == "image/png")
+
+        let pdf = AgentRun.Attachment(data: Data("%PDF".utf8), mediaType: "application/pdf", name: "plan.pdf")
+        #expect(pdf.block["type"]?.stringValue == "document")
+        #expect(pdf.block["title"]?.stringValue == "plan.pdf")
+        #expect(pdf.block["source"]?["type"]?.stringValue == "base64")
+
+        let text = AgentRun.Attachment(data: Data("hello".utf8), mediaType: "text/plain", name: "notes.md")
+        #expect(text.block["source"]?["type"]?.stringValue == "text")
+        #expect(text.block["source"]?["data"]?.stringValue == "hello")
+    }
+}

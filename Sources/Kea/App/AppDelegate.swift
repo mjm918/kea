@@ -1,0 +1,266 @@
+import AppKit
+import CoreSpotlight
+import KeaCore
+import SwiftUI
+
+/// A menu item that runs a block.
+final class BlockMenuItem: NSMenuItem {
+    private var block: (@MainActor () -> Void)?
+
+    convenience init(_ title: String, key: String = "", flags: NSEvent.ModifierFlags = .command, _ block: @escaping @MainActor () -> Void) {
+        self.init(title: title, action: #selector(fire), keyEquivalent: key)
+        keyEquivalentModifierMask = flags
+        target = self
+        self.block = block
+    }
+
+    @objc private func fire() { MainActor.assumeIsolated { block?() } }
+}
+
+@MainActor
+final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
+    private var main: KeaWindow!
+    private var extra: [KeaWindow] = []
+    private var window: NSWindow { main.window }
+    private var settingsWindow: NSWindow?
+    private let commandsMenu = NSMenu(title: "Commands")
+    private var keyMonitor: Any?
+    private var pendingURLs: [URL] = []
+    private var launched = false
+
+    private var model: AppModel { AppModel.shared }
+    private var browser: BrowserModel { AppModel.shared.browser }
+
+    func applicationDidFinishLaunching(_ notification: Notification) {
+        // Hold Shift while Kea starts to run with built-in plugins only.
+        model.start(safeMode: NSEvent.modifierFlags.contains(.shift))
+        buildMenus()
+        model.onCommandsChanged = { [weak self] in self?.rebuildCommandsMenu() }
+        rebuildCommandsMenu()
+        makeWindow()
+        launched = true
+        // Addresses given on the command line open too: Kea https://example.com
+        let typed = CommandLine.arguments.dropFirst().compactMap { arg in
+            arg.hasPrefix("http://") || arg.hasPrefix("https://") ? URL(string: arg) : nil
+        }
+        let waiting = pendingURLs + typed
+        pendingURLs = []
+        if !waiting.isEmpty { application(NSApp, open: waiting) }
+
+        keyMonitor = NSEvent.addLocalMonitorForEvents(matching: [.keyDown, .flagsChanged]) { [weak self] event in
+            guard let self, let browser = self.model.browsers.first(where: { $0.window === event.window }) else { return event }
+            // ⌘Z brings back a closed tab, ⇧Tab moves between recent tabs: only when no text box has the key.
+            guard let event = TabKeys.handle(event, browser: browser) else { return nil }
+            guard event.type == .keyDown, event.keyCode == 53 else { return event }
+            if browser.commandBarOpen { browser.commandBarOpen = false; return nil }
+            if browser.findOpen { browser.findOpen = false; return nil }
+            if browser.circling { browser.circling = false; return nil }
+            if browser.inspecting { browser.inspectEscape(); return nil }
+            return self.model.agents.escapePressed() ? nil : event
+        }
+        NSApp.activate()
+    }
+
+    func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { false }
+
+    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows: Bool) -> Bool {
+        if !hasVisibleWindows { window.makeKeyAndOrderFront(nil) }
+        return true
+    }
+
+    func applicationWillTerminate(_ notification: Notification) {
+        Downloads.shared.stopAll()
+        model.saveNow()
+        model.mcp.stop()
+    }
+
+    /// A Kea result picked in Spotlight.
+    func application(_ application: NSApplication, continue userActivity: NSUserActivity,
+                     restorationHandler: @escaping ([any NSUserActivityRestoring]) -> Void) -> Bool {
+        // A page handed off from Safari on the user's iPhone or iPad.
+        if userActivity.activityType == NSUserActivityTypeBrowsingWeb, let url = userActivity.webpageURL {
+            showWindow()
+            browser.newTab(url: url)
+            return true
+        }
+        guard userActivity.activityType == CSSearchableItemActionType,
+              let id = userActivity.userInfo?[CSSearchableItemActivityIdentifier] as? String else { return false }
+        SpotlightIndex.open(id)
+        return true
+    }
+
+    func application(_ application: NSApplication, open urls: [URL]) {
+        let web = urls.filter { ["http", "https", "file", "kea"].contains($0.scheme?.lowercased() ?? "") }
+        guard launched else { pendingURLs += web; return }
+        for url in web {
+            if url.scheme?.lowercased() == "kea" {
+                if let link = KeaLink(url) { model.handle(link) } else { model.toast("Kea doesn’t know the link \(url.absoluteString).") }
+            } else {
+                browser.newTab(url: url)
+            }
+        }
+        (browser.window ?? window).makeKeyAndOrderFront(nil)
+    }
+
+    // MARK: Window
+
+    private func makeWindow() {
+        main = KeaWindow(browser: model.mainBrowser, autosaveName: "KeaMainWindow")
+    }
+
+    /// Another window, on the desk you are on, with a new tab.
+    func newWindow() {
+        let from = browser
+        let fresh = BrowserModel()
+        model.addWindow(fresh)
+        fresh.attach(deskID: from.deskID, openPanels: from.openPanelIDs)
+        let made = KeaWindow(browser: fresh, autosaveName: nil, cascadeFrom: from.window ?? main.window)
+        made.onClose = { [weak self] closed in
+            guard let self else { return }
+            self.model.removeWindow(closed.browser)
+            self.extra.removeAll { $0 === closed }
+        }
+        extra.append(made)
+        fresh.newTab()
+        model.activate(fresh)
+    }
+
+    func showSettings(pane: String? = nil) {
+        if settingsWindow == nil { settingsWindow = SettingsWindow.make() }
+        if let pane { SettingsWindow.select(pane, in: settingsWindow) }
+        settingsWindow?.makeKeyAndOrderFront(nil)
+        NSApp.activate()
+    }
+
+    // MARK: Menus
+
+    private func buildMenus() {
+        let main = NSMenu()
+
+        let appMenu = NSMenu()
+        appMenu.addItem(withTitle: "About Kea", action: #selector(NSApplication.orderFrontStandardAboutPanel(_:)), keyEquivalent: "")
+        appMenu.addItem(.separator())
+        appMenu.addItem(BlockMenuItem("Settings…", key: ",") { [weak self] in self?.showSettings() })
+        appMenu.addItem(.separator())
+        appMenu.addItem(BlockMenuItem("Clear Browsing Data…", key: "\u{8}", flags: [.command, .shift]) { [weak self] in
+            self?.showWindow()
+            self?.browser.clearDataOpen = true
+        })
+        appMenu.addItem(.separator())
+        appMenu.addItem(withTitle: "Hide Kea", action: #selector(NSApplication.hide(_:)), keyEquivalent: "h")
+        let others = appMenu.addItem(withTitle: "Hide Others", action: #selector(NSApplication.hideOtherApplications(_:)), keyEquivalent: "h")
+        others.keyEquivalentModifierMask = [.command, .option]
+        appMenu.addItem(withTitle: "Show All", action: #selector(NSApplication.unhideAllApplications(_:)), keyEquivalent: "")
+        appMenu.addItem(.separator())
+        appMenu.addItem(withTitle: "Quit Kea", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
+        add(appMenu, to: main)
+
+        let file = NSMenu(title: "File")
+        file.addItem(BlockMenuItem("New Window", key: "n") { [weak self] in self?.newWindow() })
+        file.addItem(BlockMenuItem("New Tab", key: "t") { [weak self] in self?.showWindow(); self?.browser.newTab() })
+        file.addItem(BlockMenuItem("Reopen Closed Tab", key: "t", flags: [.command, .shift]) { [weak self] in self?.browser.reopenClosedTab() })
+        file.addItem(BlockMenuItem("Open Location…", key: "l") { [weak self] in self?.showWindow(); self?.browser.openLocation() })
+        file.addItem(.separator())
+        file.addItem(BlockMenuItem("Import from Browser…", key: "") { BrowserImport.open() })
+        file.addItem(BlockMenuItem("Import from File…", key: "") { BrowserImport.chooseFile() })
+        file.addItem(.separator())
+        file.addItem(BlockMenuItem("Share…", key: "") { [weak self] in
+            guard let self, let tab = self.browser.tab, tab.url != nil else { return }
+            Devices.share(tab, in: self.browser)
+        })
+        file.addItem(BlockMenuItem("AirDrop…", key: "") { [weak self] in if let tab = self?.browser.tab { Devices.airDrop(tab) } })
+        file.addItem(BlockMenuItem("Cast Video to TV…", key: "") { [weak self] in
+            guard let tab = self?.browser.tab else { return }
+            Task { await Devices.cast(tab) }
+        })
+        file.addItem(.separator())
+        file.addItem(BlockMenuItem("Close Tab", key: "w") { [weak self] in
+            guard let self else { return }
+            if let key = NSApp.keyWindow, !self.model.browsers.contains(where: { $0.window === key }) { key.performClose(nil) } else { self.browser.closeCurrentTab() }
+        })
+        file.addItem(BlockMenuItem("Close Window", key: "w", flags: [.command, .shift]) { NSApp.keyWindow?.performClose(nil) })
+        add(file, to: main)
+
+        let edit = NSMenu(title: "Edit")
+        edit.addItem(withTitle: "Undo", action: Selector(("undo:")), keyEquivalent: "z")
+        let redo = edit.addItem(withTitle: "Redo", action: Selector(("redo:")), keyEquivalent: "z")
+        redo.keyEquivalentModifierMask = [.command, .shift]
+        edit.addItem(.separator())
+        edit.addItem(withTitle: "Cut", action: #selector(NSText.cut(_:)), keyEquivalent: "x")
+        edit.addItem(withTitle: "Copy", action: #selector(NSText.copy(_:)), keyEquivalent: "c")
+        edit.addItem(withTitle: "Paste", action: #selector(NSText.paste(_:)), keyEquivalent: "v")
+        edit.addItem(withTitle: "Select All", action: #selector(NSText.selectAll(_:)), keyEquivalent: "a")
+        add(edit, to: main)
+
+        let view = NSMenu(title: "View")
+        view.addItem(BlockMenuItem("Stop Loading", key: ".") { [weak self] in self?.browser.tab?.webView.stopLoading() })
+        view.addItem(.separator())
+        view.addItem(BlockMenuItem("Actual Size", key: "0") { [weak self] in self?.browser.tab?.webView.pageZoom = 1 })
+        view.addItem(BlockMenuItem("Zoom In", key: "+") { [weak self] in self?.zoom(1.1) })
+        view.addItem(BlockMenuItem("Zoom Out", key: "-") { [weak self] in self?.zoom(1 / 1.1) })
+        view.addItem(.separator())
+        let full = view.addItem(withTitle: "Enter Full Screen", action: #selector(NSWindow.toggleFullScreen(_:)), keyEquivalent: "f")
+        full.keyEquivalentModifierMask = [.command, .control]
+        add(view, to: main)
+
+        let tabs = NSMenu(title: "Tabs")
+        tabs.addItem(BlockMenuItem("Show Next Tab", key: "\t", flags: .control) { [weak self] in self?.browser.selectTab(offset: 1) })
+        tabs.addItem(BlockMenuItem("Show Previous Tab", key: "\t", flags: [.control, .shift]) { [weak self] in self?.browser.selectTab(offset: -1) })
+        tabs.addItem(.separator())
+        for n in 1...9 {
+            tabs.addItem(BlockMenuItem(n == 9 ? "Last Tab" : "Tab \(n)", key: "\(n)") { [weak self] in self?.browser.selectTab(at: n - 1) })
+        }
+        add(tabs, to: main)
+
+        add(commandsMenu, to: main)
+        main.addItem(DevelopMenu.shared.item)
+        DevelopMenu.shared.item.isHidden = !model.devViewOn
+
+        let windowMenu = NSMenu(title: "Window")
+        windowMenu.addItem(withTitle: "Minimize", action: #selector(NSWindow.performMiniaturize(_:)), keyEquivalent: "m")
+        windowMenu.addItem(withTitle: "Zoom", action: #selector(NSWindow.performZoom(_:)), keyEquivalent: "")
+        windowMenu.addItem(.separator())
+        windowMenu.addItem(BlockMenuItem("Kea", key: "") { [weak self] in self?.window.makeKeyAndOrderFront(nil) })
+        add(windowMenu, to: main)
+        NSApp.windowsMenu = windowMenu
+
+        NSApp.mainMenu = main
+    }
+
+    private func add(_ menu: NSMenu, to main: NSMenu) {
+        let item = NSMenuItem()
+        item.submenu = menu
+        main.addItem(item)
+    }
+
+    /// Every command a plugin adds shows here with its shortcut. This is also what makes the shortcut work.
+    private func rebuildCommandsMenu() {
+        commandsMenu.removeAllItems()
+        var taken = Set<String>()
+        var lastPlugin = ""
+        for (item, command) in model.host.registry.commands() {
+            if !lastPlugin.isEmpty, item.pluginID != lastPlugin { commandsMenu.addItem(.separator()) }
+            lastPlugin = item.pluginID
+            let menuItem = BlockMenuItem(command.title, key: "") { [weak self] in
+                self?.showWindow()
+                command.run()
+            }
+            // The first plugin to ask for a shortcut gets it.
+            if let text = command.shortcut, let (key, flags) = Shortcut.parse(text), taken.insert(text.lowercased()).inserted {
+                menuItem.keyEquivalent = key
+                menuItem.keyEquivalentModifierMask = flags
+            }
+            commandsMenu.addItem(menuItem)
+        }
+    }
+
+    private func showWindow() {
+        let front = browser.window ?? window
+        if !front.isVisible || front.isMiniaturized { front.makeKeyAndOrderFront(nil) }
+    }
+
+    private func zoom(_ factor: Double) {
+        guard let view = browser.tab?.webView else { return }
+        view.pageZoom = min(max(view.pageZoom * factor, 0.5), 3)
+    }
+}

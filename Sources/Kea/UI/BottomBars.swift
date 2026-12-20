@@ -1,0 +1,209 @@
+import AppKit
+import KeaCore
+import SwiftUI
+
+/// The things that float at the bottom of the page: the card for a risky step, the take-over bar,
+/// plugins on trial, and short messages.
+struct BottomBars: View {
+    @Environment(\.browser) private var browser
+    private let app = AppModel.shared
+    @Environment(\.theme) private var theme
+
+    var body: some View {
+        let agents = app.agents
+        let trials = app.store.trials.compactMap { app.host.record($0) }
+        VStack(spacing: 10) {
+            if let text = browser.toast {
+                Text(text)
+                    .font(theme.font()).foregroundStyle(theme.ink)
+                    .padding(.horizontal, 14).padding(.vertical, 9)
+                    .panelSurface(radius: 12)
+                    .transition(.move(edge: .bottom).combined(with: .opacity))
+            }
+            ForEach(trials) { record in
+                TrialBar(record: record).transition(.move(edge: .bottom).combined(with: .opacity))
+            }
+            if let approval = agents.approval {
+                ApprovalCard(approval: approval).transition(.scale(scale: 0.96, anchor: .bottom).combined(with: .opacity))
+            }
+            if agents.humanCheckHost != nil {
+                YourTurnCard().transition(.scale(scale: 0.96, anchor: .bottom).combined(with: .opacity))
+            } else if agents.session != nil {
+                TakeOverBar().transition(.move(edge: .bottom).combined(with: .opacity))
+            }
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottom)
+        .padding(.bottom, 16)
+        .padding(.horizontal, 16)
+        .animation(theme.spring, value: agents.approval)
+        .animation(theme.spring, value: agents.session)
+        .animation(theme.spring, value: agents.takenOver)
+        .animation(theme.spring, value: agents.humanCheckHost)
+        .animation(theme.spring, value: browser.toast)
+        .animation(theme.spring, value: trials.map(\.id))
+    }
+}
+
+/// Shows who is working in the page, and lets the user take it over or stop it.
+struct TakeOverBar: View {
+    @Environment(\.browser) private var browser
+    private let app = AppModel.shared
+    @Environment(\.theme) private var theme
+
+    var body: some View {
+        let agents = app.agents
+        HStack(spacing: 12) {
+            if agents.takenOver {
+                Image(systemName: "hand.raised.fill").foregroundStyle(theme.ink.opacity(0.8))
+                Text(agents.waitingReason ?? "You have the page. \(agents.session ?? "The agent") is waiting.")
+                    .font(theme.font()).foregroundStyle(theme.ink)
+                    .fixedSize(horizontal: false, vertical: true)
+                Spacer(minLength: 12)
+                Button("Stop") { agents.stopAll() }.buttonStyle(BarButtonStyle())
+                Button("Hand Back") { agents.handBack() }.buttonStyle(BarButtonStyle(main: true))
+            } else {
+                ZStack {
+                    if agents.activity.isEmpty {
+                        Image(systemName: "cursorarrow.rays").foregroundStyle(theme.ink.opacity(0.8))
+                    } else {
+                        ProgressView().controlSize(.small)
+                    }
+                }
+                .frame(width: 18)
+                VStack(alignment: .leading, spacing: 1) {
+                    Text(agents.inBackground ? "\(agents.session ?? "An agent") is working in the \(agents.workDesk?.name ?? "other") desk" : "\(agents.session ?? "An agent") is working here")
+                        .font(theme.font()).foregroundStyle(theme.ink)
+                    Text(agents.activity.isEmpty ? (agents.inBackground ? "Your tabs are left alone. Watch to see it work." : "Click or type in the page to take over. Esc twice stops it.") : agents.activity)
+                        .font(theme.font(-2)).foregroundStyle(theme.ink2).lineLimit(1)
+                }
+                Spacer(minLength: 12)
+                Button("Stop") { agents.stopAll() }.buttonStyle(BarButtonStyle())
+                if agents.inBackground {
+                    Button("Watch") { if let desk = agents.workDesk { browser.switchDesk(desk) } }.buttonStyle(BarButtonStyle(main: true))
+                }
+            }
+        }
+        .padding(.leading, 14).padding(.trailing, 10).padding(.vertical, 9)
+        .frame(maxWidth: 520)
+        .panelSurface(radius: 14)
+    }
+}
+
+/// A site asks whether the visitor is human. Kea never answers these for anyone: the user passes the
+/// check, then hands the page back.
+struct YourTurnCard: View {
+    @Environment(\.browser) private var browser
+    private let app = AppModel.shared
+    @Environment(\.theme) private var theme
+
+    var body: some View {
+        let agents = app.agents
+        let host = agents.humanCheckHost ?? "This site"
+        HStack(alignment: .top, spacing: 14) {
+            Image(systemName: "hand.raised.fill")
+                .font(.system(size: 18, weight: .medium))
+                .foregroundStyle(theme.ink)
+                .frame(width: 36, height: 36)
+                .background(theme.ink.opacity(0.06), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+            VStack(alignment: .leading, spacing: 5) {
+                Text("Your turn").font(theme.font(1, weight: .semibold)).foregroundStyle(theme.ink)
+                Text("\(host) wants to check that you’re human. Kea never answers these for anyone, \(agents.session.map { $0 == "The Assistant" ? "the Assistant" : $0 } ?? "the Assistant") included. Pass it, then hand the page back.")
+                    .font(theme.font()).foregroundStyle(theme.ink.opacity(0.85))
+                    .lineSpacing(2)
+                    .fixedSize(horizontal: false, vertical: true)
+                if let task = agents.pausedTask {
+                    Text("Paused task: \(task)")
+                        .font(theme.font(-1)).foregroundStyle(theme.ink.opacity(0.6)).lineLimit(2)
+                }
+                HStack(spacing: 8) {
+                    Spacer()
+                    Button("Stop the Task") { agents.stopAll() }.buttonStyle(BarButtonStyle())
+                    if agents.inBackground {
+                        Button("Show the Page") { if let desk = agents.workDesk { browser.switchDesk(desk) } }.buttonStyle(BarButtonStyle())
+                    }
+                    Button { agents.handBack() } label: {
+                        HStack(spacing: 5) { Text("Hand Back"); Text("⌘↩").fontWeight(.regular) }
+                    }
+                    .buttonStyle(BarButtonStyle(main: true))
+                    .keyboardShortcut(.return, modifiers: .command)
+                }
+                .padding(.top, 8)
+            }
+        }
+        .padding(.leading, 18).padding(.trailing, 16).padding(.top, 16).padding(.bottom, 14)
+        .frame(width: 500, alignment: .leading)
+        .panelSurface(radius: 16)
+    }
+}
+
+/// A risky step, waiting for the user. Only a real click here answers it.
+struct ApprovalCard: View {
+    let approval: AgentGate.Approval
+    private let app = AppModel.shared
+    @Environment(\.theme) private var theme
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text("\(approval.who) is asking").font(theme.font(-2, weight: .medium)).foregroundStyle(theme.ink2)
+            Text(approval.title).font(theme.font(2, weight: .semibold, title: true)).foregroundStyle(theme.ink)
+                .fixedSize(horizontal: false, vertical: true)
+            Text(approval.reason).font(theme.font()).foregroundStyle(theme.ink2).fixedSize(horizontal: false, vertical: true)
+            HStack(spacing: 8) {
+                Spacer()
+                Button("Don’t Allow") { app.agents.answer(approval.id, allow: false) }.buttonStyle(BarButtonStyle())
+                if approval.canRemember {
+                    Button("Always Allow") { app.agents.answer(approval.id, .always) }.buttonStyle(BarButtonStyle())
+                        .help("Don’t ask again when \(approval.who) connects. Risky steps still ask.")
+                }
+                Button(approval.allowLabel) { app.agents.answer(approval.id, allow: true) }.buttonStyle(BarButtonStyle(main: true))
+            }
+            .padding(.top, 6)
+        }
+        .padding(16)
+        .frame(width: 440, alignment: .leading)
+        .panelSurface()
+    }
+}
+
+/// A plugin or look that is live but not kept yet.
+struct TrialBar: View {
+    let record: PluginRecord
+    private let app = AppModel.shared
+    @Environment(\.theme) private var theme
+
+    var body: some View {
+        let manifest = record.manifest
+        let reads = manifest.permissions.compactMap { PluginPermission(rawValue: $0)?.plainWords }
+        HStack(spacing: 12) {
+            Image(systemName: manifest.kind == "look" ? "paintpalette" : "puzzlepiece.extension").foregroundStyle(theme.ink2)
+            VStack(alignment: .leading, spacing: 1) {
+                Text(manifest.kind == "look" ? "Trying the look “\(manifest.name)”" : "Trying “\(manifest.name)”")
+                    .font(theme.font()).foregroundStyle(theme.ink)
+                Text(detail(reads: reads, hosts: manifest.hosts, origin: record.origin))
+                    .font(theme.font(-2)).foregroundStyle(theme.ink2).lineLimit(2)
+            }
+            Spacer(minLength: 12)
+            Button("Undo") {
+                app.store.undo(record.id)
+                if app.host.record(record.id) == nil { app.setPageAccess(record.manifest, allow: nil) }
+            }
+            .buttonStyle(BarButtonStyle())
+            Button("Keep") { keep() }.buttonStyle(BarButtonStyle(main: true))
+        }
+        .padding(.leading, 14).padding(.trailing, 10).padding(.vertical, 9)
+        .frame(maxWidth: 560)
+        .panelSurface(radius: 14)
+    }
+
+    private func detail(reads: [String], hosts: [String], origin: PluginOrigin) -> String {
+        var parts = [origin.plainWords]
+        if record.manifest.kind != "look" { parts.append("Can use: " + (reads.isEmpty ? "nothing outside itself" : reads.joined(separator: "; "))) }
+        if !hosts.isEmpty { parts.append("Sends to: " + hosts.joined(separator: ", ")) }
+        return parts.joined(separator: ". ") + "."
+    }
+
+    private func keep() {
+        app.store.keep(record.id)
+        if record.manifest.kind == "look", let look = record.manifest.look { app.useLook(look.id, record: false) }
+    }
+}
