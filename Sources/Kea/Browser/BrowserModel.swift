@@ -46,6 +46,17 @@ final class BrowserModel {
     var allSizes: AllSizesModel?
     /// The Board of the desk on screen is open.
     var boardOpen = false
+    /// Asking which board a new clip goes on.
+    var boardPick: BoardPick?
+    /// A board being renamed, or about to be deleted.
+    var boardRenaming: ClipsModel.Board?
+    var boardDeleting: ClipsModel.Board?
+    /// A folder of bookmarks or a bookmark being renamed.
+    var markEditing: MarkEdit?
+    /// The bookmark card under the address bar shows.
+    var bookmarkOpen = false
+    /// The address bar's bookmark button is on screen, so ⌘D can open its card.
+    @ObservationIgnored var bookmarkButtonShown = false
     var postOnceOpen = false
     var makingApp = false
     var inspectHover: InspectBox?
@@ -75,6 +86,8 @@ final class BrowserModel {
     static let panelMaxWidth: CGFloat = 640
 
     @ObservationIgnored weak var window: NSWindow?
+    /// The tab whose start page box has the typing focus. While it is empty, ⇧Tab and ⌘Z still work on tabs.
+    @ObservationIgnored var startFieldTab: String?
     @ObservationIgnored private var toastTask: Task<Void, Never>?
     @ObservationIgnored private var wantedPanels: [String]?
 
@@ -107,13 +120,13 @@ final class BrowserModel {
     // MARK: Tabs
 
     @discardableResult
-    func newTab(url: URL? = nil, select: Bool = true, in owner: Desk? = nil) -> WebTab {
+    func newTab(url: URL? = nil, select: Bool = true, in owner: Desk? = nil, trail: Data? = nil) -> WebTab {
         let tab = WebTab(desk: owner ?? desk)
         add(tab, select: select)
         // A new tab opens the page chosen in Settings (Google at first), so the site's own search box
         // is the only one on screen. With no page chosen it shows Kea's start page.
         if let target = url ?? URL(string: app.settings.newTabPage).flatMap({ ["http", "https"].contains($0.scheme ?? "") ? $0 : nil }) {
-            tab.load(target)
+            if trail != nil { tab.open(target, trail: trail) } else { tab.load(target) }
         }
         return tab
     }
@@ -185,21 +198,32 @@ final class BrowserModel {
     }
 
     func close(_ tab: WebTab) {
+        // A PDF with changes that were not saved asks before its tab goes.
+        if let pdf = tab.pdf, pdf.hasChanges {
+            if self.tab?.id != tab.id { select(tab) }
+            Task { @MainActor in
+                guard await pdf.confirmLeaving() else { return }
+                tab.pdf = nil
+                self.close(tab)
+            }
+            return
+        }
         let owner = tab.desk
         guard let index = owner.tabs.firstIndex(where: { $0.id == tab.id }) else { return }
         TabKeys.remember(tab, at: index)
+        app.trails.remove(tab.trailKey)
         removeFromSplit(tab)
         owner.tabs.remove(at: index)
         WebInspector.close(tab)
+        Casting.shared.left(tab)
         tab.webView.stopLoading()
         tab.host.removeFromSuperview()
-        if owner.selectedID == tab.id {
-            owner.selectedID = owner.tabs.isEmpty ? nil : owner.tabs[min(index, owner.tabs.count - 1)].id
-        }
-        // Every window that showed it moves to the tab next to it.
-        for window in app.browsers where window.picked[owner.id] == tab.id {
-            window.picked[owner.id] = owner.tabs.isEmpty ? nil : owner.tabs[min(index, owner.tabs.count - 1)].id
-        }
+        // The tab next to it in the list takes over. A pinned site's tab never does: with no tab left in the list,
+        // the window shows the start page.
+        let next = owner.tabs[index...].first { $0.pinID == nil } ?? owner.tabs[..<index].last { $0.pinID == nil }
+        if owner.selectedID == tab.id { owner.selectedID = next?.id }
+        // Every window that showed it moves there too.
+        for window in app.browsers where window.picked[owner.id] == tab.id { window.picked[owner.id] = next?.id }
         if owner.id == deskID { self.tab?.wake() }
         app.save()
     }
@@ -230,6 +254,13 @@ final class BrowserModel {
     func switchDesk(_ desk: Desk) {
         if ghost, !desk.isGhost { endGhost(to: desk); return }
         deskID = desk.id
+        // A pinned site that is not loaded stays that way until you click its pin: coming to its desk shows
+        // the tab you used last there, or the start page.
+        if let pin = tab, pin.pinID != nil, pin.pendingURL != nil {
+            let other = desk.tabs.filter { $0.pinID == nil }.max { $0.lastSeen < $1.lastSeen }
+            picked[desk.id] = other?.id
+            if desk.selectedID == pin.id { desk.selectedID = other?.id }
+        }
         tab?.wake()
         app.save()
     }

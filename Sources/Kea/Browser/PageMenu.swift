@@ -103,6 +103,9 @@ import KeaCore
         if let tab, tab.hasVideo, isOn("kea.downloads") {
             rows.append(row("Save Video from This Page…", "film.fill") { Downloads.shared.videoPicker = tab.id })
         }
+        if let tab, tab.hasVideo || Casting.shared.session?.tab === tab {
+            rows += Casting.shared.menuRows(for: tab)
+        }
         let shown = Set(buttons.map(\.id))
         for (item, command) in commands where !shown.contains(item.id) {
             let entry = row(command.title, command.symbol ?? "puzzlepiece.extension.fill", run: command.run)

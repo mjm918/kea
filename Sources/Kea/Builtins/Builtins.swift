@@ -1,5 +1,6 @@
 import AppKit
 import KeaCore
+import SwiftUI
 
 /// The plugins that ship inside Kea. They use the same host and the same slots as plugins you add,
 /// so each one can be switched off and everything it added goes away.
@@ -35,6 +36,7 @@ enum Builtins {
         PluginManifest(id: "kea.video-notes", name: "Video Notes", summary: "⌥⌘V: the words of a video beside it. Click a line to jump there, and write notes at the moment you are on.", native: "video-notes"),
         PluginManifest(id: "kea.routines", name: "Routines", summary: "Save a job you asked the Assistant to do, and run it again in one click, from Shortcuts or a kea:// link.", native: "routines"),
         PluginManifest(id: "kea.find", name: "Find on Page", summary: "⌘F: find words on the open page.", native: "find"),
+        PluginManifest(id: "kea.pdf-editor", name: "PDF Editor", summary: "⇧⌘E: mark up, fill in and sign a PDF, move its pages around, save and print it.", native: "pdf-editor"),
         PluginManifest(id: "kea.browser-tools", name: "Browser Tools", summary: "Lets the Assistant and outside agents read and act on pages.", native: "browser-tools"),
         PluginManifest(id: "kea.maker-tools", name: "Make It Yours", summary: "Lets agents add features and looks. Each one starts on trial.", native: "maker-tools"),
         PluginManifest(id: "kea.look.paper", name: "Paper", summary: "Warm paper, serif titles, solid panels.", kind: "look", look: Looks.paper),
@@ -49,6 +51,7 @@ enum Builtins {
         host.registerNative("assistant") { AssistantPlugin() }
         host.registerNative("ad-blocker") { AdBlockerPlugin() }
         host.registerNative("find") { FindPlugin() }
+        host.registerNative("pdf-editor") { PDFEditorPlugin() }
         host.registerNative("ghost") { GhostPlugin() }
         host.registerNative("passwords") { PasswordsPlugin() }
         host.registerNative("downloads") { DownloadsPlugin() }
@@ -190,9 +193,13 @@ final class DeskSidebarPlugin: NativePlugin {
             browser.newTab()
             browser.showPanel(panel)
         }))
-        ctx.add(.command, "save-page", order: 12, .command(.init(title: "Save Page", subtitle: "To a folder in this desk", symbol: "folder.badge.plus", shortcut: "cmd+d") {
-            if let tab = browser.tab { AppModel.shared.savePage(tab) }
-            browser.showPanel(panel)
+        ctx.add(.sidebarSection, "bookmarks", order: 30, .panel(.init(title: "Bookmarks", symbol: "bookmark", content: .native("bookmarks"))))
+        ctx.add(.command, "save-page", order: 12, .command(.init(title: "Bookmark This Page", subtitle: "Keeps it in this desk’s bookmarks", symbol: "bookmark.fill", shortcut: "cmd+d") {
+            guard let tab = browser.tab else { return }
+            // With the address bar in view, its card opens (name, folder, remove). Without it, a note says where the page went.
+            if browser.bookmarkButtonShown, AppModel.shared.savePage(tab, quiet: true) != nil { browser.bookmarkOpen = true } else {
+                AppModel.shared.savePage(tab)
+            }
         }))
         ctx.add(.command, "pin-site", order: 13, .command(.init(title: "Pin Site", subtitle: "Keep it as a tile at the top of the sidebar", symbol: "pin.fill") {
             if let tab = browser.tab { AppModel.shared.pin(tab) }
@@ -212,9 +219,18 @@ final class ClipsPlugin: NativePlugin {
         }
         let app = AppModel.shared
         app.clipsOn = true
-        ctx.add(.sidebarSection, "section", order: 50, .panel(.init(title: "Board", content: .native("clips"))))
+        ctx.add(.sidebarSection, "section", order: 50, .panel(.init(title: "Board", symbol: "square.grid.2x2", content: .native("clips"))))
         ctx.add(.command, "board", order: 39, .command(.init(title: "Show the Board", subtitle: "Clips, pictures and notes for this desk", symbol: "square.grid.2x2", shortcut: "ctrl+cmd+b") {
             app.browser.boardOpen.toggle()
+        }))
+        ctx.add(.command, "new-board", order: 39, .command(.init(title: "New Board", subtitle: "Another board for this desk", symbol: "plus.square.on.square", shortcut: "ctrl+shift+cmd+b") {
+            app.browser.newBoard(in: app.browser.deskID)
+        }))
+        ctx.add(.command, "next-board", order: 39, .command(.init(title: "Next Board", symbol: "chevron.right", shortcut: "ctrl+cmd+right") {
+            withAnimation(app.theme.spring) { _ = app.clips.step(1, in: app.browser.deskID) }
+        }))
+        ctx.add(.command, "previous-board", order: 39, .command(.init(title: "Previous Board", symbol: "chevron.left", shortcut: "ctrl+cmd+left") {
+            withAnimation(app.theme.spring) { _ = app.clips.step(-1, in: app.browser.deskID) }
         }))
         ctx.add(.command, "note", order: 41, .command(.init(title: "New Note on the Board", symbol: "note.text.badge.plus") {
             app.clips.addNote(desk: app.browser.desk.id)
@@ -230,6 +246,7 @@ final class ClipsPlugin: NativePlugin {
         ctx.onUnload {
             app.clipsOn = false
             app.browser.boardOpen = false
+            app.browser.finishPick(nil)
         }
         let clip = { Task { @MainActor in await AppModel.shared.clips.clipSelection(in: AppModel.shared.browser.tab) } }
         ctx.add(.command, "clip", order: 40, .command(.init(title: "Clip Selected Text", subtitle: "Keep it in the sidebar", symbol: "scissors", shortcut: "ctrl+cmd+c") { _ = clip() }))
@@ -314,6 +331,8 @@ final class FindPlugin: NativePlugin {
         ctx.add(.pageLayer, "bar", .panel(.init(title: "Find", content: .native("find-bar"))))
         ctx.add(.command, "find", order: 24, .command(.init(title: "Find on Page", symbol: "magnifyingglass", shortcut: "cmd+f") {
             guard browser.tab?.url != nil else { return }
+            // The PDF editor has its own search field.
+            if let pdf = browser.tab?.pdf { pdf.searchFocus += 1; return }
             browser.findOpen = true
         }))
         ctx.onUnload { browser.findOpen = false }
@@ -325,7 +344,10 @@ final class BrowserToolsPlugin: NativePlugin {
         for (i, tool) in BrowserTools.all().enumerated() { ctx.add(.agentTool, tool.name, order: i, .tool(tool)) }
         #if DEBUG
         // For checking the screens of a test build. Not in the app people use.
-        if ProcessInfo.processInfo.environment["KEA_UI_TEST"] == "1" { ctx.add(.agentTool, "debug_ui", order: 999, .tool(DebugTools.ui)) }
+        if ProcessInfo.processInfo.environment["KEA_UI_TEST"] == "1" {
+            ctx.add(.agentTool, "debug_ui", order: 999, .tool(DebugTools.ui))
+            DebugExceptions.watch()
+        }
         #endif
     }
 }

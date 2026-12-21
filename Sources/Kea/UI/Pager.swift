@@ -8,6 +8,8 @@ struct Pager<Page: Identifiable, Content: View>: View {
     let pages: [Page]
     @Binding var current: Page.ID
     var spring: Animation = .spring(response: 0.32, dampingFraction: 0.86)
+    /// A pager that lies over or inside another has the higher level: a swipe on it is its own.
+    var level = 0
     @ViewBuilder var content: (Page) -> Content
 
     /// How far the fingers have pulled the pages sideways.
@@ -32,10 +34,11 @@ struct Pager<Page: Identifiable, Content: View>: View {
             .offset(x: -CGFloat(index) * width + pull)
             .animation(spring, value: index)
             .simultaneousGesture(
-                DragGesture(minimumDistance: 24)
+                DragGesture(minimumDistance: 24, coordinateSpace: .global)
                     .onChanged { drag in
                         let dx = drag.translation.width, dy = drag.translation.height
-                        if !dragging { guard abs(dx) > abs(dy) * 1.5 else { return }; dragging = true }
+                        // A drag that starts on a pager inside this one (the stack of boards) is that pager's.
+                        if !dragging { guard abs(dx) > abs(dy) * 1.5, watcher.owns(drag.startLocation) else { return }; dragging = true }
                         pull = eased(dx, index: index)
                     }
                     .onEnded { _ in
@@ -58,6 +61,7 @@ struct Pager<Page: Identifiable, Content: View>: View {
     }
 
     private func connect(index: Int, width: CGFloat) {
+        watcher.level = level
         watcher.moved = { step in
             let pastEnd = (index == 0 && pull + step > 0) || (index == pages.count - 1 && pull + step < 0)
             pull += pastEnd ? step * 0.25 : step
@@ -93,29 +97,67 @@ final class SwipeWatcher {
     /// For a wheel with no touch surface: one page at a time.
     var stepped: (Int) -> Void = { _ in }
 
+    /// Where two watchers cover the same spot, the one with the higher level takes the swipe.
+    var level = 0
+    /// A view that lies under the watched part. When set, the part's place is read from it at the moment of each
+    /// swipe, so it is right after the part has scrolled, and only what shows of it counts.
+    weak var marker: NSView?
+
+    /// Where the watched part is now, in the window, measured from the top left.
+    private var area: CGRect {
+        guard let marker else { return frame }
+        guard let content = marker.window?.contentView else { return .zero }
+        // What a scroll view around it lets through. (It can come back larger than the view itself: keep to the view.)
+        let shown = marker.visibleRect.intersection(marker.bounds)
+        guard !shown.isEmpty else { return .zero }
+        let inWindow = marker.convert(shown, to: nil)
+        return CGRect(x: inWindow.minX, y: content.bounds.height - inWindow.maxY, width: inWindow.width, height: inWindow.height)
+    }
+
     private enum Mode { case idle, undecided, sideways, notOurs, gliding }
     private var mode = Mode.idle
     private var monitor: Any?
     private var wheel: CGFloat = 0
     private var lastStep = Date.distantPast
+    /// The watchers that are listening now.
+    private static var live: [SwipeWatcher] = []
+
+    init(level: Int = 0) { self.level = level }
 
     func start() {
         guard monitor == nil else { return }
         monitor = NSEvent.addLocalMonitorForEvents(matching: .scrollWheel) { [weak self] event in
             MainActor.assumeIsolated { self?.take(event) ?? false } ? nil : event
         }
+        Self.live.append(self)
     }
 
     func stop() {
         if let monitor { NSEvent.removeMonitor(monitor) }
         monitor = nil
         mode = .idle
+        Self.live.removeAll { $0 === self }
+    }
+
+    #if DEBUG
+    /// For test runs: moves the listening watcher of one level as fingers would, and lets go when asked.
+    static func testPull(level: Int, by distance: CGFloat, letGo: Bool) -> String {
+        guard let watcher = live.last(where: { $0.level == level }) else { return "no watcher at level \(level)" }
+        if distance != 0 { for _ in 0..<8 { watcher.moved(distance / 8) } }
+        if letGo { watcher.ended() }
+        return "live=\(live.map { "\($0.level)@\(Int($0.area.minX)),\(Int($0.area.minY)) \(Int($0.area.width))x\(Int($0.area.height))" }.joined(separator: " "))"
+    }
+    #endif
+
+    /// This point (in the window, from the top left) is on this watcher, and on no watcher above it.
+    func owns(_ point: CGPoint) -> Bool {
+        area.contains(point) && !Self.live.contains { $0 !== self && $0.level > level && $0.area.contains(point) }
     }
 
     private func inside(_ event: NSEvent) -> Bool {
         guard let view = event.window?.contentView else { return false }
         let p = event.locationInWindow
-        return frame.contains(CGPoint(x: p.x, y: view.bounds.height - p.y))
+        return owns(CGPoint(x: p.x, y: view.bounds.height - p.y))
     }
 
     /// True when the event belonged to a sideways swipe on the pager. It is then used up.
@@ -155,4 +197,17 @@ final class SwipeWatcher {
         }
         return true
     }
+}
+
+/// An empty view under a part of the window, so its place can be asked for at any moment.
+struct PlaceMarker: NSViewRepresentable {
+    let found: (NSView) -> Void
+
+    func makeNSView(context: Context) -> NSView {
+        let view = NSView()
+        DispatchQueue.main.async { found(view) }
+        return view
+    }
+
+    func updateNSView(_ view: NSView, context: Context) {}
 }

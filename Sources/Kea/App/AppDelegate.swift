@@ -4,8 +4,13 @@ import KeaCore
 import SwiftUI
 
 /// A menu item that runs a block.
-final class BlockMenuItem: NSMenuItem {
+final class BlockMenuItem: NSMenuItem, NSMenuItemValidation {
     private var block: (@MainActor () -> Void)?
+    /// Runs before the menu shows the item and before its shortcut fires: it can set the title, and says
+    /// whether the item can be picked now.
+    var check: (@MainActor (NSMenuItem) -> Bool)?
+
+    func validateMenuItem(_ menuItem: NSMenuItem) -> Bool { MainActor.assumeIsolated { check?(self) ?? true } }
 
     convenience init(_ title: String, key: String = "", flags: NSEvent.ModifierFlags = .command, _ block: @escaping @MainActor () -> Void) {
         self.init(title: title, action: #selector(fire), keyEquivalent: key)
@@ -69,10 +74,27 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         return true
     }
 
+    /// Quitting with PDF changes that were not saved asks first.
+    func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        let unsaved = PDFEditorPlugin.unsaved
+        guard let first = unsaved.first else { return .terminateNow }
+        let alert = NSAlert()
+        alert.messageText = unsaved.count == 1 ? "A PDF has changes you did not save" : "\(unsaved.count) PDFs have changes you did not save"
+        alert.informativeText = "If you quit now, those changes are lost."
+        alert.addButton(withTitle: "Review")
+        alert.addButton(withTitle: "Quit Anyway")
+        guard alert.runModal() == .alertFirstButtonReturn else { return .terminateNow }
+        showWindow()
+        if browser.deskID != first.desk.id { browser.switchDesk(to: first.desk.id) }
+        browser.select(first)
+        return .terminateCancel
+    }
+
     func applicationWillTerminate(_ notification: Notification) {
+        Casting.shared.quit()
         Updater.shared.installOnQuit()
         Downloads.shared.stopAll()
-        model.saveNow()
+        model.saveNow(everyTrail: true)
         model.mcp.stop()
     }
 
@@ -85,6 +107,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             browser.newTab(url: url)
             return true
         }
+        // Passwords and passkeys another password manager is handing over.
+        if PasswordsImport.handles(userActivity) {
+            showWindow()
+            PasswordsImport.begin(userActivity)
+            return true
+        }
         guard userActivity.activityType == CSSearchableItemActionType,
               let id = userActivity.userInfo?[CSSearchableItemActivityIdentifier] as? String else { return false }
         SpotlightIndex.open(id)
@@ -94,13 +122,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     func application(_ application: NSApplication, open urls: [URL]) {
         let web = urls.filter { ["http", "https", "file", "kea"].contains($0.scheme?.lowercased() ?? "") }
         guard launched else { pendingURLs += web; return }
-        for url in web {
+        for url in web where !url.isFileURL {
             if url.scheme?.lowercased() == "kea" {
                 if let link = KeaLink(url) { model.handle(link) } else { model.toast("Kea doesn’t know the link \(url.absoluteString).") }
             } else {
                 browser.newTab(url: url)
             }
         }
+        // Files dropped on the Dock icon, or opened with Kea from Finder.
+        FileDrop.open(web.filter(\.isFileURL), in: browser)
         (browser.window ?? window).makeKeyAndOrderFront(nil)
     }
 
@@ -178,16 +208,56 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         file.addItem(BlockMenuItem("New Tab", key: "t") { [weak self] in self?.showWindow(); self?.browser.newTab() })
         file.addItem(BlockMenuItem("Reopen Closed Tab", key: "t", flags: [.command, .shift]) { [weak self] in self?.browser.reopenClosedTab() })
         file.addItem(BlockMenuItem("Open Location…", key: "l") { [weak self] in self?.showWindow(); self?.browser.openLocation() })
+        file.addItem(BlockMenuItem("Open File…", key: "o") { [weak self] in self?.showWindow(); PDFEditorPlugin.openFile() })
+        // For a tab that shows a file from this Mac.
+        let reveal = BlockMenuItem("Show in Finder", key: "o", flags: [.command, .option]) { [weak self] in
+            if let file = self?.browser.tab?.localFile { FileFacts.reveal(file) }
+        }
+        reveal.check = { [weak self] _ in self?.browser.tab?.localFile != nil }
+        file.addItem(reveal)
+        let openWith = BlockMenuItem("Open in Its App", key: "o", flags: [.command, .shift]) { [weak self] in
+            if let file = self?.browser.tab?.localFile, let app = FileFacts.editor(of: file) { FileFacts.open(file, with: app.at) }
+        }
+        openWith.check = { [weak self] item in
+            let app = self?.browser.tab?.localFile.flatMap { FileFacts.editor(of: $0) }
+            item.title = app.map { "Open in \($0.name)" } ?? "Open in Its App"
+            return app != nil
+        }
+        file.addItem(openWith)
         file.addItem(.separator())
         file.addItem(BlockMenuItem("Import from Browser…", key: "") { BrowserImport.open() })
         file.addItem(BlockMenuItem("Import from File…", key: "") { BrowserImport.chooseFile() })
+        file.addItem(.separator())
+        let save = BlockMenuItem("Save", key: "s") { [weak self] in self?.browser.tab?.pdf?.save() }
+        save.check = { [weak self] _ in self?.browser.tab?.pdf != nil }
+        file.addItem(save)
+        let saveAs = BlockMenuItem("Save As…", key: "s", flags: [.command, .shift]) { [weak self] in self?.browser.tab?.pdf?.saveAs() }
+        saveAs.check = { [weak self] _ in self?.browser.tab?.pdf != nil }
+        file.addItem(saveAs)
+        file.addItem(.separator())
+        file.addItem(BlockMenuItem("Print…", key: "p") { [weak self] in self?.browser.tab?.printPage() })
+        file.addItem(BlockMenuItem("Export as PDF…", key: "") { [weak self] in self?.browser.tab?.exportPDF() })
         file.addItem(.separator())
         file.addItem(BlockMenuItem("Share…", key: "") { [weak self] in
             guard let self, let tab = self.browser.tab, tab.url != nil else { return }
             Devices.share(tab, in: self.browser)
         })
         file.addItem(BlockMenuItem("AirDrop…", key: "") { [weak self] in if let tab = self?.browser.tab { Devices.airDrop(tab) } })
-        file.addItem(BlockMenuItem("Cast Video to TV…", key: "") { [weak self] in
+        let cast = BlockMenuItem("Cast Video to TV", key: "t", flags: [.command, .control]) { [weak self] in
+            Casting.shared.toggle(self?.browser.tab)
+        }
+        cast.check = { [weak self] item in
+            let casting = Casting.shared
+            let tab = self?.browser.tab
+            if let session = casting.session, session.tab === tab {
+                item.title = "Stop Casting to \(session.device.name)"
+                return true
+            }
+            item.title = casting.preferred.map { "Cast Video to \($0.name)" } ?? "Cast Video to a TV…"
+            return tab?.hasVideo == true
+        }
+        file.addItem(cast)
+        file.addItem(BlockMenuItem("AirPlay Video…", key: "") { [weak self] in
             guard let tab = self?.browser.tab else { return }
             Task { await Devices.cast(tab) }
         })
@@ -213,7 +283,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         let view = NSMenu(title: "View")
         view.addItem(BlockMenuItem("Stop Loading", key: ".") { [weak self] in self?.browser.tab?.webView.stopLoading() })
         view.addItem(.separator())
-        view.addItem(BlockMenuItem("Actual Size", key: "0") { [weak self] in self?.browser.tab?.webView.pageZoom = 1 })
+        view.addItem(BlockMenuItem("Actual Size", key: "0") { [weak self] in
+            if let pdf = self?.browser.tab?.pdf { pdf.zoom(to: 1) } else { self?.browser.tab?.webView.pageZoom = 1 }
+        })
         view.addItem(BlockMenuItem("Zoom In", key: "+") { [weak self] in self?.zoom(1.1) })
         view.addItem(BlockMenuItem("Zoom Out", key: "-") { [weak self] in self?.zoom(1 / 1.1) })
         view.addItem(.separator())
@@ -224,6 +296,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         let tabs = NSMenu(title: "Tabs")
         tabs.addItem(BlockMenuItem("Show Next Tab", key: "\t", flags: .control) { [weak self] in self?.browser.selectTab(offset: 1) })
         tabs.addItem(BlockMenuItem("Show Previous Tab", key: "\t", flags: [.control, .shift]) { [weak self] in self?.browser.selectTab(offset: -1) })
+        tabs.addItem(.separator())
+        let mute = BlockMenuItem("Mute Tab", key: "m", flags: .control) { [weak self] in self?.browser.tab?.toggleMuted() }
+        mute.check = { [weak self] item in
+            let tab = self?.browser.tab
+            item.title = tab?.muted == true ? "Unmute Tab" : "Mute Tab"
+            return tab?.canMute == true
+        }
+        tabs.addItem(mute)
         tabs.addItem(.separator())
         for n in 1...9 {
             tabs.addItem(BlockMenuItem(n == 9 ? "Last Tab" : "Tab \(n)", key: "\(n)") { [weak self] in self?.browser.selectTab(at: n - 1) })
@@ -278,6 +358,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     }
 
     private func zoom(_ factor: Double) {
+        if let pdf = browser.tab?.pdf { return pdf.zoom(by: factor) }
         guard let view = browser.tab?.webView else { return }
         view.pageZoom = min(max(view.pageZoom * factor, 0.5), 3)
     }

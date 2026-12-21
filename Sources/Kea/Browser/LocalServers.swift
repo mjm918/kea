@@ -14,7 +14,7 @@ final class LocalServersPlugin: NativePlugin {
             if servers.list.isEmpty {
                 if let id = section { ctx.remove(id); section = nil }
             } else if section == nil {
-                section = ctx.add(.sidebarSection, "section", order: 45, .panel(.init(title: "Local Servers", content: .native("local-servers"))))
+                section = ctx.add(.sidebarSection, "section", order: 45, .panel(.init(title: "Local Servers", symbol: "server.rack", content: .native("local-servers"))))
             }
             commands.forEach(ctx.remove)
             commands = servers.list.map { server in

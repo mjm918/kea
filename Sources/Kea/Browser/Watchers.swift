@@ -254,7 +254,7 @@ final class WatchersPlugin: NativePlugin {
             if watchers.list.isEmpty {
                 if let id = section { ctx.remove(id); section = nil }
             } else if section == nil {
-                section = ctx.add(.sidebarSection, "section", order: 35, .panel(.init(title: "Watching", content: .native("watchers"))))
+                section = ctx.add(.sidebarSection, "section", order: 35, .panel(.init(title: "Watching", symbol: "eye", content: .native("watchers"))))
             }
         }
         if let folder = app.host.dataDirectory?.appendingPathComponent("kea.watchers", isDirectory: true) { watchers.load(from: folder) }

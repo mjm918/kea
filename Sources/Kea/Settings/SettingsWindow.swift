@@ -29,6 +29,8 @@ enum SettingsWindow {
         Pane(id: "passwords", title: "Passwords", symbol: "key.fill", words: "passwords logins sign in accounts keychain import csv"),
         Pane(id: "privacy", title: "Privacy", symbol: "hand.raised.fill", words: "cookies site data website data clear browsing history cache sign out"),
         Pane(id: "blocking", title: "Ad Blocking", symbol: "shield.fill", words: "ads trackers easylist easyprivacy blocker sites"),
+        Pane(id: "sites", title: "Sites", symbol: "checklist.checked", words: "permissions camera microphone location screen sharing notifications allow websites"),
+        Pane(id: "casting", title: "TVs", symbol: "tv.fill", words: "cast casting chromecast google cast tv television video screen devices pair add airplay"),
     ]
 
     static func make() -> NSWindow {
@@ -81,6 +83,8 @@ private struct SettingsRoot: View {
                 case "agents": AgentsPane()
                 case "assistant": ModelsPane()
                 case "blocking": BlockingPane()
+                case "sites": SitesPane()
+                case "casting": CastPane()
                 case "privacy": PrivacyPane()
                 case "passwords": PasswordsPane()
                 default: GeneralPane()

@@ -1,6 +1,13 @@
 #if DEBUG
 import AppKit
+import UniformTypeIdentifiers
+import AVFoundation
+import WebKit
+import CoreBluetooth
+import AuthenticationServices
+import CryptoKit
 import KeaCore
+import SwiftUI
 
 /// Lets a test build be driven for screen checks: press the bars' buttons, open panels, switch looks.
 /// Compiled into debug builds only, and only on when KEA_UI_TEST=1. Release builds do not have it.
@@ -81,6 +88,30 @@ enum DebugTools {
         case "peek":
             // Point at a tab by its title (or "off").
             if value == "off" { TabPeek.shared.hide(now: true); break }
+            // "mark:<title>" points at a bookmark in the sidebar.
+            if value.hasPrefix("mark:") {
+                let name = String(value.dropFirst(5))
+                let desk = app.browser.desk
+                if let link = desk.saved.flatMap(\.links).first(where: { $0.title.localizedCaseInsensitiveContains(name) || $0.url.contains(name) }),
+                   let row = TabPeek.shared.rows["pin:" + link.id] {
+                    let key = AppModel.bookmarkKey(link.url)
+                    let open = desk.tabs.first { $0.url.map { AppModel.bookmarkKey($0.absoluteString) } == key }
+                    TabPeek.shared.point(at: link, tab: open, icon: nil, row: row, in: app.browser)
+                    try? await Task.sleep(for: .milliseconds(900))
+                    return ToolOutput("row=\(Int(row.minX)),\(Int(row.minY)) \(Int(row.width))x\(Int(row.height)) showing=\(TabPeek.shared.showing?.id ?? "-") picture=\(PinPictures.picture(for: link) != nil) openTab=\(open != nil)")
+                }
+                return ToolOutput("no such bookmark row")
+            }
+            // "pin:<title>" points at a pinned site.
+            if value.hasPrefix("pin:") {
+                let name = String(value.dropFirst(4))
+                let desk = app.browser.desk
+                if let link = desk.pinned.first(where: { $0.title.localizedCaseInsensitiveContains(name) || $0.url.contains(name) }),
+                   let row = TabPeek.shared.rows["pin:" + link.id] {
+                    TabPeek.shared.point(at: link, tab: app.pinTab(link.id, in: desk), icon: nil, row: row, in: app.browser)
+                }
+                break
+            }
             if let tab = app.browser.desk.tabs.first(where: { $0.title.localizedCaseInsensitiveContains(value) || $0.id == value }),
                let row = TabPeek.shared.rows[tab.id] {
                 TabPeek.shared.point(at: tab, row: row, in: app.browser)
@@ -96,6 +127,26 @@ enum DebugTools {
             if let png = app.browser.shot?.png() { try? png.write(to: URL(fileURLWithPath: value)) }
         case "delete_desk": if let desk = app.desks.first(where: { $0.name == value }) { app.deleteDesk(desk) }
         case "pin": if let tab = app.browser.tab { app.pin(tab) }
+        case "pin_open":
+            // Clicks a pinned site, by its title or address.
+            let desk = app.browser.desk
+            if let link = desk.pinned.first(where: { $0.title.localizedCaseInsensitiveContains(value) || $0.url.contains(value) }) {
+                app.openPin(link, in: desk, browser: app.browser)
+            }
+        case "pin_close":
+            // What Close Tab in a pin's menu does, by the pin's title or address.
+            let desk = app.browser.desk
+            if let link = desk.pinned.first(where: { $0.title.localizedCaseInsensitiveContains(value) || $0.url.contains(value) }),
+               let tab = app.pinTab(link.id, in: desk) {
+                app.browser.close(tab)
+            }
+            fallthrough
+        case "tab_state":
+            // What the window shows, and each tab of the desk: "pin" for a pinned site's tab, "asleep" while not loaded.
+            let browser = app.browser
+            let tabs = browser.desk.tabs.map { "\($0.title.prefix(18))\($0.pinID != nil ? " pin" : "")\($0.pendingURL != nil ? " asleep" : "")" }
+            let shown = browser.tab.map { "\($0.title.prefix(18))\($0.pinID != nil ? " (pin)" : "")\($0.isStartPage ? " (start)" : "")" } ?? "none"
+            return ToolOutput("desk=\(browser.desk.name) shown=\(shown) tabs=[\(tabs.joined(separator: " | "))] pins=\(browser.desk.pinned.count)")
         case "history": app.browser.historyOpen = value != "close"
         case "ghost": app.browser.toggleGhost()
         case "import": app.browser.importOpen = value != "close"
@@ -165,6 +216,380 @@ enum DebugTools {
                 ExternalLinks.open(link, from: tab)
             }
             return ToolOutput("asked=\(ExternalLinks.lastAsked)")
+        case "tab_sound":
+            // "" says how the current tab sounds; "mute", "unmute" and "toggle" change it; "all" lists every tab.
+            guard let tab = app.browser.tab else { return ToolOutput("No tab") }
+            switch value {
+            case "mute": tab.setMuted(true)
+            case "unmute": tab.setMuted(false)
+            case "toggle": tab.toggleMuted()
+            case "all":
+                return ToolOutput(app.browser.desk.tabs.map { "\($0.displayHost):playing=\($0.playingSound),muted=\($0.muted)" }.joined(separator: " "))
+            default: break
+            }
+            let switches = tab.webView.responds(to: NSSelectorFromString("_mediaMutedState")) ? "\(tab.webView.value(forKey: "_mediaMutedState") ?? "-")" : "none"
+            let raw = tab.webView.responds(to: NSSelectorFromString("_isPlayingAudio")) ? "\(tab.webView.value(forKey: "_isPlayingAudio") ?? "-")" : "none"
+            return ToolOutput("can=\(tab.canMute) muted=\(tab.muted) playing=\(tab.playingSound) webkit: switches=\(switches) playing=\(raw)")
+        case "swipe":
+            // A two-finger sideways swipe over the page, as a trackpad sends it: "back" or "forward", then how far
+            // in points ("back:400"). "down" scrolls the page instead, to show the events reach it.
+            // The first events go to the window, which finds the view under the point as it does for a hand.
+            // The rest go into the app's own queue, where WebKit's swipe tracking reads them. The pointer does not move.
+            // Made-up events only get as far as a swipe that begins and springs back; a bare web view does the same.
+            var parts = value.split(separator: ":").map(String.init)
+            // "control:back" does the same on a bare web view in a window of its own: WebKit with nothing of Kea around it.
+            let control = parts.first == "control"
+            if control { parts.removeFirst() }
+            let down = parts.first == "down"
+            let back = parts.first != "forward"
+            let far = Double(parts.count > 1 ? parts[1] : "") ?? 420
+            let target: WKWebView?
+            if control { target = await SwipeControl.shared.ready() } else { target = app.browser.tab?.webView }
+            guard let view = target, let window = view.window, let screen = NSScreen.screens.first else { return ToolOutput("No page") }
+            DebugState.swipeNotes = []
+            let middle = window.convertPoint(toScreen: view.convert(NSPoint(x: view.bounds.midX, y: view.bounds.midY), to: nil))
+            let place = CGPoint(x: middle.x, y: screen.frame.maxY - middle.y)
+            @MainActor func scroll(_ dx: Int32, phase: Int64, queued: Bool) {
+                guard let event = CGEvent(scrollWheelEvent2Source: nil, units: .pixel, wheelCount: 2, wheel1: down ? -abs(dx) : 0, wheel2: down ? 0 : dx, wheel3: 0) else { return }
+                event.setIntegerValueField(.scrollWheelEventIsContinuous, value: 1)
+                event.setIntegerValueField(.scrollWheelEventScrollPhase, value: phase)
+                event.location = place
+                guard let made = NSEvent(cgEvent: event) else { return }
+                if queued { NSApp.postEvent(made, atStart: false) } else { window.sendEvent(made) }
+            }
+            // Events from the queue name no window, so the app would drop them: hand those to the window.
+            let helper = NSEvent.addLocalMonitorForEvents(matching: .scrollWheel) { event in
+                guard event.window == nil else { return event }
+                window.sendEvent(event)
+                return nil
+            }
+            defer { if let helper { NSEvent.removeMonitor(helper) } }
+            let before = view.url?.absoluteString ?? "-"
+            let steps = 24
+            let step = Int32((back ? 1 : -1) * far / Double(steps))
+            scroll(0, phase: 128, queued: false)        // fingers down
+            try? await Task.sleep(for: .milliseconds(30))
+            scroll(step, phase: 1, queued: false)       // the swipe begins
+            for _ in 1..<steps {
+                try? await Task.sleep(for: .milliseconds(16))
+                scroll(step, phase: 2, queued: !down)
+            }
+            try? await Task.sleep(for: .milliseconds(16))
+            scroll(0, phase: 4, queued: !down)          // fingers up
+            try? await Task.sleep(for: .milliseconds(1800))
+            if down {
+                let y = try? await view.evaluateJavaScript("window.scrollY")
+                return ToolOutput("scrolled to y=\(y ?? "-")")
+            }
+            return ToolOutput("\(before) -> \(view.url?.absoluteString ?? "-") | back=\(view.canGoBack) forward=\(view.canGoForward) | webkit: \(DebugState.swipeNotes.isEmpty ? "no swipe seen" : DebugState.swipeNotes.joined(separator: ", "))")
+        case "crash":
+            // Stops the open page's own process, as a crash does.
+            guard let view = app.browser.tab?.webView else { return ToolOutput("No tab") }
+            // WebKit's own "_killWebContentProcess" counts as asked for, and tells nobody. A real stop does.
+            guard view.responds(to: NSSelectorFromString("_webProcessIdentifier")), let pid = view.value(forKey: "_webProcessIdentifier") as? Int32, pid > 0 else {
+                return ToolOutput("The page has no process")
+            }
+            kill(pid, SIGKILL)
+            try? await Task.sleep(for: .milliseconds(1500))
+            return ToolOutput("stopped=\(app.browser.tab?.stopped ?? false) at \(view.url?.absoluteString ?? "-") loading=\(view.isLoading)")
+        case "permission":
+            // "allow" / "deny" answer the next questions without the sheet ("allow!" also remembers); "ask" shows
+            // the sheet again; "" tells what was asked and what is remembered.
+            if value == "ask" { DebugState.permissionAnswer = nil } else if !value.isEmpty { DebugState.permissionAnswer = value }
+            let kept = SitePermissions.answers.map { "\($0.host) \($0.kind.rawValue)=\($0.allow ? "allow" : "deny")" }
+            let asked = DebugState.permissionAsked
+            if value.isEmpty { DebugState.permissionAsked = [] }
+            // What macOS itself says for this copy of Kea: 0 not asked yet, 2 no, 3 yes.
+            let mac = "camera=\(AVCaptureDevice.authorizationStatus(for: .video).rawValue) microphone=\(AVCaptureDevice.authorizationStatus(for: .audio).rawValue)"
+            return ToolOutput("asked: \(asked) remembered: \(kept) macOS: \(mac) notifications: works=\(WebNotifications.shared.works) shown=\(DebugState.webNotes)")
+        case "sign_in":
+            // Types a test name and password ("name:password") into the open sign-in sheet and presses Sign In.
+            guard let (name, password) = DebugState.signInFields, let window = name.window?.sheetParent, let sheet = window.attachedSheet else { return ToolOutput("no sign-in sheet") }
+            let parts = value.split(separator: ":", maxSplits: 1).map(String.init)
+            if value == "?" { return ToolOutput("name box holds \(name.stringValue.count) letters, password box \(password.stringValue.count)") }
+            name.stringValue = parts.first ?? ""
+            password.stringValue = parts.count > 1 ? parts[1] : ""
+            window.endSheet(sheet, returnCode: .alertFirstButtonReturn)
+            return ToolOutput("sent")
+        case "pdf":
+            return ToolOutput(await PDFDebug.run(value))
+        case "print":
+            // "" opens the print sheet; "pdf:/path/file.pdf" writes the page there as Export as PDF does.
+            guard let tab = app.browser.tab else { return ToolOutput("No tab") }
+            if value.hasPrefix("pdf:") {
+                tab.writePDF(to: URL(fileURLWithPath: String(value.dropFirst(4))))
+                try? await Task.sleep(for: .milliseconds(2500))
+                return ToolOutput("written")
+            }
+            tab.printPage()
+            try? await Task.sleep(for: .milliseconds(1500))
+            return ToolOutput(tab.webView.window?.attachedSheet.map { "sheet: \(type(of: $0))" } ?? "no sheet")
+        case "sheet":
+            // The sheet on the window: "" tells what it says, "1" or "2" presses its first or second button.
+            guard let window = app.browser.tab?.webView.window ?? NSApp.windows.first(where: { $0.attachedSheet != nil }) else { return ToolOutput("No window") }
+            guard let sheet = window.attachedSheet else { return ToolOutput("no sheet") }
+            let buttons = (sheet.contentView?.subviews ?? []).flatMap { [$0] + $0.subviews }.compactMap { $0 as? NSButton }.map(\.title).filter { !$0.isEmpty }
+            if value == "1" || value == "2" {
+                window.endSheet(sheet, returnCode: value == "1" ? .alertFirstButtonReturn : .alertSecondButtonReturn)
+                return ToolOutput("pressed \(value)")
+            }
+            let texts = (sheet.contentView?.subviews ?? []).flatMap { [$0] + $0.subviews }.compactMap { ($0 as? NSTextField)?.stringValue }.filter { !$0.isEmpty }
+            return ToolOutput("sheet: \(texts) buttons: \(buttons)")
+        case "go":
+            // Back or forward, as the toolbar buttons do it.
+            guard let tab = app.browser.tab else { return ToolOutput("No tab") }
+            if value == "forward" { tab.goForward() } else { tab.goBack() }
+            return ToolOutput("ok")
+        case "open_files":
+            // Files opened as the Dock icon and Open File open them: paths with "|" between.
+            FileDrop.open(value.split(separator: "|").map { URL(fileURLWithPath: String($0)) }, in: app.browser)
+            try? await Task.sleep(for: .milliseconds(1200))
+            return ToolOutput(DebugState.tabsLine(app))
+        case "cast":
+            // Casting: saved TVs, the search, the cast that runs. Test runs only ever play on a stand-in TV on this Mac.
+            let casting = Casting.shared
+            let word = value.split(separator: ":", maxSplits: 1).map(String.init)
+            let rest = word.count > 1 ? word[1] : ""
+            @MainActor func line() -> String {
+                let tab = app.browser.tab
+                let devices = casting.sorted.map { "\($0.name)@\($0.host ?? "bonjour"):\($0.port)" }.joined(separator: ",")
+                var session = "none"
+                if let s = casting.session {
+                    session = "\(s.state) at=\(Int(s.now()))/\(s.duration.map { String(Int($0)) } ?? "-") live=\(s.live) vol=\(s.volume.map { String(format: "%.2f", $0) } ?? "-") on=\(s.device.name) mine=\(s.tab === tab) title=\(s.title)"
+                }
+                return "devices=[\(devices)] session=\(session) | tab castable=\(tab?.castable ?? false) sound=\(tab?.playingSound ?? false) video=\(tab?.hasVideo ?? false) offer=\(tab.map { TabCast.shows(for: $0) } ?? false) toast=\(app.browser.toast ?? "-")"
+            }
+            switch word.first ?? "" {
+            case "add":
+                let parts = rest.split(separator: "|").map(String.init)
+                guard parts.count == 3, let port = Int(parts[2]) else { return ToolOutput("add:<name>|<host>|<port>") }
+                casting.addForTest(CastDevice(id: "test-" + parts[0], name: parts[0], model: "Stand-in", service: parts[0], domain: "local.", host: parts[1], port: port, lastUsed: nil))
+            case "remove":
+                if let device = casting.devices.first(where: { $0.name == rest }) { casting.remove(device) }
+            case "addwait":
+                // The real Add check on a stand-in TV, with the open tab waiting to be sent (as after "Cast Video to a TV…").
+                let parts = rest.split(separator: "|").map(String.init)
+                guard parts.count == 3, let port = Int(parts[2]), ["127.0.0.1", "localhost"].contains(parts[1]) else { return ToolOutput("addwait:<name>|127.0.0.1|<port>") }
+                casting.waitingTab = app.browser.tab
+                await casting.add(CastDevice(id: "test-" + parts[0], name: parts[0], model: "Stand-in", service: parts[0], domain: "local.", host: parts[1], port: port, lastUsed: nil))
+                try? await Task.sleep(for: .seconds(4))
+                return ToolOutput("problem=\(casting.addProblem?.text ?? "-") " + line())
+            case "find":
+                // Looks on the real network, the way the Settings pane does. Nothing is sent to what it finds.
+                CastFinder.shared.start()
+                try? await Task.sleep(for: .seconds(Double(rest) ?? 3))
+                let found = CastFinder.shared.found.map { "\($0.name) (\($0.model))" }.joined(separator: ", ")
+                let state = "\(CastFinder.shared.state)"
+                CastFinder.shared.stop()
+                return ToolOutput("finder=\(state) found=[\(found)]")
+            case "check":
+                // The Add button's check on a TV found on the network: connect and ask what it can play. It shows nothing on the TV.
+                CastFinder.shared.start()
+                try? await Task.sleep(for: .seconds(3))
+                defer { CastFinder.shared.stop() }
+                guard let device = CastFinder.shared.found.first(where: { $0.name.contains(rest) }) else { return ToolOutput("not found") }
+                await casting.add(device)
+                let saved = casting.devices.contains { $0.id == device.id }
+                let problem = casting.addProblem?.text ?? "-"
+                if saved { casting.remove(device) }
+                return ToolOutput("check \(device.name): ok=\(saved) problem=\(problem)")
+            case "go":
+                guard let tab = app.browser.tab else { return ToolOutput("No tab") }
+                guard let device = casting.preferred, ["127.0.0.1", "localhost"].contains(device.host ?? "") else { return ToolOutput("Refused: test runs cast only to a stand-in TV on this Mac") }
+                casting.toggle(tab)
+                try? await Task.sleep(for: .seconds(Double(rest) ?? 4))
+            case "stop": await casting.stop()
+            case "play": casting.togglePlay()
+            case "seek": casting.seek(to: Double(rest) ?? 0)
+            case "skip": casting.skip(Double(rest) ?? 10)
+            case "volume": casting.setVolume(Double(rest) ?? 0.5)
+            case "probe":
+                if let tab = app.browser.tab { tab.castable = await CastSource.canSend(tab) }
+            case "menu":
+                guard let tab = app.browser.tab else { return ToolOutput("No tab") }
+                return ToolOutput(casting.menuRows(for: tab).map(\.title).joined(separator: " | "))
+            case "source":
+                guard let tab = app.browser.tab else { return ToolOutput("No tab") }
+                switch await CastSource.find(in: tab) {
+                case .video(let v): return ToolOutput("video \(v.url.scheme ?? "")://…/\(v.url.lastPathComponent) at=\(Int(v.position)) length=\(v.duration.map { String(Int($0)) } ?? "-") lists=\(v.lists.count) title=\(v.title)")
+                case .none: return ToolOutput("none")
+                case .locked: return ToolOutput("locked")
+                case .hidden: return ToolOutput("hidden")
+                }
+            default: break
+            }
+            try? await Task.sleep(for: .milliseconds(300))
+            return ToolOutput(line())
+        case "file":
+            // The open tab, and the file Quick Look shows in it.
+            guard let tab = app.browser.tab else { return ToolOutput("No tab") }
+            let shown = tab.fileShown.map { "\($0.lastPathComponent) kind=\(FileFacts.facts(of: $0).line) editor=\(FileFacts.editor(of: $0)?.name ?? "none")" } ?? "none"
+            return ToolOutput("title=\(tab.title) url=\(tab.url?.absoluteString ?? "-") fileShown=\(shown) back=\(tab.canGoBack) start=\(tab.isStartPage) pdf=\(tab.pdf != nil) error=\(tab.loadError ?? "-") loading=\(tab.isLoading)")
+        case "ql":
+            // The Quick Look view on show, and the views inside it.
+            guard let content = app.browser.window?.contentView else { return ToolOutput("No window") }
+            var lines: [String] = []
+            func find(_ view: NSView) -> NSView? {
+                if String(describing: type(of: view)).contains("QLPreviewView") { return view }
+                for child in view.subviews { if let found = find(child) { return found } }
+                return nil
+            }
+            func walk(_ view: NSView, _ depth: Int) {
+                guard depth < 9, lines.count < 40 else { return }
+                lines.append(String(repeating: " ", count: depth) + "\(type(of: view)) \(Int(view.frame.width))x\(Int(view.frame.height)) hidden=\(view.isHidden)")
+                view.subviews.forEach { walk($0, depth + 1) }
+            }
+            guard let view = find(content) else { return ToolOutput("no Quick Look view") }
+            walk(view, 0)
+            func web(_ view: NSView) -> WKWebView? {
+                if let web = view as? WKWebView { return web }
+                for child in view.subviews { if let found = web(child) { return found } }
+                return nil
+            }
+            var page = "no web view inside"
+            if let inner = web(view) {
+                // The test window may sit behind others. Quick Look's page paints all the same, like Kea's own.
+                let keepPainting = Selector(("_setWindowOcclusionDetectionEnabled:"))
+                if inner.responds(to: keepPainting) {
+                    inner.perform(keepPainting, with: nil)
+                    // WebKit looks again at whether it is seen when the view comes out of hiding.
+                    inner.isHidden = true
+                    inner.isHidden = false
+                    try? await Task.sleep(for: .milliseconds(700))
+                }
+                let words = (try? await inner.evaluateJavaScript("document.body ? document.body.innerText.slice(0, 40).replace(/\\n/g, ' ') + ' | bg=' + getComputedStyle(document.body).backgroundColor + ' | ink=' + getComputedStyle(document.body.querySelector('p,span,div') || document.body).color + ' | vis=' + document.visibilityState + ' | win=' + innerWidth + 'x' + innerHeight + ' | box=' + JSON.stringify(document.body.getBoundingClientRect()) + ' | scheme=' + matchMedia('(prefers-color-scheme: dark)').matches + ' | html=' + document.documentElement.outerHTML.slice(0, 700).replace(/\\n/g, ' ') : 'no body'")) as? String
+                page = "web url=\(inner.url?.absoluteString.prefix(80) ?? "-") loading=\(inner.isLoading) progress=\(inner.estimatedProgress) alpha=\(inner.alphaValue) frame=\(inner.frame) inWindow=\(inner.convert(inner.bounds, to: nil)) hiddenUp=\(inner.isHiddenOrHasHiddenAncestor) class=\(type(of: inner)) words=\(words ?? "nil")"
+            }
+            return ToolOutput("window=\(view.window != nil)\n\(page)\n" + lines.joined(separator: "\n"))
+        case "drag_views":
+            // Every view of the window that asked for dragged things, with where it sits.
+            guard let content = app.browser.window?.contentView else { return ToolOutput("No window") }
+            var lines: [String] = []
+            func walk(_ view: NSView, _ depth: Int) {
+                if !view.registeredDraggedTypes.isEmpty {
+                    let box = view.convert(view.bounds, to: nil)
+                    lines.append("\(depth) \(type(of: view)) hidden=\(view.isHiddenOrHasHiddenAncestor) at \(Int(box.minX)),\(Int(content.bounds.height - box.maxY)) \(Int(box.width))x\(Int(box.height)) types=\(view.registeredDraggedTypes.map(\.rawValue)) file=\(view.registeredDraggedTypes.contains(.fileURL))")
+                }
+                view.subviews.forEach { walk($0, depth + 1) }
+            }
+            walk(content.superview ?? content, 0)
+            return ToolOutput(lines.isEmpty ? "none (content=\(type(of: content)))" : lines.joined(separator: "\n"))
+        case "drop_files":
+            // A drag of files over the window, let go at a point: "x,y|path|path". The point counts from the
+            // window's top left. "text:" in front adds the file's name as plain text, as some apps do;
+            // "hover:" stops before the drop.
+            guard let window = app.browser.window, let content = window.contentView else { return ToolOutput("No window") }
+            var rest = value
+            var withText = false, hoverOnly = false
+            while true {
+                if rest.hasPrefix("text:") { withText = true; rest = String(rest.dropFirst(5)) }
+                else if rest.hasPrefix("hover:") { hoverOnly = true; rest = String(rest.dropFirst(6)) }
+                else { break }
+            }
+            let pieces = rest.split(separator: "|").map(String.init)
+            let spot = (pieces.first ?? "").split(separator: ",").compactMap { Double($0) }
+            guard spot.count == 2, pieces.count > 1 else { return ToolOutput("drop needs x,y|path") }
+            let board = NSPasteboard(name: NSPasteboard.Name("kea-test-drop-\(UUID().uuidString)"))
+            board.clearContents()
+            board.writeObjects(pieces.dropFirst().map { path -> NSPasteboardItem in
+                let item = NSPasteboardItem()
+                // "string:words" stands for one of Kea's own dragged things, not a file.
+                if path.hasPrefix("string:") { item.setString(String(path.dropFirst(7)), forType: .string); return item }
+                let url = URL(fileURLWithPath: path)
+                item.setString(url.absoluteString, forType: .fileURL)
+                if withText { item.setString(url.lastPathComponent, forType: .string) }
+                return item
+            })
+            let point = NSPoint(x: spot[0], y: content.bounds.height - spot[1])
+            let carried = Set(board.types ?? [])
+            // The view AppKit would hand the drag to: the one on top at that point that asked for such things.
+            func target(in view: NSView) -> NSView? {
+                guard !view.isHidden, view.frame.contains(view.superview?.convert(point, from: nil) ?? point) else { return nil }
+                for child in view.subviews.reversed() { if let found = target(in: child) { return found } }
+                let wanted = view.registeredDraggedTypes
+                let match = wanted.contains { want in
+                    carried.contains { $0 == want || (UTType($0.rawValue)?.conforms(to: UTType(want.rawValue) ?? .aliasFile) ?? false) }
+                }
+                return match ? view : nil
+            }
+            guard let mine = target(in: content) else { return ToolOutput("no view takes \(carried.map(\.rawValue))") }
+            // AppKit's own pick, asked the way a real drag asks. The test goes with it when it answers.
+            var view = mine
+            var picked = "same"
+            let ask = NSSelectorFromString("_hitTest:dragTypes:")
+            var top: NSView = content
+            while let above = top.superview { top = above }
+            if let method = class_getInstanceMethod(type(of: top), ask) {
+                typealias Ask = @convention(c) (AnyObject, Selector, UnsafeMutablePointer<NSPoint>, AnyObject) -> AnyObject?
+                var where_ = point
+                // AppKit matches by exact name, so the kinds each dragged type belongs to go in too.
+                var names = Set(carried.map(\.rawValue))
+                for name in names { if let kind = UTType(name) { names.formUnion(kind.supertypes.map(\.identifier)) } }
+                let found = unsafeBitCast(method_getImplementation(method), to: Ask.self)(top, ask, &where_, NSSet(array: Array(names)))
+                if let found = found as? NSView {
+                    if found !== mine { picked = "appkit=\(type(of: found)) mine=\(type(of: mine))" }
+                    view = found
+                } else { picked = "appkit=none" }
+            }
+            let drag = FakeDrag(window: window, board: board, point: point)
+            var answers: [UInt] = [view.responds(to: NSSelectorFromString("draggingEntered:")) ? view.draggingEntered(drag).rawValue : 0]
+            for _ in 0..<4 {
+                try? await Task.sleep(for: .milliseconds(160))
+                // A view with no say about a drag in progress keeps its first answer.
+                answers.append(view.responds(to: NSSelectorFromString("draggingUpdated:")) ? view.draggingUpdated(drag).rawValue : answers[0])
+            }
+            let before = app.browser.desk.tabs.count
+            var done = "left"
+            // A view need not have every one of these calls. AppKit asks first, and so does the test.
+            func has(_ name: String) -> Bool { view.responds(to: NSSelectorFromString(name)) }
+            if hoverOnly || answers.last == 0 {
+                if has("draggingExited:") { view.draggingExited(drag) }
+            } else if !has("prepareForDragOperation:") || view.prepareForDragOperation(drag) {
+                done = has("performDragOperation:") && view.performDragOperation(drag) ? "dropped" : "refused"
+                if has("concludeDragOperation:") { view.concludeDragOperation(drag) }
+            } else { done = "not prepared" }
+            if has("draggingEnded:") { view.draggingEnded(drag) }
+            try? await Task.sleep(for: .milliseconds(1500))
+            board.releaseGlobally()
+            return ToolOutput("to=\(type(of: view)) pick=\(picked) answers=\(answers) \(done) tabs \(before)→\(app.browser.desk.tabs.count) | \(DebugState.tabsLine(app))")
+        case "trail":
+            // The open tab's way back and forward: how many pages behind and ahead, and what is kept on disk.
+            guard let tab = app.browser.tab else { return ToolOutput("No tab") }
+            let list = tab.webView.backForwardList
+            let kept = app.trails.read(tab.trailKey)?.count ?? 0
+            return ToolOutput("at \(tab.webView.url?.absoluteString ?? "-") behind=\(list.backList.map { $0.url.lastPathComponent }) ahead=\(list.forwardList.map { $0.url.lastPathComponent }) kept=\(kept) bytes")
+        case "swipe_webkit":
+            // WebKit's own test switches for the page swipe, on the open tab: "begin" starts a swipe back and
+            // holds it part way, "finish" completes it. They skip the trackpad, and show Kea's page takes the swipe.
+            guard let view = app.browser.tab?.webView else { return ToolOutput("No tab") }
+            let name = value == "finish" ? "_completeBackSwipeForTesting" : "_beginBackSwipeForTesting"
+            let call = NSSelectorFromString(name)
+            guard view.responds(to: call), let method = class_getInstanceMethod(type(of: view), call) else { return ToolOutput("WebKit has no \(name)") }
+            if value != "finish" { DebugState.swipeNotes = [] }
+            typealias Call = @convention(c) (AnyObject, Selector) -> Bool
+            let done = unsafeBitCast(method_getImplementation(method), to: Call.self)(view, call)
+            try? await Task.sleep(for: .milliseconds(value == "finish" ? 1500 : 500))
+            return ToolOutput("\(name)=\(done) at \(view.url?.absoluteString ?? "-") back=\(view.canGoBack) forward=\(view.canGoForward) | webkit: \(DebugState.swipeNotes.joined(separator: ", "))")
+        case "hover_rows":
+            // "on" shows every tab row as it looks with the pointer on it (the next change to a row redraws it).
+            DebugState.hoverRows = value == "on"
+        case "main_menu":
+            // "Tabs" lists that menu as it would show now. "Tabs>Mute Tab" picks an item, as its shortcut would.
+            let path = value.split(separator: ">").map(String.init)
+            guard let menu = NSApp.mainMenu?.items.first(where: { $0.submenu?.title == path.first })?.submenu else { return ToolOutput("No menu") }
+            menu.update()
+            if path.count > 1 {
+                guard let index = menu.items.firstIndex(where: { $0.title == path[1] }) else { return ToolOutput("No item") }
+                guard menu.items[index].isEnabled else { return ToolOutput("off") }
+                menu.performActionForItem(at: index)
+                menu.update()
+            }
+            return ToolOutput(menu.items.map { item in
+                if item.isSeparatorItem { return "---" }
+                let flags = item.keyEquivalentModifierMask
+                let key = item.keyEquivalent.isEmpty ? "" : " [\(flags.contains(.control) ? "⌃" : "")\(flags.contains(.option) ? "⌥" : "")\(flags.contains(.shift) ? "⇧" : "")\(flags.contains(.command) ? "⌘" : "")\(item.keyEquivalent == "\t" ? "Tab" : item.keyEquivalent.uppercased())]"
+                return item.title + key + (item.isEnabled ? "" : " (off)")
+            }.joined(separator: " | "))
         case "tab_rename":
             // "start" opens the name field on the current tab in the sidebar; "clear" goes back to the page title;
             // anything else becomes the name.
@@ -243,7 +668,7 @@ enum DebugTools {
             if let tab = app.browser.tab {
                 let around = app.browser.tabsAround(tab, vertical: true)
                 switch value {
-                case "others": app.browser.closeTabs(tab.desk.tabs.filter { $0.id != tab.id })
+                case "others": app.browser.closeTabs(tab.desk.tabs.filter { $0.id != tab.id && $0.pinID == nil })
                 case "above": app.browser.closeTabs(around.before)
                 case "below": app.browser.closeTabs(around.after)
                 default: break
@@ -277,6 +702,125 @@ enum DebugTools {
             let list = app.assistant.attachments.map { "\($0.name.isEmpty ? "(shot)" : $0.name):\($0.mediaType):\($0.data.count)" }
             return ToolOutput("attachments=" + list.joined(separator: ", "))
         case "login_offer": return ToolOutput("offered=" + Vault.shared.lastOffer)
+        case "offer_pick":
+            // Runs entry N of the last offer, as a click in its menu would.
+            if let n = Int(value), Autofill.lastOfferRuns.indices.contains(n) { Autofill.lastOfferRuns[n]() }
+            try? await Task.sleep(for: .milliseconds(700))
+            return ToolOutput("picked \(value) of \(Autofill.lastOfferRuns.count); asked=\(Passkeys.shared.lastAsked)")
+        case "passwords_handover":
+            // A made-up hand-over from another password manager, through the code a real one takes: a sign-in
+            // with a two-factor code and a note, a passkey for the site in `value`, a card and a Wi-Fi password.
+            // Answers with what Kea said, plus the passkey's id and public half so a page can check Kea's signature.
+            let key = P256.Signing.PrivateKey()
+            let id = VaultCrypto.randomBytes(16)
+            let site = value.isEmpty ? "localhost" : value
+            let now = Date()
+            func field(_ text: String, _ type: ASImportableEditableField.FieldType = .string) -> ASImportableEditableField {
+                ASImportableEditableField(id: nil, fieldType: type, value: text)
+            }
+            let login = ASImportableItem(id: Data([1]), created: now, lastModified: now, title: "Test site",
+                                         scope: ASImportableCredentialScope(urls: [URL(string: "https://handover.test/login")!]),
+                                         credentials: [
+                                            .basicAuthentication(.init(userName: field("amy@handover.test"), password: field("made-up-password", .concealedString))),
+                                            .totp(.init(secret: Data("12345678901234567890".utf8), period: 30, digits: 6, userName: "amy@handover.test", algorithm: .sha1)),
+                                            .note(.init(content: field("a made-up note"))),
+                                            .passkey(.init(credentialID: id, relyingPartyIdentifier: site, userName: "amy@handover.test", userDisplayName: "Amy",
+                                                           userHandle: Data([7, 7, 7]), key: key.derRepresentation)),
+                                         ])
+            let card = ASImportableItem(id: Data([2]), created: now, lastModified: now, title: "Test card", credentials: [
+                .creditCard(.init(number: field("4111 1111 1111 1111"), fullName: field("Amy Test"), cardType: nil, verificationNumber: field("123"),
+                                  pin: nil, expiryDate: field("2031-08", .yearMonth), validFrom: nil)),
+            ])
+            let wifi = ASImportableItem(id: Data([3]), created: now, lastModified: now, title: "Test Wi-Fi", credentials: [
+                .wifi(.init(ssid: field("Test"), networkSecurityType: nil, passphrase: field("made-up"))),
+            ])
+            let account = ASImportableAccount(id: Data([9]), userName: "", email: "", collections: [], items: [login, card, wifi])
+            let data = ASExportedCredentialData(accounts: [account], formatVersion: .v1, exporterRelyingPartyIdentifier: "handover.test",
+                                                exporterDisplayName: "Test Passwords", timestamp: now)
+            await PasswordsImport.take(data)
+            return ToolOutput("\(PasswordsImport.last) || id=\(Passkey.base64url(id)) spki=\(key.publicKey.derRepresentation.base64EncodedString())")
+        case "passwords_activity":
+            // The Mac's own start signal, with a token nobody issued: the hand-over has to stop cleanly.
+            PasswordsImport.last = ""
+            let activity = NSUserActivity(activityType: ASCredentialExchangeActivity)
+            activity.userInfo = value == "empty" ? [:] : [ASCredentialImportToken: UUID()]
+            let taken = (NSApp.delegate as? AppDelegate)?.application(NSApp, continue: activity, restorationHandler: { _ in }) ?? false
+            for _ in 0..<40 where PasswordsImport.last.isEmpty { try? await Task.sleep(for: .milliseconds(250)) }
+            return ToolOutput("taken=\(taken) offered=\(PasswordsImport.offered) said=\(PasswordsImport.last)")
+        case "vault_add":
+            // A vault item as JSON, saved as it is.
+            guard let item = try? JSONDecoder().decode(VaultItem.self, from: Data(value.utf8)) else { return ToolOutput("Not an item") }
+            Vault.shared.save(item)
+            return ToolOutput("saved \(item.kind.rawValue) \(item.id); items=\(Vault.shared.items.count)")
+        case "vault_has":
+            // "name|password": whether a saved sign-in has exactly this pair. For made-up test values only.
+            let parts = value.split(separator: "|", maxSplits: 1, omittingEmptySubsequences: false).map(String.init)
+            let found = Vault.shared.items.filter { $0.kind == .login && $0.username == parts[0] }
+            return ToolOutput("logins named '\(parts[0])': \(found.count); has that password: \(found.contains { $0.password == (parts.count > 1 ? parts[1] : "") }); history: \(found.first?.history.count ?? 0)")
+        case "vault_items":
+            // Kinds, names and desks; never the secrets.
+            return ToolOutput(Vault.shared.items.map { "\($0.id.prefix(8)) \($0.kind.rawValue):\($0.name):\($0.username):desk=\($0.desk ?? "all")" }.joined(separator: " ; "))
+        case "passkey_passed": return ToolOutput("passed=\(Passkeys.shared.passedOn) last=\(Passkeys.shared.lastAsked)")
+        case "phone_fake":
+            // A stand-in phone for the phone sign-in: no Bluetooth, no network. "on" (or "on:2500" to take that many
+            // ms to scan the code), "off", "deny" (its owner says no), "old" (an early phone), or "keep:site" to give
+            // it a passkey for a site. Answers with that passkey's id and public half, so a page can check the signature.
+            let parts = value.split(separator: ":", maxSplits: 1).map(String.init)
+            switch parts.first {
+            case "off":
+                PhoneSignIn.standIn = nil
+                FakePhone.kept = []
+                FakePhone.mood = "ok"
+                return ToolOutput("stand-in phone off")
+            case "keep":
+                let made = FakePhone.Kept(rpID: parts.count > 1 ? parts[1] : "localhost", id: VaultCrypto.randomBytes(20),
+                                          handle: Data([7, 7, 7]), key: P256.Signing.PrivateKey())
+                FakePhone.kept.append(made)
+                return ToolOutput("kept for \(made.rpID) id=\(Passkey.base64url(made.id)) spki=\(made.key.publicKey.derRepresentation.base64EncodedString())")
+            case "deny", "old", "ok":
+                FakePhone.mood = parts[0]
+                return ToolOutput("stand-in phone mood=\(FakePhone.mood)")
+            case "relay":
+                // Through a real relay (0 Google's, 1 Apple's): everything real but the phone and Bluetooth.
+                FakePhone.relayNote = ""
+                FakePhone.install(relay: UInt16(parts.count > 1 ? parts[1] : "0") ?? 0)
+                PhoneSignIn.standInDelay = .milliseconds(300)
+                return ToolOutput("stand-in phone on, through the real relay; keeps \(FakePhone.kept.count)")
+            case "note":
+                return ToolOutput("relay: \(FakePhone.relayNote)")
+            default:
+                FakePhone.install()
+                PhoneSignIn.standInDelay = .milliseconds(parts.count > 1 ? Int(parts[1]) ?? 300 : 300)
+                return ToolOutput("stand-in phone on; keeps \(FakePhone.kept.count)")
+            }
+        case "phone_state":
+            // The phone sign-in sheet: "cancel" and "kea" press its buttons.
+            guard let open = PhoneSignIn.open else {
+                return ToolOutput("sheet=none heard=\(FakePhone.lastHeard) asked=\(Passkeys.shared.lastAsked) passed=\(Passkeys.shared.passedOn)")
+            }
+            if value == "cancel" { open.cancel() }
+            if value == "kea" { open.cancel(.keepInKea) }
+            // "show:connecting", "show:onPhone", "show:off", "show:denied": that state by hand. "shot:/path.png": a picture.
+            if value.hasPrefix("show:") {
+                switch String(value.dropFirst(5)) {
+                case "connecting": open.show(stage: .connecting, radio: .poweredOn)
+                case "onPhone": open.show(stage: .onPhone, radio: .poweredOn)
+                case "off": open.show(stage: .waiting, radio: .poweredOff)
+                case "denied": open.show(stage: .waiting, radio: .unauthorized)
+                default: open.show(stage: .waiting, radio: .poweredOn)
+                }
+                try? await Task.sleep(for: .milliseconds(700))
+            }
+            if value.hasPrefix("shot:") { return ToolOutput("shot=\(open.snapshot(to: String(value.dropFirst(5))))") }
+            return ToolOutput("sheet=open \(open.summary) heard=\(FakePhone.lastHeard)")
+        case "vault_pick":
+            // In Settings › Passwords: an item by the start of its id, or "new:address".
+            let id = Vault.shared.items.first { $0.id.hasPrefix(value) }?.id ?? value
+            NotificationCenter.default.post(name: Notification.Name("kea.vault.testPick"), object: id)
+        case "first_responder":
+            let responder = app.browser.window?.firstResponder
+            let box = (responder as? NSTextView).flatMap { ($0.delegate as? NSTextField)?.placeholderString } ?? "-"
+            return ToolOutput("responder=\(responder.map { String(describing: type(of: $0)) } ?? "-") box=\(box) start=\(app.browser.tab?.isStartPage ?? false) startField=\(app.browser.startFieldTab ?? "-")")
         case "login_fill":
             // "for:host" fills as if the entry had been offered for another site, to check the guard.
             if let tab = app.browser.tab, let login = Vault.shared.logins(for: tab.url?.host ?? "").first {
@@ -299,10 +843,20 @@ enum DebugTools {
             return ToolOutput("state=\(vault.state) items=\(vault.items.count) weak=\(vault.weak.count) reused=\(vault.reused.count) pending=\(pending)")
         case "import_run": return ToolOutput(await BrowserImport.runForTest(value))
         case "fold_section":
-            if let (item, _) = app.host.registry.panels(.sidebarSection).first(where: { $0.1.title == value }) {
-                if app.settings.foldedSections.contains(item.id) { app.settings.foldedSections.removeAll { $0 == item.id } } else { app.settings.foldedSections.append(item.id) }
-                app.save()
+            // Picks a section in the sidebar's drawer, by title, as its menu does. "hide" shuts the drawer. "" reads it.
+            let sections = app.host.registry.panels(.sidebarSection)
+            if value == "menu" {
+                // What the name's menu holds: a tick on the one on show, "img" where an item has its icon.
+                return ToolOutput(SidebarDock.menu(sections).items.map { $0.isSeparatorItem ? "—" : "\($0.state == .on ? "✓ " : "")\($0.title)\($0.image != nil ? " img" : "")" }.joined(separator: " | "))
             }
+            if value.hasPrefix("menu:") {
+                // Picks an item of that menu by title, as a click on it does.
+                let menu = SidebarDock.menu(sections)
+                if let at = menu.items.firstIndex(where: { $0.title == String(value.dropFirst(5)) }) { menu.performActionForItem(at: at) }
+            }
+            else if value == "hide" { SidebarDock.hide() }
+            else if let (item, _) = sections.first(where: { $0.1.title == value }) { SidebarDock.show(item.id) }
+            return ToolOutput("picked=\(SidebarDock.picked(sections)?.1.title ?? "-") open=\(SidebarDock.isOpen(sections)) sections=\(sections.map(\.1.title).joined(separator: ","))")
         case "clear_data": app.browser.clearDataOpen = value != "close"
         case "board": app.browser.boardOpen = value != "close"
         case "new_window": (NSApp.delegate as? AppDelegate)?.newWindow()
@@ -428,7 +982,119 @@ enum DebugTools {
         case "run": app.host.registry.commands().first { $0.0.id == value }?.1.run()
         case "select_text":
             _ = await app.browser.tab?.webView.run("const n = document.querySelector(arguments[0] || 'p'); if (n) getSelection().selectAllChildren(n)".replacingOccurrences(of: "arguments[0]", with: "s"), ["s": value])
-        case "clip": await app.clips.clipSelection(in: app.browser.tab)
+        case "clip":
+            // "later": does not wait, as the board chooser may be asking.
+            if value == "later" {
+                Task { await app.clips.clipSelection(in: app.browser.tab) }
+                try? await Task.sleep(for: .milliseconds(500))
+            } else { await app.clips.clipSelection(in: app.browser.tab) }
+        case "boards":
+            // "" (state), "new:<name>", "show:<name>", "rename:<old>|<new>", "delete:<name>", "step:1", "ask_new", "ask_delete:<name>",
+            // "key:<down|up|return|esc|n|1…9>" (the chooser's keys), "pick_new:<name>", "move:<text>|<board>", "pull:<points>".
+            let desk = app.browser.deskID
+            let clips = app.clips
+            let parts = value.split(separator: ":", maxSplits: 1).map(String.init)
+            let rest = parts.count > 1 ? parts[1] : ""
+            @MainActor func named(_ name: String) -> ClipsModel.Board? { clips.boards(in: desk).first { $0.name.caseInsensitiveCompare(name) == .orderedSame } }
+            switch parts.first {
+            case "new": withAnimation(app.theme.spring) { _ = clips.newBoard(in: desk, name: rest) }
+            case "show": if let board = named(rest) { withAnimation(app.theme.spring) { clips.show(board) } }
+            case "rename":
+                let names = rest.split(separator: "|").map(String.init)
+                if names.count == 2, let board = named(names[0]) { clips.rename(board, to: names[1]) }
+            case "delete": if let board = named(rest) { withAnimation(app.theme.spring) { clips.delete(board) } }
+            case "step": withAnimation(app.theme.spring) { _ = clips.step(Int(rest) ?? 1, in: desk) }
+            case "ask_new": app.browser.newBoard(in: desk)
+            case "ask_delete": app.browser.boardDeleting = named(rest)
+            case "ask_rename": app.browser.boardRenaming = named(rest)
+            case "ask_close":
+                app.browser.boardRenaming = nil
+                app.browser.boardDeleting = nil
+                app.browser.markEditing = nil
+            case "key":
+                let (chars, code): (String, UInt16) = switch rest {
+                case "down": ("", 125)
+                case "up": ("", 126)
+                case "return": ("\r", 36)
+                case "esc": ("", 53)
+                case "left": ("", 123)
+                case "right": ("", 124)
+                default: (rest, 0)
+                }
+                var used = false
+                if let window = app.browser.window,
+                   let event = NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [], timestamp: ProcessInfo.processInfo.systemUptime,
+                                                windowNumber: window.windowNumber, context: nil, characters: chars,
+                                                charactersIgnoringModifiers: chars, isARepeat: false, keyCode: code) {
+                    used = TabKeys.handle(event, browser: app.browser) == nil
+                }
+                try? await Task.sleep(for: .milliseconds(350))
+                let pick = app.browser.boardPick.map { "pick=\($0.index) naming=\($0.naming)" } ?? "pick=-"
+                return ToolOutput("used=\(used) \(pick) board=\(clips.board(in: desk).name) toast=\(app.browser.toast ?? "-")")
+            case "pick_new":
+                if let made = clips.newBoard(in: desk, name: rest, show: false) { app.browser.finishPick(made) }
+            case "pull", "hold", "sheet_pull", "sheet_hold":
+                // Fingers pulling the sidebar's stack (or the open Board) sideways by so many points; "hold" does not let go.
+                let sheet = parts[0].hasPrefix("sheet")
+                let note = SwipeWatcher.testPull(level: sheet ? 2 : 1, by: CGFloat(Double(rest) ?? 0), letGo: !parts[0].hasSuffix("hold"))
+                try? await Task.sleep(for: .milliseconds(500))
+                return ToolOutput("\(note) | board=\(clips.board(in: desk).name)")
+            case "move":
+                let names = rest.split(separator: "|").map(String.init)
+                if names.count == 2, let board = named(names[1]), let clip = clips.clips.first(where: { $0.text.contains(names[0]) }) { clips.move(clip.id, to: board) }
+            default: break
+            }
+            try? await Task.sleep(for: .milliseconds(350))
+            let current = clips.board(in: desk)
+            let list = clips.boards(in: desk).map { "\($0.name)\($0.id == current.id ? "*" : "")=\(clips.count(on: $0))" }.joined(separator: " ")
+            let pick = app.browser.boardPick.map { "pick=\($0.index) naming=\($0.naming) adding=\($0.adding.prefix(40))" } ?? "pick=-"
+            return ToolOutput("\(list) | \(pick) | sheet=\(app.browser.boardOpen) renaming=\(app.browser.boardRenaming?.name ?? "-") deleting=\(app.browser.boardDeleting?.name ?? "-") toast=\(app.browser.toast ?? "-")")
+        case "bookmark":
+            // "" (state), "press" (the address bar's button), "cmd_d", "close", "remove", "folder:<name>" (a new folder),
+            // "move:<title>|<folder>", "rename:<title>|<new>", "open:<title>".
+            let desk = app.browser.desk
+            let parts = value.split(separator: ":", maxSplits: 1).map(String.init)
+            let rest = parts.count > 1 ? parts[1] : ""
+            @MainActor func link(_ name: String) -> SavedLink? { desk.saved.flatMap(\.links).first { $0.title.localizedCaseInsensitiveContains(name) || $0.url.contains(name) } }
+            switch parts.first {
+            case "press":
+                if let tab = app.browser.tab {
+                    if app.bookmark(of: tab.url, in: desk) == nil { app.savePage(tab, quiet: true) }
+                    app.browser.bookmarkOpen = app.bookmark(of: tab.url, in: desk) != nil
+                }
+            case "cmd_d": app.host.registry.commands().first { $0.0.id.hasSuffix("save-page") }?.1.run()
+            case "close": app.browser.bookmarkOpen = false
+            case "remove": if let tab = app.browser.tab, let had = app.bookmark(of: tab.url, in: desk) { app.removeBookmark(had.link.id, in: desk) }
+            case "folder": _ = app.newFolder(in: desk, name: rest)
+            case "move":
+                let names = rest.split(separator: "|").map(String.init)
+                if names.count == 2, let found = link(names[0]), let folder = desk.saved.first(where: { $0.name == names[1] }) { app.moveBookmark(found.id, in: desk, to: folder.id) }
+            case "rename":
+                let names = rest.split(separator: "|").map(String.init)
+                if names.count == 2, let found = link(names[0]) { app.renameBookmark(found.id, in: desk, to: names[1]) }
+            case "open": if let found = link(rest) { app.browser.open(found.url) }
+            default: break
+            }
+            try? await Task.sleep(for: .milliseconds(400))
+            let here = app.browser.tab.flatMap { app.bookmark(of: $0.url, in: desk) }
+            let folders = desk.saved.map { "\($0.name)(\($0.links.map(\.title).joined(separator: ", ")))" }.joined(separator: " ")
+            return ToolOutput("marked=\(here != nil) in=\(here?.folder.name ?? "-") card=\(app.browser.bookmarkOpen) button=\(app.browser.bookmarkButtonShown) folders=\(folders) toast=\(app.browser.toast ?? "-")")
+        case "signature":
+            // "" (state), "keep" (a stand-in signature into the vault), "use" (read it back), "forget", "old_file" (writes the plain file older builds made).
+            let old = app.supportDir.appendingPathComponent("Signature.json")
+            var note = ""
+            switch value {
+            case "keep":
+                let made = PDFSignature(strokes: [[[0, 0.1], [0.2, 0.3], [0.4, 0.05], [0.6, 0.3], [0.8, 0.1], [1, 0.25]]], ratio: 0.3)
+                note = "kept=\(await made.keep()) "
+            case "use": note = "read=\(await PDFSignature.saved().map { "\($0.strokes.first?.count ?? 0) points" } ?? "nothing") "
+            case "forget": note = "forgot=\(await PDFSignature.forget()) "
+            case "old_file":
+                let made = PDFSignature(strokes: [[[0, 0.2], [0.5, 0.4], [1, 0.1]]], ratio: 0.25)
+                try? JSONEncoder().encode(made).write(to: old)
+            default: break
+            }
+            return ToolOutput("\(note)isKept=\(PDFSignature.isKept) mark=\(app.settings.signatureKept) oldFile=\(FileManager.default.fileExists(atPath: old.path)) vault=\(Vault.shared.state) inVault=\(Vault.shared.signature != nil) toast=\(app.browser.toast ?? "-")")
         case "find": app.browser.findOpen = true
         case "settings": (NSApp.delegate as? AppDelegate)?.showSettings(pane: value.isEmpty ? nil : value)
         case "settings_behind":  // "pane" or "pane|scroll y"
@@ -501,8 +1167,66 @@ enum DebugTools {
         window.sendEvent(event)
     }
 }
+
+/// A bare web view in a window of its own, with nothing of Kea around it: what WebKit does by itself.
+@MainActor final class SwipeControl: NSObject, WKNavigationDelegate {
+    static let shared = SwipeControl()
+    private var window: NSWindow?
+    private var view: WKWebView?
+
+    func ready() async -> WKWebView? {
+        if let view { return view }
+        let view = WKWebView(frame: NSRect(x: 0, y: 0, width: 900, height: 600))
+        view.allowsBackForwardNavigationGestures = true
+        view.navigationDelegate = self
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 900, height: 600), styleMask: [.titled], backing: .buffered, defer: false)
+        window.contentView = view
+        window.isReleasedWhenClosed = false
+        // Shown behind everything, without taking the keyboard.
+        window.orderBack(nil)
+        self.window = window
+        self.view = view
+        for page in ["one", "two", "three"] {
+            if let url = URL(string: "http://127.0.0.1:8796/\(page).html") { view.load(URLRequest(url: url)) }
+            try? await Task.sleep(for: .milliseconds(1200))
+        }
+        return view
+    }
+
+    @objc(_webViewDidBeginNavigationGesture:) func began(_ view: WKWebView) { DebugState.swipeNotes.append("began") }
+    @objc(_webViewDidEndNavigationGesture:withNavigationToBackForwardListItem:) func ended(_ view: WKWebView, _ item: WKBackForwardListItem?) {
+        DebugState.swipeNotes.append(item == nil ? "ended, stayed" : "ended, went")
+    }
+}
+
+/// What WebKit says about a page swipe, for the test hooks.
+extension WebTab {
+    @objc(_webViewDidBeginNavigationGesture:) func swipeBegan(_ view: WKWebView) { DebugState.swipeNotes.append("began") }
+    @objc(_webViewDidEndNavigationGesture:withNavigationToBackForwardListItem:) func swipeEnded(_ view: WKWebView, _ item: WKBackForwardListItem?) {
+        DebugState.swipeNotes.append(item == nil ? "ended, stayed" : "ended, went")
+    }
+}
 #endif
 
 @MainActor enum DebugState {
+    /// What WebKit said about a page swipe, in order.
+    static var swipeNotes: [String] = []
+    #if DEBUG
+    /// The open desk's tabs in order, the open one marked.
+    @MainActor static func tabsLine(_ app: AppModel) -> String {
+        app.browser.desk.tabs.map { ($0.id == app.browser.tab?.id ? "*" : "") + ($0.fileShown != nil ? "[file]" : "") + ($0.pdf != nil ? "[pdf]" : "") + ($0.url?.lastPathComponent ?? ($0.isStartPage ? "start" : "-")) }.joined(separator: " ")
+    }
+    #endif
+    /// Tests answer a site's permission question without the sheet: "allow" or "deny"; with "!" the answer is remembered.
+    static var permissionAnswer: String?
+    static var permissionAsked: [String] = []
+    /// Website notifications Kea was handed, as "site: title | body".
+    static var webNotes: [String] = []
+    #if DEBUG
+    /// The name and password boxes of the sign-in sheet that is open.
+    static var signInFields: (NSTextField, NSSecureTextField)?
+    #endif
+    /// Tab rows show as they look with the pointer on them.
+    static var hoverRows = false
     static var authorized = ""
 }

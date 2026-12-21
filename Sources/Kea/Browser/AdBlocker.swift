@@ -85,7 +85,7 @@ final class AdBlocker {
     func rules(forHost host: String?) -> [WKContentRuleList] { isOn && !isOff(forHost: host) ? ruleLists : [] }
 
     func apply(to tab: WebTab, host: String?) {
-        let wanted = (isOn && !isOff(forHost: host ?? tab.url?.host) ? ruleLists : []) + AppModel.shared.devRules + AppModel.shared.cookieRules
+        let wanted = (isOn && !TestOff.has("blocker") && !isOff(forHost: host ?? tab.url?.host) ? ruleLists : []) + AppModel.shared.devRules + AppModel.shared.cookieRules
         guard tab.appliedRules.map(ObjectIdentifier.init) != wanted.map(ObjectIdentifier.init) else { return }
         let controller = tab.webView.configuration.userContentController
         controller.removeAllContentRuleLists()
@@ -196,6 +196,13 @@ final class PageScriptInstaller {
         let app = AppModel.shared
         let controller = tab.webView.configuration.userContentController
         controller.removeAllUserScripts()
+        if TestOff.has("scripts") { TestOff.addPageScript(to: controller); return }
+        // Passkeys from Kea's vault, before the page's own scripts look for them.
+        if !TestOff.has("passkeys") {
+            controller.addUserScript(WKUserScript(source: Passkeys.pageScript, injectionTime: .atDocumentStart,
+                                                  forMainFrameOnly: true, in: .page))
+        }
+        TestOff.addPageScript(to: controller)
         controller.addUserScript(WKUserScript(source: PageScripts.blockCounter, injectionTime: .atDocumentStart,
                                               forMainFrameOnly: true, in: PageWorld.kea))
         controller.addUserScript(WKUserScript(source: PageScripts.contextTarget, injectionTime: .atDocumentStart,

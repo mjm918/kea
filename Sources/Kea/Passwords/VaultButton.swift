@@ -59,7 +59,7 @@ private struct VaultPopover: View {
     private var setup: some View {
         VStack(alignment: .leading, spacing: 10) {
             Label("Kea Passwords", systemImage: "lock.shield.fill").font(.system(size: 13, weight: .semibold))
-            Text("Keep your passwords, cards and notes in a vault only your master password opens.")
+            Text("Keep your passwords, passkeys, cards, addresses and notes in a vault only your master password opens.")
                 .font(.system(size: 12)).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
             HStack {
                 Spacer()
@@ -113,7 +113,7 @@ private struct VaultPopoverList: View {
 
     var body: some View {
         let host = browser.tab?.url?.host?.lowercased() ?? ""
-        let here = host.isEmpty ? [] : vault.logins(for: host)
+        let here = host.isEmpty ? [] : vault.passkeys(forHost: host) + vault.logins(for: host, in: browser.desk, anyDesk: false)
         let found = matches()
         VStack(spacing: 0) {
             HStack(spacing: 6) {
@@ -180,6 +180,7 @@ private struct VaultPopoverList: View {
         return all.filter {
             $0.name.localizedCaseInsensitiveContains(words) || $0.username.localizedCaseInsensitiveContains(words)
                 || $0.sites.contains { $0.localizedCaseInsensitiveContains(words) } || $0.cardholder.localizedCaseInsensitiveContains(words)
+                || $0.street.localizedCaseInsensitiveContains(words) || $0.fullName.localizedCaseInsensitiveContains(words)
         }
     }
 }
@@ -248,6 +249,8 @@ private struct VaultPopoverRow: View {
         case .login: item.username.isEmpty ? (item.sites.first ?? "") : item.username
         case .card: item.cardholder
         case .note: "Secure note"
+        case .address: item.addressSummary
+        case .passkey: item.username.isEmpty ? "Passkey" : "Passkey · \(item.username)"
         }
     }
 
@@ -256,11 +259,12 @@ private struct VaultPopoverRow: View {
         case .login: item.password
         case .card: item.number
         case .note: item.notes
+        case .address, .passkey: ""
         }
     }
 
     private var secretName: String {
-        switch item.kind { case .login: "password"; case .card: "card number"; case .note: "note" }
+        switch item.kind { case .login: "password"; case .card: "card number"; case .note: "note"; case .address, .passkey: "" }
     }
 
     private func icon(_ symbol: String, _ help: String, action: @escaping () -> Void) -> some View {

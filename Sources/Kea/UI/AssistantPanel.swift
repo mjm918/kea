@@ -63,7 +63,8 @@ struct AssistantPanel: View {
         }
         // Files dropped anywhere on the panel join the message.
         .onDrop(of: [.fileURL, .image], isTargeted: $dropping) { providers in
-            guard app.canAsk else { return false }
+            // With no Assistant set up yet, a dropped file opens in a tab like anywhere else.
+            guard app.canAsk else { return FileDrop.take(providers, in: browser) }
             AssistantFiles.take(providers)
             focused = true
             return true

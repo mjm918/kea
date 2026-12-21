@@ -206,6 +206,12 @@ enum WebAppInfo {
 
     // MARK: Where links go
 
+    /// The window's real place and size for the page, as in a browser tab (see WebTab): without it a page reads 0.
+    @objc(_webView:getWindowFrameWithCompletionHandler:)
+    func windowFrame(for webView: WKWebView, completionHandler: @escaping (CGRect) -> Void) {
+        completionHandler(WebTab.pageWindowFrame(of: webView))
+    }
+
     func webView(_ webView: WKWebView, decidePolicyFor action: WKNavigationAction, decisionHandler: @escaping @MainActor (WKNavigationActionPolicy) -> Void) {
         guard let url = action.request.url else { return decisionHandler(.allow) }
         if !["http", "https", "about", "blob", "data"].contains(url.scheme ?? "") {

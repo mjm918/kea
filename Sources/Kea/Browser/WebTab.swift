@@ -43,7 +43,9 @@ final class Desk: Identifiable {
         Task { await Privacy.applyPolicy(to: store) }
     }
 
-    var selected: WebTab? { tabs.first { $0.id == selectedID } ?? tabs.first }
+    /// The tab the desk shows. With none picked it is the first tab in the list, never a pinned site's tab:
+    /// a pinned site opens only when you click its pin.
+    var selected: WebTab? { tabs.first { $0.id == selectedID } ?? tabs.first { $0.pinID == nil } }
 }
 
 enum PageWorld {
@@ -62,6 +64,33 @@ final class MessageRouter: NSObject, WKScriptMessageHandler {
     }
 }
 
+/// Watches one unpublished yes/no value of a web view. Made only when this WebKit has that value.
+final class FlagWatch: NSObject {
+    private weak var view: WKWebView?
+    private let key: String
+    private let changed: @MainActor (Bool) -> Void
+
+    @MainActor init?(_ view: WKWebView, key: String, changed: @escaping @MainActor (Bool) -> Void) {
+        guard view.responds(to: NSSelectorFromString(key)) else { return nil }
+        self.view = view
+        self.key = key
+        self.changed = changed
+        super.init()
+        view.addObserver(self, forKeyPath: key, options: [.initial, .new], context: nil)
+    }
+
+    override func observeValue(forKeyPath keyPath: String?, of object: Any?, change: [NSKeyValueChangeKey: Any]?, context: UnsafeMutableRawPointer?) {
+        let on = change?[.newKey] as? Bool ?? false
+        let changed = changed
+        MainActor.assumeIsolated { changed(on) }
+    }
+
+    @MainActor func stop() {
+        view?.removeObserver(self, forKeyPath: key)
+        view = nil
+    }
+}
+
 @MainActor @Observable
 final class WebTab: NSObject, Identifiable {
     let id: String
@@ -72,6 +101,8 @@ final class WebTab: NSObject, Identifiable {
     var title = "New Tab"
     /// A name you gave the tab. While it has one, the page's own title does not replace it.
     var customTitle: String?
+    /// The pinned site this tab belongs to. The tab list leaves it out: its pin stands for it.
+    var pinID: String?
     /// The window whose page area holds this tab's view. A view can be in one window at a time.
     var shownBy: ObjectIdentifier?
     var url: URL?
@@ -103,6 +134,8 @@ final class WebTab: NSObject, Identifiable {
 
     isolated deinit {
         if let frameWatch { NotificationCenter.default.removeObserver(frameWatch) }
+        soundWatch?.stop()
+        soundEnded?.cancel()
     }
     /// What a window shows for this tab: the page, and Safari's Web Inspector when it is docked.
     @ObservationIgnored let host = PageHost(frame: NSRect(x: 0, y: 0, width: 1000, height: 700))
@@ -115,12 +148,50 @@ final class WebTab: NSObject, Identifiable {
     @ObservationIgnored var pageFocused = false
     /// The page has a video Kea may be able to save.
     var hasVideo = false
+    /// The video this page plays is one a TV can take (see Casting).
+    var castable = false
+    /// The page is making sound. It stays true while you keep the tab muted, so the tab can still show it.
+    private(set) var playingSound = false
+    /// You muted this tab. It stays muted on every page it opens, until you unmute it.
+    private(set) var muted = false
+    /// Names this tab's kept way back and forward. It is the same after a restart.
+    @ObservationIgnored var trailKey = UUID().uuidString
+    /// The way back and forward changed since it was last written down.
+    @ObservationIgnored var trailChanged = false
+    /// Set while a tab comes back with its trail, until its page starts to show.
+    @ObservationIgnored private var comingBack: URL?
+    /// The next answer for the whole page is the one WebKit found for a tab coming back.
+    @ObservationIgnored private var comingBackAnswer = false
+    /// That answer was an old kept copy: the page loads again, fresh, as soon as it shows.
+    @ObservationIgnored private var refreshOnShow = false
+    @ObservationIgnored private var soundWatch: FlagWatch?
+    @ObservationIgnored private var soundEnded: Task<Void, Never>?
     /// Addresses this tab asked for with a form post: those downloads stay with WebKit, which can send the form again.
     @ObservationIgnored var postedURLs: Set<URL> = []
     /// A saved tab that has not been loaded yet. It loads when it is first shown.
     var pendingURL: URL?
+    /// The page's own process stopped twice in a row. Kea shows a note instead of opening it a third time.
+    var stopped = false
+    @ObservationIgnored var lastStop = Date.distantPast
+    /// The page's process stopped while the tab was not on screen: it opens again when the tab is shown.
+    @ObservationIgnored var reloadWhenShown = false
+    /// The name and password just given in the browser's own sign-in box, until the page opens.
+    @ObservationIgnored var signInGiven: SiteSignIn.Given?
+    /// The page is a PDF file.
+    var isPDF = false
+    /// A file no web page can show (a Word document, a zip, a folder): Quick Look shows it in the page area.
+    var fileShown: URL?
+    /// Set between WebKit's answer about a page's kind and the page taking over the tab.
+    @ObservationIgnored var pdfComing: URL?
+    /// The PDF editor, while it is open over this tab's page.
+    var pdf: PDFEditorModel?
+    var pdfOpening = false
 
     @ObservationIgnored let router = MessageRouter()
+    /// Passkey requests from the page, answered by Kea.
+    @ObservationIgnored let passkeyBridge = PasskeyBridge()
+    /// When the user last clicked or typed in the page. Passkeys ask only after that.
+    @ObservationIgnored var lastUserInput = Date.distantPast
     /// The block rules on this tab right now, so they are not added twice.
     @ObservationIgnored var appliedRules: [WKContentRuleList] = []
     @ObservationIgnored private var observers: [NSKeyValueObservation] = []
@@ -138,10 +209,16 @@ final class WebTab: NSObject, Identifiable {
         // script and block-rule holder, so rules can differ from tab to tab.
         config.userContentController = WKUserContentController()
         config.userContentController.add(router, contentWorld: PageWorld.kea, name: "kea")
+        if !TestOff.has("passkeys") { config.userContentController.addScriptMessageHandler(passkeyBridge, contentWorld: .page, name: "keaPasskey") }
         webView = KeaWebView(frame: NSRect(x: 0, y: 0, width: 1000, height: 700), configuration: config)
         super.init()
         router.tab = self
-        (webView as? KeaWebView)?.onUserInput = { [weak self] in if let self { self.browser?.userInputInPage(self) } }
+        passkeyBridge.tab = self
+        (webView as? KeaWebView)?.onUserInput = { [weak self] in
+            guard let self else { return }
+            self.lastUserInput = Date()
+            self.browser?.userInputInPage(self)
+        }
         #if DEBUG
         // Test builds keep painting while the window is on another desktop, so screens can be checked there.
         if ProcessInfo.processInfo.environment["KEA_UI_TEST"] == "1" {
@@ -164,6 +241,7 @@ final class WebTab: NSObject, Identifiable {
         AppModel.shared.adBlocker.apply(to: self, host: nil)
         webView.navigationDelegate = self
         webView.uiDelegate = self
+        WebNotifications.shared.install(for: webView)
         webView.allowsBackForwardNavigationGestures = true
         webView.allowsMagnification = true
         webView.allowsLinkPreview = true
@@ -177,11 +255,13 @@ final class WebTab: NSObject, Identifiable {
         config.websiteDataStore = desk.dataStore
         // Safari's own tokens, so sites send the normal WebKit page, plus Kea's own name.
         let os = ProcessInfo.processInfo.operatingSystemVersion
-        config.applicationNameForUserAgent = "Version/\(os.majorVersion).\(os.minorVersion) Safari/605.1.15 Kea/\(AppInfo.version)"
+        config.applicationNameForUserAgent = "Version/\(os.majorVersion).\(os.minorVersion) Safari/605.1.15" + (TestOff.has("ua") ? "" : " Kea/\(AppInfo.version)")
         config.preferences.isElementFullscreenEnabled = true
         // A page's video can go to an Apple TV or AirPlay TV.
         config.allowsAirPlayForMediaPlayback = true
         config.preferences.javaScriptCanOpenWindowsAutomatically = false
+        // Calls can share the screen (getDisplayMedia). Kea asks first, then the Mac's own picker chooses what.
+        Hidden.set(config.preferences, "_setScreenCaptureEnabled:", true)
         config.preferences.isFraudulentWebsiteWarningEnabled = true
         return config
     }
@@ -192,20 +272,67 @@ final class WebTab: NSObject, Identifiable {
             webView.observe(\.url) { [weak self] view, _ in MainActor.assumeIsolated {
                 // A page that did not open keeps its own address, not the last page's, so the bar shows it
                 // and Try Again opens it. The address follows again once a page opens.
+                self?.trailChanged = true
                 if self?.loadError != nil { return }
+                // A page that stopped has no address in WebKit any more. The tab keeps showing where it was.
+                if view.url == nil, self?.stopped == true { return }
+                // A file shown with Quick Look is no page of WebKit's: the tab keeps the file's address.
+                if self?.fileShown != nil { return }
                 self?.url = view.url
             } },
             webView.observe(\.isLoading) { [weak self] view, _ in MainActor.assumeIsolated { self?.isLoading = view.isLoading } },
             webView.observe(\.estimatedProgress) { [weak self] view, _ in MainActor.assumeIsolated { self?.progress = view.estimatedProgress } },
-            webView.observe(\.canGoBack) { [weak self] view, _ in MainActor.assumeIsolated { self?.canGoBack = view.canGoBack } },
-            webView.observe(\.canGoForward) { [weak self] view, _ in MainActor.assumeIsolated { self?.canGoForward = view.canGoForward } },
+            webView.observe(\.canGoBack) { [weak self] view, _ in MainActor.assumeIsolated { self?.canGoBack = view.canGoBack; self?.trailChanged = true } },
+            webView.observe(\.canGoForward) { [weak self] view, _ in MainActor.assumeIsolated { self?.canGoForward = view.canGoForward; self?.trailChanged = true } },
             webView.observe(\.themeColor) { [weak self] _, _ in MainActor.assumeIsolated { self?.refreshSiteColor() } },
         ]
+        soundWatch = FlagWatch(webView, key: "_isPlayingAudio") { [weak self] playing in self?.soundChanged(playing) }
+    }
+
+    // MARK: Sound
+
+    /// WebKit lets apps mute a page only through an unpublished call, so it is checked before use.
+    private static let muteCall = NSSelectorFromString("_setPageMuted:")
+    /// False where this WebKit has no page mute: the tab then offers none.
+    var canMute: Bool { webView.responds(to: Self.muteCall) }
+
+    /// Mutes or unmutes every sound of this tab's page. The camera and the microphone are left as they are.
+    func setMuted(_ on: Bool) {
+        guard on != muted, canMute, let method = class_getInstanceMethod(type(of: webView), Self.muteCall) else { return }
+        // WebKit keeps sound and capture in one set of switches: sound is the first.
+        let sound = 1
+        var switches = 0
+        if webView.responds(to: NSSelectorFromString("_mediaMutedState")) { switches = webView.value(forKey: "_mediaMutedState") as? Int ?? 0 }
+        switches = on ? switches | sound : switches & ~sound
+        typealias Call = @convention(c) (AnyObject, Selector, Int) -> Void
+        unsafeBitCast(method_getImplementation(method), to: Call.self)(webView, Self.muteCall, switches)
+        muted = on
+        browser?.tabChanged(self)
+    }
+
+    func toggleMuted() { setMuted(!muted) }
+
+    private func soundChanged(_ playing: Bool) {
+        soundEnded?.cancel()
+        soundEnded = nil
+        if playing {
+            if !playingSound { Casting.shared.noticed(self) }
+            playingSound = true
+            return
+        }
+        guard playingSound else { return }
+        // Short gaps (the next song, a call's ring) do not blink the speaker off and on.
+        soundEnded = Task { [weak self] in
+            try? await Task.sleep(for: .seconds(1.5))
+            guard !Task.isCancelled else { return }
+            self?.playingSound = false
+        }
     }
 
     private func titleChanged(_ new: String?) {
         if let customTitle { title = customTitle }
-        else if let new, !new.isEmpty { title = new } else if let host = url?.host { title = host } else if isStartPage { title = "New Tab" }
+        else if let new, !new.isEmpty { title = new } else if let host = url?.host { title = host }
+        else if let url, url.isFileURL { title = url.lastPathComponent } else if isStartPage { title = "New Tab" }
         browser?.tabChanged(self)
     }
 
@@ -219,8 +346,55 @@ final class WebTab: NSObject, Identifiable {
     func load(_ url: URL, plainFallback: URL? = nil) {
         isStartPage = false
         loadError = nil
+        fileShown = nil
         self.plainFallback = plainFallback
+        // WebKit cannot open a folder. Other files it is asked first: what it cannot show comes back
+        // from the answer policy and is shown with Quick Look.
+        if url.isFileURL, FileDrop.isFolder(url) {
+            showFile(url)
+            return
+        }
         webView.load(URLRequest(url: url))
+    }
+
+    /// The file from this Mac the tab shows, in whatever way it shows it.
+    var localFile: URL? { fileShown ?? url.flatMap { $0.isFileURL ? $0 : nil } }
+
+    /// Shows a file with Quick Look in the page area. The web view keeps the page it had.
+    func showFile(_ file: URL) {
+        fileShown = file
+        isStartPage = false
+        loadError = nil
+        stopped = false
+        url = file
+        if customTitle == nil { title = file.lastPathComponent }
+        favicon = NSWorkspace.shared.icon(forFile: file.path)
+        // Back leads to the page under the file, when there is one.
+        canGoBack = pageUnderFile || webView.canGoBack
+        trailChanged = true
+        browser?.tabChanged(self)
+        AppModel.shared.save()
+    }
+
+    /// A page the web view still holds, under a file shown with Quick Look. A load that is only being
+    /// tried does not count: the file itself was that load.
+    private var pageUnderFile: Bool { webView.backForwardList.currentItem != nil }
+
+    /// Leaves a file shown with Quick Look for the page under it.
+    func hideFile() {
+        guard fileShown != nil else { return }
+        fileShown = nil
+        let under = webView.backForwardList.currentItem
+        url = under?.url
+        isStartPage = under == nil
+        // A page brought back from last time may not have been loaded yet.
+        if let under, webView.url == nil { webView.go(to: under) }
+        canGoBack = webView.canGoBack
+        favicon = nil
+        titleChanged(webView.title)
+        refreshFavicon()
+        trailChanged = true
+        AppModel.shared.save()
     }
 
     /// Gives the tab your own name. An empty name goes back to the page's title.
@@ -234,19 +408,54 @@ final class WebTab: NSObject, Identifiable {
     func restore(_ url: URL) {
         pendingURL = url
         isStartPage = false
-        title = url.host.map { $0.hasPrefix("www.") ? String($0.dropFirst(4)) : $0 } ?? "Saved tab"
+        title = url.host.map { $0.hasPrefix("www.") ? String($0.dropFirst(4)) : $0 } ?? (url.isFileURL ? url.lastPathComponent : "Saved tab")
+        if url.isFileURL { favicon = NSWorkspace.shared.icon(forFile: url.path) }
     }
 
     /// Loads a saved tab the first time it is shown.
     func wake() {
+        if reloadWhenShown {
+            reloadWhenShown = false
+            webView.reload()
+            return
+        }
         guard let url = pendingURL else { return }
         pendingURL = nil
+        open(url, trail: AppModel.shared.trails.read(trailKey))
+    }
+
+    /// Opens a page together with the pages behind and ahead of it, so Back, Forward and a two-finger swipe
+    /// on the page have somewhere to go. WebKit made the trail, and opens the page it ends on.
+    func open(_ url: URL, trail: Data?) {
+        if let trail {
+            webView.interactionState = trail
+            if webView.backForwardList.currentItem?.url.absoluteString == url.absoluteString {
+                isStartPage = false
+                loadError = nil
+                comingBack = url
+                return
+            }
+        }
+        // No trail, or it ends on another page than the tab was on: open the page itself.
         load(url)
     }
 
-    func goBack() { webView.goBack() }
+    /// The way back and forward, in the form WebKit hands out for keeping. Nil for a tab not shown yet
+    /// this run: what was kept for it last time still stands.
+    func trail() -> Data? {
+        guard pendingURL == nil else { return nil }
+        return webView.interactionState as? Data
+    }
+
+    func goBack() {
+        if fileShown != nil, pageUnderFile { hideFile() } else { webView.goBack() }
+    }
     func goForward() { webView.goForward() }
-    func reload() { if loadError != nil, let url { load(url) } else { webView.reload() } }
+    func reload() {
+        stopped = false
+        if let fileShown { showFile(fileShown) }
+        else if loadError != nil, let url { load(url) } else { webView.reload() }
+    }
 
     /// Waits for the page to finish loading, up to `seconds`.
     func settle(_ seconds: Double = 10) async {
@@ -292,6 +501,7 @@ final class WebTab: NSObject, Identifiable {
     func received(_ body: [String: Any]) {
         if body["type"] as? String == "video" {
             if !hasVideo { hasVideo = true }
+            Casting.shared.noticed(self)
             return
         }
         if body["type"] as? String == "focus" {
@@ -303,11 +513,19 @@ final class WebTab: NSObject, Identifiable {
             let zoom = webView.pageZoom * webView.magnification
             let x = (body["x"] as? Double ?? 0) * zoom
             let y = (body["y"] as? Double ?? 0) * zoom + webView.obscuredContentInsets.top
-            Autofill.offer(in: self, at: CGPoint(x: x, y: y), kind: body["kind"] as? String ?? "password")
+            Autofill.offer(in: self, at: CGPoint(x: x, y: y), kind: body["kind"] as? String ?? "password", user: body["user"] as? String ?? "")
+            return
+        }
+        if body["type"] as? String == "username" {
+            Autofill.capturedName(in: self, username: body["username"] as? String ?? "")
             return
         }
         if body["type"] as? String == "credentials" {
             Autofill.captured(in: self, username: body["username"] as? String ?? "", password: body["password"] as? String ?? "")
+            return
+        }
+        if body["type"] as? String == "wallet" {
+            Autofill.capturedWallet(in: self, body)
             return
         }
         guard body["type"] as? String == "loads", let urls = body["urls"] as? [String] else { return }
@@ -322,6 +540,12 @@ final class WebTab: NSObject, Identifiable {
     }
 
     private func refreshFavicon() {
+        // A file from this Mac wears its Finder icon.
+        if let file = url, file.isFileURL {
+            faviconHost = ""
+            favicon = NSWorkspace.shared.icon(forFile: file.path)
+            return
+        }
         guard let pageURL = url, let host = pageURL.host, host != faviconHost else { return }
         faviconHost = host
         // A new site: never keep showing the last site's icon.
@@ -459,6 +683,57 @@ final class KeaWebView: WKWebView {
         super.keyDown(with: event)
     }
 
+    // MARK: Files dropped on the page
+
+    /// True while files are dragged over a page that does not want them: Kea opens them itself.
+    private var keaTakesDrop = false
+    private var dragSeen = -1
+    private var dragHasFiles = false
+
+    /// A page with an upload area or a text box takes the files itself. On any other page WebKit says
+    /// no, and Kea opens them in tabs. WebKit learns the page's answer a moment after the drag comes in,
+    /// so the last answer before the drop is the one that counts.
+    private func dropAnswer(_ pages: NSDragOperation, _ sender: NSDraggingInfo) -> NSDragOperation {
+        if dragSeen != sender.draggingSequenceNumber {
+            dragSeen = sender.draggingSequenceNumber
+            // Something dragged out of a page, this one or another of Kea's, is not a file to open:
+            // only a drag from outside Kea (Finder, the desktop, another app) counts.
+            dragHasFiles = !(sender.draggingSource is WKWebView) && !FileDrop.files(on: sender.draggingPasteboard).isEmpty
+        }
+        // A page that is not on show (the start page, an error, a file shown over it) has no say.
+        keaTakesDrop = dragHasFiles && (pages.isEmpty || covered)
+        return keaTakesDrop ? .copy : pages
+    }
+
+    private var covered: Bool {
+        guard let tab = AppModel.shared.desks.lazy.flatMap(\.tabs).first(where: { $0.webView === self }) else { return false }
+        return tab.isStartPage || tab.fileShown != nil || tab.pdf != nil || tab.loadError != nil || tab.stopped
+    }
+
+    override func draggingEntered(_ sender: NSDraggingInfo) -> NSDragOperation { dropAnswer(super.draggingEntered(sender), sender) }
+    override func draggingUpdated(_ sender: NSDraggingInfo) -> NSDragOperation { dropAnswer(super.draggingUpdated(sender), sender) }
+
+    override func draggingExited(_ sender: NSDraggingInfo?) {
+        keaTakesDrop = false
+        super.draggingExited(sender)
+    }
+
+    override func prepareForDragOperation(_ sender: NSDraggingInfo) -> Bool {
+        keaTakesDrop || super.prepareForDragOperation(sender)
+    }
+
+    override func performDragOperation(_ sender: NSDraggingInfo) -> Bool {
+        guard keaTakesDrop else { return super.performDragOperation(sender) }
+        keaTakesDrop = false
+        let files = FileDrop.files(on: sender.draggingPasteboard)
+        // The page is told the drag has gone.
+        super.draggingExited(sender)
+        let app = AppModel.shared
+        let tab = app.desks.lazy.flatMap(\.tabs).first { $0.webView === self }
+        FileDrop.open(files, in: tab?.browser ?? app.browser)
+        return !files.isEmpty
+    }
+
     /// Kea dresses the page's right-click menu: big buttons on top, and a Kea part that fits what was clicked.
     override func willOpenMenu(_ menu: NSMenu, with event: NSEvent) {
         super.willOpenMenu(menu, with: event)
@@ -491,20 +766,51 @@ extension WKWebView {
 // MARK: - WebKit callbacks
 
 extension WebTab: WKNavigationDelegate, WKUIDelegate, WKDownloadDelegate {
+    /// The window's real place and size, for a page's `window.outerWidth`, `outerHeight`, `screenX` and `screenY`.
+    /// A web view that is not told answers 0 for all four, as hidden robot browsers do, and sign-in checks
+    /// (Hetzner's, for one) then hold the request as "unusual behavior". Safari answers with the window's frame.
+    @objc(_webView:getWindowFrameWithCompletionHandler:)
+    func windowFrame(for webView: WKWebView, completionHandler: @escaping (CGRect) -> Void) {
+        completionHandler(TestOff.has("frame") ? .zero : WebTab.pageWindowFrame(of: webView))
+    }
+
+    /// A window's frame as pages count it: from the top left of the main screen.
+    static func pageWindowFrame(of view: NSView) -> CGRect {
+        guard let frame = view.window?.frame else { return .zero }
+        let top = NSScreen.screens.first?.frame.maxY ?? frame.maxY
+        return CGRect(x: frame.minX, y: top - frame.maxY, width: frame.width, height: frame.height)
+    }
+
     func webView(_ webView: WKWebView, didCommit navigation: WKNavigation!) {
+        if refreshOnShow {
+            refreshOnShow = false
+            Task { @MainActor [weak self] in self?.webView.reload() }
+        }
+        Passkeys.shared.pageChanged(self)
         pageFocused = false
         hasVideo = false
+        castable = false
+        Casting.shared.left(self)
         plainFallback = nil
         blockedCount = 0
         blockedSeen.removeAll()
         botCheck = .none
         loadError = nil
+        stopped = false
+        fileShown = nil
         url = webView.url
         isStartPage = false
+        // A file has no title of its own: its tab takes the file's name.
+        if webView.url?.isFileURL == true { titleChanged(webView.title) }
+        pageKindCommitted()
         browser?.tabChanged(self)
     }
 
     func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
+        trailChanged = true
+        AppModel.shared.save()
+        SiteSignIn.opened(self)
+        pageKindFinished()
         // A picture for the tab's preview, once the page has drawn.
         Task { [weak self] in
             try? await Task.sleep(for: .seconds(1.2))
@@ -523,13 +829,34 @@ extension WebTab: WKNavigationDelegate, WKUIDelegate, WKDownloadDelegate {
         browser?.tabChanged(self)
     }
 
+    /// True when the server sent this answer just now. A kept copy carries the time it was first fetched.
+    private static func justFetched(_ response: URLResponse) -> Bool {
+        guard let http = response as? HTTPURLResponse else { return true }
+        guard let text = http.value(forHTTPHeaderField: "Date") else { return false }
+        let reader = DateFormatter()
+        reader.locale = Locale(identifier: "en_US_POSIX")
+        reader.timeZone = TimeZone(identifier: "GMT")
+        reader.dateFormat = "EEE, dd MMM yyyy HH:mm:ss zzz"
+        guard let sent = reader.date(from: text) else { return false }
+        return sent.timeIntervalSinceNow > -60
+    }
+
     func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) { failed(error) }
     func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) { failed(error) }
 
     private func failed(_ error: Error) {
+        comingBackAnswer = false
+        refreshOnShow = false
+        signInGiven = nil
         let ns = error as NSError
         // Cancelled loads and loads that became downloads are not failures.
         if ns.code == NSURLErrorCancelled || ns.code == 102 || ns.domain == "WebKitErrorDomain" && ns.code == 104 { return }
+        // A video or sound file opened on its own: WebKit's player takes the load over and reports this code.
+        // The player is on screen, so the page counts as open.
+        if ns.domain == "WebKitErrorDomain" && ns.code == 204 {
+            webView(webView, didFinish: nil)
+            return
+        }
         let failing = ns.userInfo[NSURLErrorFailingURLErrorKey] as? URL
         // A typed site name whose secure address did not answer: try the plain one, once.
         if let fallback = plainFallback, let failing, failing.scheme == "https", failing.host == fallback.host,
@@ -552,6 +879,24 @@ extension WebTab: WKNavigationDelegate, WKUIDelegate, WKDownloadDelegate {
 
     private func policy(for action: WKNavigationAction) async -> WKNavigationActionPolicy {
         guard let url = action.request.url else { return .cancel }
+        // Leaving a PDF with unsaved changes in the editor asks first.
+        if action.targetFrame?.isMainFrame == true, let pdf, pdf.hasChanges, url != pdf.source {
+            guard await pdf.confirmLeaving() else { return .cancel }
+        }
+        if action.targetFrame?.isMainFrame == true, let back = comingBack {
+            comingBack = nil
+            // A tab coming back never sends a form again by itself (an order, a payment). It opens the
+            // page's address instead, as it did before tabs kept their trail.
+            if action.navigationType == .formResubmitted || action.request.httpMethod == "POST" {
+                Task { @MainActor [weak self] in self?.load(back) }
+                return .cancel
+            }
+            comingBackAnswer = true
+        } else if action.navigationType == .formResubmitted, action.targetFrame?.isMainFrame == true {
+            // Back or Forward reached a page WebKit can only show by sending its form again. Kea asks first,
+            // as Safari does: sending twice can repeat an order or a payment.
+            guard await Dialogs.sendAgain(for: self) else { return .cancel }
+        }
         let scheme = url.scheme?.lowercased() ?? ""
         if ["http", "https", "about", "blob", "data", "file"].contains(scheme) {
             // Block rules follow the site being opened: off where the user switched them off.
@@ -580,9 +925,21 @@ extension WebTab: WKNavigationDelegate, WKUIDelegate, WKDownloadDelegate {
     }
 
     func webView(_ webView: WKWebView, decidePolicyFor response: WKNavigationResponse) async -> WKNavigationResponsePolicy {
+        if response.isForMainFrame, comingBackAnswer {
+            // WebKit brings a tab back the way it goes Back: from its kept copy when it has one, however old.
+            // A tab from last time should show today's page, so an old copy is loaded again.
+            comingBackAnswer = false
+            refreshOnShow = !Self.justFetched(response.response)
+        }
         let attachment = (response.response as? HTTPURLResponse).map {
             ($0.value(forHTTPHeaderField: "Content-Disposition") ?? "").lowercased().hasPrefix("attachment")
         } ?? false
+        if response.isForMainFrame { pageKindKnown(response.response) }
+        // A file from this Mac that no page can show (a Word document, a zip): Quick Look shows it.
+        if response.isForMainFrame, !response.canShowMIMEType, let file = response.response.url, file.isFileURL {
+            showFile(file)
+            return .cancel
+        }
         guard attachment || !response.canShowMIMEType else { return .allow }
         // Files go to Kea's download manager, which fetches them in parts. Form posts stay with WebKit.
         if let url = response.response.url, ["http", "https"].contains(url.scheme ?? ""), response.isForMainFrame || attachment,
@@ -638,6 +995,59 @@ extension WebTab: WKNavigationDelegate, WKUIDelegate, WKDownloadDelegate {
 
     func webViewDidClose(_ webView: WKWebView) { browser?.close(self) }
 
+    func webViewWebContentProcessDidTerminate(_ webView: WKWebView) { pageStopped() }
+
+    func webView(_ webView: WKWebView, respondTo challenge: URLAuthenticationChallenge) async -> (URLSession.AuthChallengeDisposition, URLCredential?) {
+        await SiteSignIn.answer(challenge, for: self)
+    }
+
+    // MARK: What a site may use
+
+    func webView(_ webView: WKWebView, decideMediaCapturePermissionsFor origin: WKSecurityOrigin, initiatedBy frame: WKFrameInfo,
+                 type: WKMediaCaptureType) async -> WKPermissionDecision {
+        let kinds: [SiteAccess] = switch type {
+        case .camera: [.camera]
+        case .microphone: [.microphone]
+        default: [.camera, .microphone]
+        }
+        return await SitePermissions.allowed(kinds, origin: origin, mainFrame: frame.isMainFrame, tab: self) ? .grant : .deny
+    }
+
+    @available(macOS 27.0, *)
+    func webView(_ webView: WKWebView, requestGeolocationPermissionFor origin: WKSecurityOrigin, initiatedBy frame: WKFrameInfo) async -> WKPermissionDecision {
+        await SitePermissions.allowed([.location], origin: origin, mainFrame: frame.isMainFrame, tab: self) ? .grant : .deny
+    }
+
+    /// The same question, as WebKit asks it before macOS 27.
+    @objc(_webView:requestGeolocationPermissionForOrigin:initiatedByFrame:decisionHandler:)
+    func webView(_ webView: WKWebView, oldLocationRequestFor origin: WKSecurityOrigin, frame: WKFrameInfo,
+                 decisionHandler: @escaping @MainActor (WKPermissionDecision) -> Void) {
+        Task { @MainActor in
+            decisionHandler(await SitePermissions.allowed([.location], origin: origin, mainFrame: frame.isMainFrame, tab: self) ? .grant : .deny)
+        }
+    }
+
+    /// A page asks to send notifications. With no way to show them on this WebKit, the answer is no.
+    @objc(_webView:requestNotificationPermissionForSecurityOrigin:decisionHandler:)
+    func webView(_ webView: WKWebView, notificationsFor origin: WKSecurityOrigin, decisionHandler: @escaping @MainActor (Bool) -> Void) {
+        guard WebNotifications.shared.works else { return decisionHandler(false) }
+        Task { @MainActor in
+            let allow = await SitePermissions.allowed([.notifications], origin: origin, mainFrame: true, tab: self)
+            if allow { WebNotifications.shared.askMac() }
+            decisionHandler(allow)
+        }
+    }
+
+    /// A page asks to share the screen (a call's "Present"). 0 says no; 1 lets WebKit show the Mac's own
+    /// picker, where you choose the screen or window.
+    @objc(_webView:requestDisplayCapturePermissionForOrigin:initiatedByFrame:withSystemAudio:decisionHandler:)
+    func webView(_ webView: WKWebView, screenShareFor origin: WKSecurityOrigin, frame: WKFrameInfo, withSystemAudio: Bool,
+                 decisionHandler: @escaping @MainActor (Int) -> Void) {
+        Task { @MainActor in
+            decisionHandler(await SitePermissions.allowed([.screen], origin: origin, mainFrame: frame.isMainFrame, tab: self, always: true) ? 1 : 0)
+        }
+    }
+
     func webView(_ webView: WKWebView, runJavaScriptAlertPanelWithMessage message: String, initiatedByFrame frame: WKFrameInfo) async {
         await Dialogs.alert(for: self, message: message)
     }
@@ -688,6 +1098,18 @@ enum Dialogs {
         alert.addButton(withTitle: "OK")
         alert.addButton(withTitle: "Cancel")
         return await alert.beginSheetModal(for: window) == .alertFirstButtonReturn
+    }
+
+    /// Asks before a form is sent a second time. Cancel is the answer Return gives.
+    static func sendAgain(for tab: WebTab) async -> Bool {
+        guard let window = tab.webView.window else { return false }
+        tab.browser?.pageDialogOpened("Send the form again?")
+        let alert = NSAlert()
+        alert.messageText = "Send this form again?"
+        alert.informativeText = "To show this page, Kea has to send the form again. That can repeat what the form did, such as an order, a payment or a comment."
+        alert.addButton(withTitle: "Cancel")
+        alert.addButton(withTitle: "Send Again")
+        return await alert.beginSheetModal(for: window) == .alertSecondButtonReturn
     }
 
     static func prompt(for tab: WebTab, message: String, defaultText: String) async -> String? {
@@ -750,6 +1172,25 @@ extension BrandColor {
     }
 }
 
+/// Test runs switch one part of Kea off (KEA_TEST_OFF=passkeys,blocker,ua,scripts), to find which part a site objects to.
+enum TestOff {
+    static func has(_ part: String) -> Bool {
+        #if DEBUG
+        return (ProcessInfo.processInfo.environment["KEA_TEST_OFF"] ?? "").split(separator: ",").contains { $0 == part }
+        #else
+        return false
+        #endif
+    }
+
+    /// Test runs can put a script of their own in every page, after Kea's and before the page's (to watch what a page asks and sends).
+    @MainActor static func addPageScript(to controller: WKUserContentController) {
+        #if DEBUG
+        guard let path = ProcessInfo.processInfo.environment["KEA_TEST_EARLY_JS"], let js = try? String(contentsOfFile: path, encoding: .utf8) else { return }
+        controller.addUserScript(WKUserScript(source: js, injectionTime: .atDocumentStart, forMainFrameOnly: false, in: .page))
+        #endif
+    }
+}
+
 extension WebTab {
     /// Takes a small picture of the page as it shows now, for the tab's preview. Only while it is on screen.
     func capturePreview() {
@@ -762,8 +1203,9 @@ extension WebTab {
         config.snapshotWidth = 320
         config.afterScreenUpdates = false
         Task { [weak self] in
-            guard let image = try? await view.takeSnapshot(configuration: config) else { return }
-            self?.preview = image
+            guard let image = try? await view.takeSnapshot(configuration: config), let self else { return }
+            self.preview = image
+            PinPictures.tabPictured(self)
         }
     }
 }

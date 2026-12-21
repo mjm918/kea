@@ -27,6 +27,27 @@ import Testing
         #expect(try VaultCrypto.read(moved, key: newKey) == contents)
     }
 
+    @Test func keepsTheSignatureSealed() throws {
+        var contents = VaultContents(items: [VaultItem(kind: .note, name: "Wi-Fi")])
+        contents.signature = #"{"strokes":[[[0,0.25],[1,0.5]]],"ratio":0.3}"#
+        let (file, key) = try VaultCrypto.create(password: "pw", contents: contents, rounds: 1000)
+        // Nothing of it can be read in the file.
+        #expect(String(decoding: try JSONEncoder().encode(file), as: UTF8.self).contains("strokes") == false)
+        let read = try VaultCrypto.read(file, key: key)
+        #expect(read.signature == contents.signature)
+        #expect(read == contents)
+
+        // Forgetting it leaves the rest as it was, and a vault from before signatures opens with none.
+        var forgotten = read
+        forgotten.signature = nil
+        let next = try VaultCrypto.write(forgotten, into: file, key: key)
+        #expect(try VaultCrypto.read(next, key: key).signature == nil)
+        #expect(try VaultCrypto.read(next, key: key).items == contents.items)
+        let old = try JSONDecoder().decode(VaultContents.self, from: Data(#"{"items":[],"neverSave":["x.com"]}"#.utf8))
+        #expect(old.signature == nil)
+        #expect(old.neverSave == ["x.com"])
+    }
+
     @Test func keepsOldPasswords() {
         var item = VaultItem.login(name: "x", site: "x.com", username: "a", password: "one")
         item.setPassword("two")

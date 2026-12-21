@@ -151,12 +151,20 @@ private struct SplitPane: View {
             if tab.isStartPage {
                 if let (item, spec) = app.host.registry.panels(.startPage).last {
                     PanelContent(pluginID: item.pluginID, content: spec.content)
+                        .environment(\.startTab, tab.id)
+                        .id(tab.id)
                         .frame(maxWidth: .infinity, maxHeight: .infinity)
                         .contentShape(Rectangle())
                         .simultaneousGesture(TapGesture().onEnded { if !focused { browser.select(tab) } })
                 }
             } else if let error = tab.loadError {
                 LoadErrorPage(tab: tab, message: error)
+            } else if tab.stopped {
+                LoadErrorPage(tab: tab, message: LoadErrorPage.stoppedText, title: "This page keeps stopping", symbol: "exclamationmark.triangle.fill")
+            } else if let pdf = tab.pdf {
+                PDFEditorView(model: pdf).id(ObjectIdentifier(pdf))
+            } else if let file = tab.fileShown {
+                FilePageView(file: file).id(file)
             }
         }
         .background(chrome.ground.opacity(tab.isStartPage ? 0.35 : 0))
@@ -216,6 +224,12 @@ struct SplitRow: View {
                 .buttonStyle(.plain)
                 .help(tab.title)
                 .accessibilityLabel(tab.title)
+                // Its page makes sound, or you muted it: a small speaker at the corner of its icon.
+                .overlay { TabSound(tab: tab, size: 9).offset(x: 15, y: -5) }
+                .animation(theme.spring, value: TabSound.shows(for: tab))
+                // Its video can go to a TV, or is on one: a small TV at the other corner.
+                .overlay { TabCast(tab: tab, size: 9).offset(x: -15, y: -5) }
+                .animation(theme.spring, value: TabCast.shows(for: tab))
                 .onDrag { TabDrag.provider(tab) } preview: { TabDragPreview(tab: tab) }
                 if tab.id != tabs.last?.id {
                     Rectangle().fill(theme.ink.opacity(0.14)).frame(width: 1, height: 14)
@@ -233,7 +247,7 @@ struct SplitRow: View {
         .onHover { hovering = $0 }
         .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { height = $0 }
         .overlay { TabDropMark(zone: zone) }
-        .onDrop(of: [.utf8PlainText], delegate: TabDropDelegate(browser: browser, first: tabs[0], last: tabs[tabs.count - 1], height: height, zone: $zone))
+        .onDrop(of: [.utf8PlainText, .fileURL], delegate: TabDropDelegate(browser: browser, first: tabs[0], last: tabs[tabs.count - 1], height: height, zone: $zone))
         .contextMenu {
             Button("Separate Tabs") { browser.separate(split) }
             Divider()
@@ -326,11 +340,15 @@ struct TabDropDelegate: DropDelegate {
     let height: CGFloat
     @Binding var zone: TabDropZone?
 
-    func validateDrop(info: DropInfo) -> Bool { info.hasItemsConforming(to: [.utf8PlainText]) }
+    func validateDrop(info: DropInfo) -> Bool { info.hasItemsConforming(to: [.utf8PlainText, .fileURL]) }
 
-    func dropEntered(info: DropInfo) { zone = TabDropZone.at(info.location.y, height: height) }
+    /// A file from Finder, not a tab: it opens in a tab of its own.
+    private func files(_ info: DropInfo) -> Bool { info.hasItemsConforming(to: [.fileURL]) }
+
+    func dropEntered(info: DropInfo) { zone = files(info) ? nil : TabDropZone.at(info.location.y, height: height) }
 
     func dropUpdated(info: DropInfo) -> DropProposal? {
+        if files(info) { return DropProposal(operation: .copy) }
         let next = TabDropZone.at(info.location.y, height: height)
         if next != zone { withAnimation(.easeOut(duration: 0.1)) { zone = next } }
         return DropProposal(operation: .move)
@@ -341,6 +359,7 @@ struct TabDropDelegate: DropDelegate {
     func performDrop(info: DropInfo) -> Bool {
         let landed = TabDropZone.at(info.location.y, height: height)
         zone = nil
+        if files(info) { return FileDrop.take(info.itemProviders(for: [.fileURL]), in: browser) }
         guard let provider = info.itemProviders(for: [.utf8PlainText]).first else { return false }
         let browser = browser
         let target = landed == .after ? last : first

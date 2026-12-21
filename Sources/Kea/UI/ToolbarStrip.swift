@@ -113,7 +113,7 @@ struct ToolbarItemView: View {
             Button { tab?.goForward() } label: { Image(systemName: "chevron.right") }
                 .buttonStyle(IconButtonStyle(tint: ink, size: 26, iconSize: 13)).disabled(!(tab?.canGoForward ?? false)).help("Forward (⌘])")
         case "address":
-            if browser.tab?.isStartPage != true { AddressButton() }
+            if let tab = browser.tab, !tab.isStartPage { AddressButton() }
         case "shield":
             ShieldButton()
         case "ghost":
@@ -200,13 +200,15 @@ struct AddressButton: View {
 
     var body: some View {
         let tab = browser.tab
-        let host = tab?.displayHost ?? ""
-        let section = tab?.url?.pathComponents.dropFirst().first ?? ""
+        // A file on this Mac has no site: the bar shows the file's name.
+        let file = tab?.url.flatMap { $0.isFileURL ? $0 : nil }
+        let host = file?.lastPathComponent ?? tab?.displayHost ?? ""
+        let section = file != nil ? "" : (tab?.url?.pathComponents.dropFirst().first ?? "")
         HStack(spacing: 4) {
             Button { browser.openLocation() } label: {
                 HStack(spacing: 7) {
                     if let scheme = tab?.url?.scheme, !host.isEmpty {
-                        Image(systemName: scheme == "https" ? "lock.fill" : "exclamationmark.triangle.fill")
+                        Image(systemName: file != nil ? "doc.fill" : (scheme == "https" ? "lock.fill" : "exclamationmark.triangle.fill"))
                             .font(.system(size: 10, weight: .semibold))
                             .opacity(0.7)
                     }
@@ -226,21 +228,27 @@ struct AddressButton: View {
             .buttonStyle(.plain)
             .help(tab?.url?.absoluteString ?? "Search or enter address (⌘L)")
 
-            if let tab, tab.hasVideo { SaveVideoButton(tab: tab) }
-            if tab?.url != nil {
-                let loading = tab?.isLoading == true
-                Button { if loading { tab?.webView.stopLoading() } else { tab?.reload() } } label: {
-                    Image(systemName: loading ? "xmark" : "arrow.clockwise")
-                        .font(.system(size: 12, weight: .semibold))
-                        .contentTransition(.symbolEffect(.replace))
-                        .frame(width: 26, height: 26)
-                        .background(chrome.ink.opacity(hovering ? 0.1 : 0), in: RoundedRectangle(cornerRadius: 7, style: .continuous))
-                        .contentShape(Rectangle())
+            // The bar's own buttons sit close together, as one group at its end.
+            HStack(spacing: 0) {
+                if let tab, tab.hasVideo { SaveVideoButton(tab: tab) }
+                if let tab, let url = tab.url {
+                    CopyAddressButton(url: url)
+                    // Only web pages can be bookmarked.
+                    if ["http", "https"].contains(url.scheme ?? "") { BookmarkButton(tab: tab) }
+                    let loading = tab.isLoading
+                    Button { if loading { tab.webView.stopLoading() } else { tab.reload() } } label: {
+                        Image(systemName: loading ? "xmark" : "arrow.clockwise")
+                            .font(.system(size: 12, weight: .semibold))
+                            .contentTransition(.symbolEffect(.replace))
+                            .frame(width: 26, height: 26)
+                            .background(chrome.ink.opacity(hovering ? 0.1 : 0), in: RoundedRectangle(cornerRadius: 7, style: .continuous))
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .opacity(0.8)
+                    .onHover { hovering = $0 }
+                    .help(loading ? "Stop (⌘.)" : "Reload (⌘R)")
                 }
-                .buttonStyle(.plain)
-                .opacity(0.8)
-                .onHover { hovering = $0 }
-                .help(loading ? "Stop (⌘.)" : "Reload (⌘R)")
             }
         }
         .padding(.leading, 12)
@@ -315,6 +323,8 @@ struct TabStrip: View {
                         Favicon(tab: tab)
                         TabTitle(tab: tab, vertical: false, font: theme.font(-1))
                         Spacer(minLength: 0)
+                        TabCast(tab: tab, tint: chrome.ink).opacity(selected ? 1 : 0.7)
+                        TabSound(tab: tab, tint: chrome.ink).opacity(selected ? 1 : 0.7)
                         Button { browser.close(tab) } label: { Image(systemName: "xmark") }
                             .buttonStyle(CloseButtonStyle(tint: chrome.ink)).opacity(selected ? 1 : 0.7).help("Close Tab (⌘W)")
                     }
@@ -323,6 +333,8 @@ struct TabStrip: View {
                     .background(chrome.ink.opacity(selected ? 0.14 : 0), in: RoundedRectangle(cornerRadius: theme.controlRadius, style: .continuous))
                     .contentShape(Rectangle())
                     .onTapGesture { browser.select(tab) }
+                    .animation(theme.spring, value: TabSound.shows(for: tab))
+                    .animation(theme.spring, value: TabCast.shows(for: tab))
                     .contextMenu {
                         TabMenu(tab: tab, vertical: false)
                         Divider()

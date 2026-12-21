@@ -11,8 +11,12 @@ enum TabKeys {
         let title: String
         let deskID: String
         let index: Int
+        /// The pin it was the tab of, so it goes back under its pin.
+        var pinID: String? = nil
         /// Tabs closed together (Close Other Tabs) come back together.
         var batch: Int?
+        /// Its way back and forward, so a tab brought back can still go back. Kept only while Kea runs.
+        var trail: Data? = nil
     }
 
     /// The most recently closed tabs, newest last.
@@ -23,7 +27,9 @@ enum TabKeys {
     static func remember(_ tab: WebTab, at index: Int) {
         // A tab not loaded since Kea started still has its address waiting.
         guard let url = tab.url ?? tab.pendingURL, !tab.isStartPage, !tab.desk.isGhost else { return }
-        closed.append(ClosedTab(url: url, title: tab.title, deskID: tab.desk.id, index: index, batch: batch))
+        // A tab not shown this run has its trail on disk. Large ones are not held in memory.
+        let trail = (tab.trail() ?? AppModel.shared.trails.read(tab.trailKey)).flatMap { $0.count <= 512 * 1024 ? $0 : nil }
+        closed.append(ClosedTab(url: url, title: tab.title, deskID: tab.desk.id, index: index, pinID: tab.pinID, batch: batch, trail: trail))
         if closed.count > 60 { closed.removeFirst(closed.count - 60) }
     }
 
@@ -51,6 +57,8 @@ enum TabKeys {
     /// Who gets a key: the text box or page that has focus, or Kea. Nil when Kea should handle it.
     private static func typingTarget(_ window: NSWindow?, browser: BrowserModel) -> Bool {
         guard let responder = window?.firstResponder else { return false }
+        // The start page's box always has the focus: while nothing is typed in it, tab keys stay Kea's.
+        if let box = responder as? NSTextView, browser.tab?.isStartPage ?? true, browser.startFieldTab == browser.tab?.id ?? "none", box.string.isEmpty { return false }
         if responder is NSText || responder is NSTextView { return true }
         if let view = responder as? NSView, let web = sequence(first: view, next: \.superview).first(where: { $0 is WKWebView }) as? WKWebView {
             let tab = browser.desk.tabs.first { $0.webView === web }
@@ -65,6 +73,13 @@ enum TabKeys {
         if event.type == .flagsChanged {
             if browser.switcher != nil, !mods.contains(.shift) { browser.finishSwitching() }
             return event
+        }
+        // The board chooser takes the keys while it shows.
+        if browser.boardPick != nil, browser.pickKey(event) { return nil }
+        // The Board is open: ← and → go to the board before and after, unless a note is being typed.
+        if browser.boardOpen, mods.isEmpty, event.keyCode == 123 || event.keyCode == 124, !typingTarget(event.window, browser: browser) {
+            withAnimation(AppModel.shared.theme.spring) { _ = AppModel.shared.clips.step(event.keyCode == 124 ? 1 : -1, in: browser.deskID) }
+            return nil
         }
         // Esc while the switcher shows: stay where you are.
         if event.keyCode == 53, browser.switcher != nil {
@@ -103,7 +118,7 @@ extension BrowserModel {
 
     /// A sheet, editor or bar that wants keys of its own is open.
     var overlayOpen: Bool {
-        commandBarOpen || shot != nil || looksOpen || historyOpen || importOpen || clearDataOpen || circling || inspecting || boardOpen
+        commandBarOpen || shot != nil || looksOpen || historyOpen || importOpen || clearDataOpen || circling || inspecting || boardOpen || boardPick != nil
     }
 
     func reopenClosedTab() {
@@ -117,7 +132,8 @@ extension BrowserModel {
         if owner.id != deskID { switchDesk(to: owner.id) }
         for closed in group {
             // One tab comes back to the front; a batch comes back behind the tab you are on.
-            let tab = newTab(url: closed.url, select: group.count == 1, in: owner)
+            let tab = newTab(url: closed.url, select: group.count == 1, in: owner, trail: closed.trail)
+            if let pin = closed.pinID, owner.pinned.contains(where: { $0.id == pin }), kea.pinTab(pin, in: owner) == nil { tab.pinID = pin }
             if let at = owner.tabs.firstIndex(where: { $0.id == tab.id }) {
                 owner.tabs.remove(at: at)
                 owner.tabs.insert(tab, at: min(closed.index, owner.tabs.count))
@@ -277,12 +293,39 @@ struct TabMenu: View {
             .disabled(tab.url == nil && tab.pendingURL == nil)
         Button("Reload") { tab.reload() }
             .disabled(tab.url == nil)
+        if tab.canMute {
+            Button(tab.muted ? "Unmute Tab" : "Mute Tab") { tab.toggleMuted() }
+        }
         Button("Copy Address") {
             guard let url = tab.url ?? tab.pendingURL else { return }
             NSPasteboard.general.clearContents()
             NSPasteboard.general.setString(url.absoluteString, forType: .string)
         }
         .disabled(tab.url == nil && tab.pendingURL == nil)
+    }
+}
+
+/// A tab's speaker. It shows while the page makes sound, and for as long as you keep the tab muted.
+/// Click it to mute or unmute.
+struct TabSound: View {
+    let tab: WebTab
+    /// The ink to draw with, when it is not the sidebar's.
+    var tint: Color?
+    var size: CGFloat = 11
+
+    static func shows(for tab: WebTab) -> Bool { tab.canMute && (tab.muted || tab.playingSound) }
+
+    var body: some View {
+        if TabSound.shows(for: tab) {
+            Button { tab.toggleMuted() } label: {
+                Image(systemName: tab.muted ? "speaker.slash.fill" : "speaker.wave.2.fill")
+                    .contentTransition(.symbolEffect(.replace))
+            }
+            .buttonStyle(CloseButtonStyle(tint: tint, iconSize: size, weight: .regular))
+            .help(tab.muted ? "Unmute Tab (⌃M)" : "Mute Tab (⌃M)")
+            .accessibilityLabel(tab.muted ? "Unmute Tab" : "Mute Tab")
+            .transition(.opacity.combined(with: .scale(scale: 0.6)))
+        }
     }
 }
 
@@ -294,7 +337,8 @@ struct TabCloseMenu: View {
 
     var body: some View {
         let around = browser.tabsAround(tab, vertical: vertical)
-        let others = tab.desk.tabs.filter { $0.id != tab.id }
+        // Pinned sites' tabs stay: they are not in the list.
+        let others = tab.desk.tabs.filter { $0.id != tab.id && $0.pinID == nil }
         Button("Close Tab") { browser.close(tab) }
         Button("Close Other Tabs") { browser.closeTabs(others) }
             .disabled(others.isEmpty)

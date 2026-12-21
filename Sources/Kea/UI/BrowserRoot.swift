@@ -90,6 +90,8 @@ struct Chrome: Equatable {
 extension EnvironmentValues {
     /// The window's own browser state. Each Kea window has one.
     @Entry var browser: BrowserModel = MainActor.assumeIsolated { AppModel.shared.mainBrowser }
+    /// The tab a start page belongs to, so only the start page of the tab in use takes the typing focus.
+    @Entry var startTab: String? = nil
     @Entry var chrome = Chrome(ground: .clear, ink: .primary, scheme: nil, accent: .accentColor, accentInk: .white)
 }
 
@@ -190,6 +192,9 @@ struct BrowserRoot: View {
         }
         .ignoresSafeArea()
         .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { windowWidth = $0 }
+        // A file dropped anywhere on the window opens in a tab. Places with a use of their own for a
+        // dropped file (the Assistant, the Board, a page with an upload area) come first.
+        .onDrop(of: [.fileURL], isTargeted: nil) { FileDrop.take($0, in: browser) }
         // The page of a tab you point at in the sidebar, beside the row.
         .overlay { TabPeekLayer() }
         // ⌘K sits over everything, the toolbar too, on a dimmed and blurred window.
@@ -278,6 +283,22 @@ struct BrowserRoot: View {
                 .ignoresSafeArea()
             }
         }
+        // Which board a new clip goes on: a short list under the toolbar.
+        .overlay(alignment: .top) {
+            if let pick = browser.boardPick {
+                ZStack(alignment: .top) {
+                    Color.black.opacity(0.001)
+                        .contentShape(Rectangle())
+                        .onTapGesture { browser.finishPick(nil) }
+                    BoardPickCard(pick: pick)
+                        .environment(\.colorScheme, (chrome.surface != nil ? chrome.scheme : nil) ?? theme.scheme ?? systemScheme)
+                        .padding(.top, 58)
+                        .transition(.scale(scale: 0.96, anchor: .top).combined(with: .opacity))
+                }
+                .ignoresSafeArea()
+            }
+        }
+        .modifier(SidebarAlerts())
         // The Board of this desk.
         .overlay {
             if browser.boardOpen {
@@ -398,6 +419,7 @@ struct BrowserRoot: View {
         .animation(theme.spring, value: browser.palette == nil)
         .animation(theme.spring, value: browser.allSizes == nil)
         .animation(theme.spring, value: browser.boardOpen)
+        .animation(theme.spring, value: browser.boardPick?.id)
         .animation(theme.spring, value: browser.postOnceOpen)
         .animation(theme.spring, value: browser.makingApp)
         .animation(theme.spring, value: browser.commandBarOpen)
@@ -566,6 +588,7 @@ struct PanelContent: View {
         case .native("tab-strip"): TabStrip()
         case .native("start"): StartPage()
         case .native("clips"): ClipsSection()
+        case .native("bookmarks"): BookmarksSection()
         case .native("routines"): RoutinesSection()
         case .native("local-servers"): LocalServersSection()
         case .native("watchers"): WatchersSection()
@@ -758,22 +781,30 @@ struct PageArea: View {
                 }
                 .padding(.top, topInset)
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
-            } else if tab == nil {
-                VStack(spacing: 6) {
-                    Text("No tabs open").font(theme.font(2, weight: .semibold)).foregroundStyle(theme.ink.opacity(0.7))
-                    Text("Press ⌘T for a new tab.").font(theme.font()).foregroundStyle(theme.ink.opacity(0.5))
-                }
-                .padding(.top, topInset)
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
-            } else if let tab, tab.isStartPage {
+            } else if tab?.isStartPage ?? true {
+                // A new tab, and a desk with no tab open: the start page. What you type there opens in a tab.
                 if let (item, spec) = app.host.registry.panels(.startPage).last {
                     PanelContent(pluginID: item.pluginID, content: spec.content)
+                        .environment(\.startTab, tab?.id)
+                        .id(tab?.id ?? "none-" + browser.deskID)
                         .frame(maxWidth: .infinity, maxHeight: .infinity)
                         .padding(.top, topInset)
                         .contentShape(Rectangle())
                 }
             } else if let tab, let error = tab.loadError {
                 LoadErrorPage(tab: tab, message: error).padding(.top, topInset)
+            } else if let tab, tab.stopped {
+                LoadErrorPage(tab: tab, message: LoadErrorPage.stoppedText, title: "This page keeps stopping", symbol: "exclamationmark.triangle.fill")
+                    .padding(.top, topInset)
+            } else if let tab, let pdf = tab.pdf {
+                PDFEditorView(model: pdf)
+                    .padding(.top, topInset)
+                    .id(ObjectIdentifier(pdf))
+                    .transition(.opacity)
+            } else if let tab, let file = tab.fileShown {
+                FilePageView(file: file)
+                    .padding(.top, topInset)
+                    .id(file)
             }
 
             if let cursor = agents.cursor, agents.session != nil, !agents.inBackground {
@@ -823,7 +854,14 @@ struct PageArea: View {
         }
         .overlay(alignment: .top) { if browser.currentSplit == nil { LoadingLine(tab: tab).padding(.top, topInset) } }
         // After you sign in: save the password?
-        .overlay(alignment: .topTrailing) { SaveLoginBar().padding(.top, topInset + 10).padding(.trailing, 12) }
+        .overlay(alignment: .topTrailing) {
+            VStack(alignment: .trailing, spacing: 8) {
+                SaveLoginBar()
+                PDFOfferBar()
+            }
+            .padding(.top, topInset + 10).padding(.trailing, 12)
+            .animation(theme.spring, value: tab?.isPDF)
+        }
         .environment(\.colorScheme, baseScheme)
         .animation(theme.spring, value: browser.findOpen)
         .animation(.easeOut(duration: 0.2), value: agents.session)
@@ -857,12 +895,16 @@ struct LoadingLine: View {
 struct LoadErrorPage: View {
     let tab: WebTab
     let message: String
+    var title = "This page did not open"
+    var symbol = "wifi.exclamationmark"
     @Environment(\.theme) private var theme
+
+    static let stoppedText = "It stopped working twice in a row. It may be too heavy for the memory that is free right now, or the page itself has a fault."
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
-            Image(systemName: "wifi.exclamationmark").font(.system(size: 28)).foregroundStyle(theme.ink2)
-            Text("This page did not open").font(theme.font(7, weight: .semibold, title: true)).foregroundStyle(theme.ink)
+            Image(systemName: symbol).font(.system(size: 28)).foregroundStyle(theme.ink2)
+            Text(title).font(theme.font(7, weight: .semibold, title: true)).foregroundStyle(theme.ink)
             Text(message).font(theme.font()).foregroundStyle(theme.ink2).fixedSize(horizontal: false, vertical: true)
             if let url = tab.url { Text(url.absoluteString).font(theme.font(-1)).foregroundStyle(theme.ink2).lineLimit(2).textSelection(.enabled) }
             Button("Try Again") { tab.reload() }.buttonStyle(BarButtonStyle(main: true)).padding(.top, 6)

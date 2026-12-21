@@ -68,6 +68,10 @@ struct AppSettings: Codable, Equatable {
     var cookieBlockedSites: [String] = []
     /// The page on screen shows on the user's iPhone and iPad (Handoff).
     var handoff = true
+    /// A tab that plays a video a saved TV can take shows a TV button.
+    var castSuggest = true
+    /// A signature is kept in the vault. Known without opening the vault, so the PDF editor can offer it.
+    var signatureKept = false
     /// The password vault locks itself after this many minutes without use. 0: only when Kea quits.
     var vaultLockMinutes = 15
     /// Touch ID (or an Apple Watch) unlocks the vault.
@@ -76,16 +80,26 @@ struct AppSettings: Codable, Equatable {
     var vaultClipboardSeconds = 30
     /// The vault locks when the Mac sleeps or its screen locks.
     var vaultLockOnSleep = true
+    /// After a checkout, Kea offers to keep the card or address that was sent.
+    var vaultOfferWallet = true
     /// Connections each download uses at once (IDM uses 8).
     var downloadConnections = 8
     /// Downloads that run at the same time; the rest wait.
     var downloadsAtOnce = 3
     /// Where downloads go. Empty: the Downloads folder.
     var downloadFolder = ""
-    /// Sidebar sections the user folded, by id. Kept across launches.
+    /// Sidebar sections the user folded, by id, from when each folded on its own. Read once, to pick the
+    /// section the drawer shows first.
     var foldedSections: [String] = []
+    /// The section open in the sidebar's drawer, by id. Nil: none picked yet.
+    var dockSection: String?
+    /// The sidebar's drawer is shut.
+    var dockShut = false
     /// What the user said about each plugin running inside pages: "allow" or "deny", with the rights it had then.
     var pageAccess: [String: String] = [:]
+    /// What you said when a site asked for the camera, microphone, your location, your screen or notifications:
+    /// "allow" or "deny", by "kind|site".
+    var sitePermissions: [String: String] = [:]
 
     init() {}
 
@@ -117,6 +131,7 @@ struct AppSettings: Codable, Equatable {
         installedSamples = try c.decodeIfPresent(Bool.self, forKey: .installedSamples) ?? false
         removedWordCount = try c.decodeIfPresent(Bool.self, forKey: .removedWordCount) ?? false
         pageAccess = try c.decodeIfPresent([String: String].self, forKey: .pageAccess) ?? [:]
+        sitePermissions = try c.decodeIfPresent([String: String].self, forKey: .sitePermissions) ?? [:]
         matchSite = try c.decodeIfPresent(Bool.self, forKey: .matchSite) ?? true
         rememberPageText = try c.decodeIfPresent(Bool.self, forKey: .rememberPageText) ?? true
         answerWith = try c.decodeIfPresent(String.self, forKey: .answerWith) ?? "auto"
@@ -128,14 +143,19 @@ struct AppSettings: Codable, Equatable {
         cookies = try c.decodeIfPresent(String.self, forKey: .cookies) ?? d.cookies
         cookieBlockedSites = try c.decodeIfPresent([String].self, forKey: .cookieBlockedSites) ?? []
         handoff = try c.decodeIfPresent(Bool.self, forKey: .handoff) ?? true
+        castSuggest = try c.decodeIfPresent(Bool.self, forKey: .castSuggest) ?? true
+        signatureKept = try c.decodeIfPresent(Bool.self, forKey: .signatureKept) ?? false
         vaultLockMinutes = try c.decodeIfPresent(Int.self, forKey: .vaultLockMinutes) ?? 15
         vaultTouchID = try c.decodeIfPresent(Bool.self, forKey: .vaultTouchID) ?? true
         vaultClipboardSeconds = try c.decodeIfPresent(Int.self, forKey: .vaultClipboardSeconds) ?? 30
         vaultLockOnSleep = try c.decodeIfPresent(Bool.self, forKey: .vaultLockOnSleep) ?? true
+        vaultOfferWallet = try c.decodeIfPresent(Bool.self, forKey: .vaultOfferWallet) ?? true
         downloadConnections = try c.decodeIfPresent(Int.self, forKey: .downloadConnections) ?? 8
         downloadsAtOnce = try c.decodeIfPresent(Int.self, forKey: .downloadsAtOnce) ?? 3
         downloadFolder = try c.decodeIfPresent(String.self, forKey: .downloadFolder) ?? ""
         foldedSections = try c.decodeIfPresent([String].self, forKey: .foldedSections) ?? []
+        dockSection = try c.decodeIfPresent(String.self, forKey: .dockSection)
+        dockShut = try c.decodeIfPresent(Bool.self, forKey: .dockShut) ?? false
     }
 
     static let searchEngines: [(name: String, template: String)] = [
@@ -168,12 +188,20 @@ struct SavedState: Codable {
         var sharedStore: Bool?
         /// Names you gave tabs, by place in `tabs`; "" for none.
         var names: [String]?
+        /// The pinned site each tab belongs to, by place in `tabs`; "" for none.
+        var pins: [String]?
+        /// The tabs you muted, by place in `tabs`.
+        var muted: [Int]?
+        /// The name of each tab's kept way back and forward, by place in `tabs`.
+        var trails: [String]?
     }
     struct SavedSplit: Codable {
         var tabs: [Int]
         var widths: [Double]
     }
     var desks: [SavedDesk] = []
+    /// Saved by a Kea where pinned sites have their own tabs. Older saves have none.
+    var pinTabs: Bool?
     var currentDesk = ""
     var openPanels: [String] = []
     /// Optional, so state saved before panels could be resized still opens.
@@ -228,6 +256,8 @@ final class AppModel: BrowserServices {
     var canAsk: Bool { hasAPIKey || (onDevice.ready && settings.answerWith != "claude") }
 
     @ObservationIgnored let supportDir: URL
+    /// Each tab's way back and forward, kept between runs.
+    @ObservationIgnored private(set) lazy var trails = TabTrails(folder: supportDir.appendingPathComponent("TabTrails", isDirectory: true))
     let host = PluginHost()
     @ObservationIgnored private(set) var store: PluginStore!
     let adBlocker = AdBlocker()
@@ -484,7 +514,20 @@ final class AppModel: BrowserServices {
                     tab.rename(names[desk.tabs.count])
                 }
                 if let seen = item.seen, seen.indices.contains(desk.tabs.count) { tab.lastSeen = Date(timeIntervalSinceReferenceDate: seen[desk.tabs.count]) }
+                if item.muted?.contains(desk.tabs.count) == true { tab.setMuted(true) }
+                if let keys = item.trails, keys.indices.contains(desk.tabs.count), UUID(uuidString: keys[desk.tabs.count]) != nil { tab.trailKey = keys[desk.tabs.count] }
+                if let pins = item.pins, pins.indices.contains(desk.tabs.count), !pins[desk.tabs.count].isEmpty,
+                   desk.pinned.contains(where: { $0.id == pins[desk.tabs.count] }), !desk.tabs.contains(where: { $0.pinID == pins[desk.tabs.count] }) {
+                    tab.pinID = pins[desk.tabs.count]
+                }
                 desk.tabs.append(tab)
+            }
+            if saved.pinTabs == nil {
+                // Saved before pinned sites had their own tabs: the tab each pin opened then becomes the pin's.
+                for link in desk.pinned {
+                    let host = URL(string: link.url)?.host
+                    desk.tabs.first { $0.pinID == nil && ($0.url ?? $0.pendingURL)?.host == host }?.pinID = link.id
+                }
             }
             if desk.tabs.indices.contains(item.selected) { desk.selectedID = desk.tabs[item.selected].id }
             desk.splits = (item.splits ?? []).compactMap { saved in
@@ -496,6 +539,7 @@ final class AppModel: BrowserServices {
         if desks.isEmpty {
             desks.append(Desk(id: UUID().uuidString, name: "Personal", symbol: "house", usesDefaultStore: true))
         }
+        trails.keepOnly(Set(desks.flatMap { $0.tabs.map(\.trailKey) }))
         mainBrowser.panelWidths = (saved.panelWidths ?? [:]).mapValues { CGFloat($0) }
         mainBrowser.attach(deskID: saved.currentDesk, openPanels: saved.desks.isEmpty ? nil : saved.openPanels)
     }
@@ -570,7 +614,24 @@ final class AppModel: BrowserServices {
         guard !desk.pinned.contains(where: { URL(string: $0.url)?.host == url.host }) else { toast("Already pinned"); return }
         let link = SavedLink(title: tab.title.isEmpty ? (url.host ?? "") : tab.title, url: url.absoluteString)
         PinFlight.shared.start(tab, linkID: link.id, in: browser)
-        withAnimation(.spring(response: 0.42, dampingFraction: 0.8)) { desk.pinned.append(link) }
+        // The tab becomes the pin's own: it leaves the list as its icon flies up to the pin.
+        withAnimation(.spring(response: 0.42, dampingFraction: 0.8)) {
+            desk.pinned.append(link)
+            tab.pinID = link.id
+        }
+        PinPictures.tabPictured(tab)
+        save()
+    }
+
+    /// A pinned site's own tab, while it is open.
+    func pinTab(_ id: String, in desk: Desk) -> WebTab? { desk.tabs.first { $0.pinID == id } }
+
+    /// A pinned site opens in its own tab, which the tab list leaves out: the pin lights up instead of a new row.
+    func openPin(_ link: SavedLink, in desk: Desk, browser: BrowserModel) {
+        if let tab = pinTab(link.id, in: desk) { browser.select(tab); return }
+        guard let url = URL(string: link.url) else { return }
+        let tab = browser.newTab(url: url, in: desk)
+        tab.pinID = link.id
         save()
     }
 
@@ -601,19 +662,26 @@ final class AppModel: BrowserServices {
         }
     }
 
-    func saveNow() {
+    /// `everyTrail`: at quit, every open tab's way back and forward is written afresh, so each page comes
+    /// back where it was scrolled to.
+    func saveNow(everyTrail: Bool = false) {
         guard started else { return }
         SpotlightIndex.shared.changed()
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes]
         try? encoder.encode(settings).write(to: supportDir.appendingPathComponent("settings.json"), options: .atomic)
         var state = SavedState()
+        state.pinTabs = true
         // The first window is the one that comes back next time.
         state.currentDesk = mainBrowser.deskID
         state.openPanels = mainBrowser.openPanelIDs
         state.panelWidths = mainBrowser.panelWidths.isEmpty ? nil : mainBrowser.panelWidths.mapValues { Double($0.rounded()) }
         for desk in desks {
-            let kept = desk.tabs.filter { ($0.url ?? $0.pendingURL)?.absoluteString.hasPrefix("http") == true }
+            // Web pages, and files from this Mac opened in a tab, come back next time.
+            let kept = desk.tabs.filter { tab in
+                guard let address = tab.url ?? tab.pendingURL else { return false }
+                return address.isFileURL || address.absoluteString.hasPrefix("http")
+            }
             let urls = kept.compactMap { ($0.url ?? $0.pendingURL)?.absoluteString }
             let selected = kept.firstIndex { $0.id == desk.selectedID } ?? 0
             state.desks.append(.init(id: desk.id, name: desk.name, symbol: desk.symbol, tabs: urls, selected: selected,
@@ -622,7 +690,15 @@ final class AppModel: BrowserServices {
                                      agents: desk.forAgents ? true : nil,
                                      pinned: desk.pinned.isEmpty ? nil : desk.pinned, look: desk.lookID,
                                      splits: savedSplits(desk, kept: kept), sharedStore: desk.usesDefaultStore,
-                                     names: kept.contains { $0.customTitle != nil } ? kept.map { $0.customTitle ?? "" } : nil))
+                                     names: kept.contains { $0.customTitle != nil } ? kept.map { $0.customTitle ?? "" } : nil,
+                                     pins: kept.contains { $0.pinID != nil } ? kept.map { $0.pinID ?? "" } : nil,
+                                     muted: kept.contains { $0.muted } ? kept.indices.filter { kept[$0].muted } : nil,
+                                     trails: kept.map(\.trailKey)))
+            // Each tab's way back and forward, written when it changed. Ghost Mode keeps nothing.
+            for tab in kept where !desk.isGhost && (tab.trailChanged || everyTrail) {
+                tab.trailChanged = false
+                if let trail = tab.trail() { trails.write(tab.trailKey, trail) }
+            }
         }
         try? encoder.encode(state).write(to: supportDir.appendingPathComponent("state.json"), options: .atomic)
     }

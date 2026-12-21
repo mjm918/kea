@@ -276,13 +276,16 @@ struct RowButtonStyle: ButtonStyle {
 struct CloseButtonStyle: ButtonStyle {
     /// The ink to draw with, when it is not the sidebar's: the tab strip uses the site's colours.
     var tint: Color?
+    /// The close cross is small and thick; other marks in a row (a tab's speaker) set their own.
+    var iconSize: CGFloat = 9
+    var weight: Font.Weight = .bold
     @Environment(\.theme) private var theme
     @State private var hovering = false
 
     func makeBody(configuration: Configuration) -> some View {
         let ink = tint ?? theme.ink
         configuration.label
-            .font(.system(size: 9, weight: .bold))
+            .font(.system(size: iconSize, weight: weight))
             .foregroundStyle(hovering ? ink : (tint?.opacity(0.6) ?? theme.ink2))
             .frame(width: 18, height: 18)
             .background(ink.opacity(configuration.isPressed ? 0.22 : (hovering ? 0.13 : 0)),

@@ -35,7 +35,8 @@ extension PageScripts {
 }
 
 extension ClipsModel {
-    func clips(in desk: Desk) -> [Clip] { clips.filter { $0.desk == desk.id }.reversed() }
+    func boards(in desk: Desk) -> [Board] { boards(in: desk.id) }
+    func board(in desk: Desk) -> Board { board(in: desk.id) }
 
     /// Clips the picture that was just right-clicked: the file itself when Kea can fetch it, or else
     /// a picture of it as it shows on the page.
@@ -44,6 +45,8 @@ extension ClipsModel {
         guard let tab, let page = tab.url else { return }
         let found = await tab.webView.run(PageScripts.contextPicture).objectValue
         guard let found else { app.toast("Right-click a picture first."); return }
+        // With more than one board, the board is chosen first; the picture is fetched after.
+        guard let board = await app.browser.pickBoard(in: tab.desk.id, adding: found["alt"]?.stringValue.flatMap { $0.isEmpty ? nil : $0 } ?? "A picture from \(tab.displayHost.isEmpty ? "this page" : tab.displayHost)", symbol: "photo.fill") else { return }
         var data: Data?
         if let src = found["src"]?.stringValue, let url = URL(string: src), ["http", "https", "data"].contains(url.scheme ?? "") {
             var request = URLRequest(url: url, timeoutInterval: 12)
@@ -59,14 +62,15 @@ extension ClipsModel {
             data = shot.jpeg
         }
         guard let data else { app.toast("Could not keep that picture."); return }
-        addPicture(data, desk: tab.desk.id, caption: found["alt"]?.stringValue ?? "", title: tab.title, url: page.absoluteString)
-        app.toast("Added to the Board")
+        addPicture(data, desk: tab.desk.id, board: board.id, caption: found["alt"]?.stringValue ?? "", title: tab.title, url: page.absoluteString)
+        app.toast(boards(in: tab.desk.id).count > 1 ? "Added to “\(board.name)”" : "Added to the Board")
     }
 
-    func addPicture(_ data: Data, desk: String, caption: String = "", title: String = "", url: String = "") {
+    /// With no board named, it goes on the board the desk shows.
+    func addPicture(_ data: Data, desk: String, board: String? = nil, caption: String = "", title: String = "", url: String = "") {
         guard let folder = pictures, let image = NSImage(data: data) else { return }
         try? FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
-        var clip = Clip(desk: desk, text: caption, title: title, url: url, kind: "picture")
+        var clip = Clip(desk: desk, text: caption, title: title, url: url, kind: "picture", board: board ?? self.board(in: desk).id)
         let name = "\(clip.id).\(Self.fileExtension(of: data))"
         guard (try? data.write(to: folder.appendingPathComponent(name), options: .atomic)) != nil else { return }
         let pixels = image.representations.first.map { CGSize(width: $0.pixelsWide, height: $0.pixelsHigh) } ?? image.size
@@ -79,8 +83,8 @@ extension ClipsModel {
     }
 
     @discardableResult
-    func addNote(desk: String, text: String = "") -> String {
-        let clip = Clip(desk: desk, text: text, title: "", url: "", kind: "note")
+    func addNote(desk: String, board: String? = nil, text: String = "") -> String {
+        let clip = Clip(desk: desk, text: text, title: "", url: "", kind: "note", board: board ?? self.board(in: desk).id)
         clips.append(clip)
         write()
         return clip.id
@@ -147,50 +151,48 @@ struct BoardSheet: View {
     var body: some View {
         let shape = RoundedRectangle(cornerRadius: 20, style: .continuous)
         let desk = browser.desk
-        let items = app.clips.clips(in: desk)
+        let boards = app.clips.boards(in: desk)
+        let board = app.clips.board(in: desk)
+        let count = app.clips.count(on: board)
         VStack(alignment: .leading, spacing: 14) {
-            HStack(spacing: 12) {
-                VStack(alignment: .leading, spacing: 2) {
-                    Text("Board").font(.system(size: 18, weight: .semibold))
-                    Text(items.isEmpty ? desk.name : "\(desk.name) · \(items.count) \(items.count == 1 ? "piece" : "pieces")")
+            HStack(alignment: .top, spacing: 12) {
+                VStack(alignment: .leading, spacing: 4) {
+                    // The desk's boards, side by side: the one on show, and the way to the others.
+                    ScrollView(.horizontal) {
+                        HStack(spacing: 2) {
+                            ForEach(boards) { item in BoardTab(board: item, current: item.id == board.id, only: boards.count == 1) }
+                            Button { browser.newBoard(in: desk.id) } label: {
+                                Image(systemName: "plus").font(.system(size: 13, weight: .semibold))
+                                    .frame(width: 30, height: 30)
+                                    .contentShape(Rectangle())
+                            }
+                            .buttonStyle(IconButtonStyle(tint: theme.ink.opacity(0.7), size: 30, iconSize: 13))
+                            .help("New Board (⌃⇧⌘B)")
+                            .accessibilityLabel("New Board")
+                            .disabled(boards.count >= ClipsModel.boardLimit)
+                        }
+                        .padding(.leading, -8)
+                    }
+                    .scrollIndicators(.never)
+                    Text(count == 0 ? desk.name : "\(desk.name) · \(count) \(count == 1 ? "piece" : "pieces")")
                         .font(.callout).foregroundStyle(theme.ink.opacity(0.6))
                 }
-                Spacer()
+                Spacer(minLength: 8)
                 Button("Done") { browser.boardOpen = false }
                     .buttonStyle(BarButtonStyle())
                     .keyboardShortcut(.cancelAction)
                 Button {
-                    focused = app.clips.addNote(desk: desk.id)
+                    focused = app.clips.addNote(desk: desk.id, board: board.id)
                 } label: { Label("New Note", systemImage: "note.text.badge.plus") }
                     .buttonStyle(BarButtonStyle(main: true))
                     .keyboardShortcut("n", modifiers: [.command, .shift])
+                    .help("New Note (⇧⌘N)")
             }
-            if items.isEmpty {
-                VStack(spacing: 8) {
-                    Image(systemName: "square.grid.3x3.square").font(.system(size: 34, weight: .light)).foregroundStyle(theme.ink.opacity(0.35))
-                    Text("Nothing here yet").font(.headline)
-                    Text("Select text and press ⌃⌘C, right-click a picture and choose Clip Picture to Board, or drop pictures here.")
-                        .multilineTextAlignment(.center).foregroundStyle(theme.ink.opacity(0.6)).frame(maxWidth: 360)
-                }
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
-            } else {
-                GeometryReader { geo in
-                    let count = max(1, Int((geo.size.width + 14) / 254))
-                    let width = (geo.size.width - CGFloat(count - 1) * 14) / CGFloat(count)
-                    ScrollView {
-                        HStack(alignment: .top, spacing: 14) {
-                            ForEach(Array(Self.columns(items, count: count, width: width).enumerated()), id: \.offset) { _, column in
-                                LazyVStack(spacing: 14) {
-                                    ForEach(column) { clip in BoardCard(clip: clip, focused: $focused) }
-                                }
-                                .frame(width: width)
-                            }
-                        }
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .padding(.bottom, 10)
-                    }
-                    .scrollIndicators(.automatic)
-                }
+            // One page for each board. Swipe sideways, or press ← and →, to go from one to the next.
+            Pager(pages: boards, current: Binding(get: { board.id }, set: { id in
+                if let next = boards.first(where: { $0.id == id }) { app.clips.show(next) }
+            }), spring: theme.spring, level: 2) { page in
+                BoardPage(board: page, focused: $focused)
             }
         }
         .foregroundStyle(theme.ink)
@@ -202,7 +204,7 @@ struct BoardSheet: View {
         .shadow(color: .black.opacity(0.35), radius: 40, y: 20)
         .padding(28)
         .onDrop(of: [.image, .fileURL, .plainText], isTargeted: $dropping) { providers in
-            Self.take(providers, desk: desk.id)
+            Self.take(providers, desk: desk.id, board: board.id)
             return true
         }
     }
@@ -224,23 +226,101 @@ struct BoardSheet: View {
     }
 
     /// Pictures and text dropped on the board.
-    static func take(_ providers: [NSItemProvider], desk: String) {
+    static func take(_ providers: [NSItemProvider], desk: String, board: String) {
         for provider in providers {
             if provider.hasItemConformingToTypeIdentifier(UTType.fileURL.identifier) {
                 _ = provider.loadObject(ofClass: URL.self) { url, _ in
                     guard let url, let data = try? Data(contentsOf: url), NSImage(data: data) != nil else { return }
-                    Task { @MainActor in AppModel.shared.clips.addPicture(data, desk: desk, caption: url.deletingPathExtension().lastPathComponent) }
+                    Task { @MainActor in AppModel.shared.clips.addPicture(data, desk: desk, board: board, caption: url.deletingPathExtension().lastPathComponent) }
                 }
             } else if provider.hasItemConformingToTypeIdentifier(UTType.image.identifier) {
                 provider.loadDataRepresentation(forTypeIdentifier: UTType.image.identifier) { data, _ in
                     guard let data else { return }
-                    Task { @MainActor in AppModel.shared.clips.addPicture(data, desk: desk) }
+                    Task { @MainActor in AppModel.shared.clips.addPicture(data, desk: desk, board: board) }
                 }
             } else if provider.canLoadObject(ofClass: String.self) {
                 _ = provider.loadObject(ofClass: String.self) { text, _ in
                     guard let text, !text.isEmpty else { return }
-                    Task { @MainActor in AppModel.shared.clips.addNote(desk: desk, text: text) }
+                    Task { @MainActor in AppModel.shared.clips.addNote(desk: desk, board: board, text: text) }
                 }
+            }
+        }
+    }
+}
+
+/// A board's name at the top of the sheet. The one on show has a soft fill.
+private struct BoardTab: View {
+    let board: ClipsModel.Board
+    let current: Bool
+    let only: Bool
+    @Environment(\.browser) private var browser
+    @Environment(\.theme) private var theme
+    private let app = AppModel.shared
+    @State private var hovering = false
+
+    var body: some View {
+        let shape = RoundedRectangle(cornerRadius: 8, style: .continuous)
+        Button { withAnimation(theme.spring) { app.clips.show(board) } } label: {
+            Text(board.name)
+                .font(.system(size: 18, weight: .semibold))
+                .foregroundStyle(theme.ink.opacity(current ? 1 : (hovering ? 0.75 : 0.45)))
+                .lineLimit(1)
+                .padding(.horizontal, 8)
+                .frame(height: 30)
+                .background(theme.ink.opacity(current && !only ? 0.1 : (hovering && !current ? 0.05 : 0)), in: shape)
+                .contentShape(shape)
+        }
+        .buttonStyle(.plain)
+        .onHover { hovering = $0 }
+        .simultaneousGesture(TapGesture(count: 2).onEnded { browser.boardRenaming = board })
+        .help(only ? "Double-click to rename" : "\(board.name). ← and → change board; double-click to rename.")
+        .accessibilityLabel("\(board.name) board")
+        .accessibilityAddTraits(current ? .isSelected : [])
+        .contextMenu {
+            Button("Rename…") { browser.boardRenaming = board }
+            Button("New Board") { browser.newBoard(in: board.desk) }
+                .disabled(app.clips.boards(in: board.desk).count >= ClipsModel.boardLimit)
+            Divider()
+            Button("Delete Board…") { browser.boardDeleting = board }
+                .disabled(only)
+        }
+    }
+}
+
+/// What is on one board, in columns.
+private struct BoardPage: View {
+    let board: ClipsModel.Board
+    var focused: FocusState<String?>.Binding
+    @Environment(\.theme) private var theme
+    private let app = AppModel.shared
+
+    var body: some View {
+        let items = app.clips.clips(on: board)
+        if items.isEmpty {
+            VStack(spacing: 8) {
+                Image(systemName: "square.grid.3x3.square").font(.system(size: 34, weight: .light)).foregroundStyle(theme.ink.opacity(0.35))
+                Text("Nothing here yet").font(.headline)
+                Text("Select text and press ⌃⌘C, right-click a picture and choose Clip Picture to Board, or drop pictures here.")
+                    .multilineTextAlignment(.center).foregroundStyle(theme.ink.opacity(0.6)).frame(maxWidth: 360)
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+        } else {
+            GeometryReader { geo in
+                let count = max(1, Int((geo.size.width + 14) / 254))
+                let width = (geo.size.width - CGFloat(count - 1) * 14) / CGFloat(count)
+                ScrollView {
+                    HStack(alignment: .top, spacing: 14) {
+                        ForEach(Array(BoardSheet.columns(items, count: count, width: width).enumerated()), id: \.offset) { _, column in
+                            LazyVStack(spacing: 14) {
+                                ForEach(column) { clip in BoardCard(clip: clip, focused: focused) }
+                            }
+                            .frame(width: width)
+                        }
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(.bottom, 10)
+                }
+                .scrollIndicators(.automatic)
             }
         }
     }
@@ -349,6 +429,17 @@ private struct BoardCard: View {
         }
         Button("Copy") { copy() }
         if !clip.url.isEmpty { Button("Open the Page It Came From") { open() } }
+        let others = app.clips.boards(in: clip.desk).filter { $0.id != app.clips.board(in: clip.desk).id }
+        if !others.isEmpty {
+            Menu("Move to") {
+                ForEach(others) { board in
+                    Button(board.name) {
+                        withAnimation(.snappy) { app.clips.move(clip.id, to: board) }
+                        app.toast("Moved to “\(board.name)”")
+                    }
+                }
+            }
+        }
         Divider()
         Button("Delete") { app.clips.remove(clip.id) }
     }
@@ -363,90 +454,6 @@ private struct BoardCard: View {
         board.clearContents()
         if clip.isPicture, let image = app.clips.picture(clip) { board.writeObjects([image]) } else { board.setString(clip.text, forType: .string) }
         app.toast("Copied")
-    }
-}
-
-/// The Board's part of the sidebar: the latest few pieces, and a way to the whole board.
-struct ClipsSection: View {
-    @Environment(\.browser) private var browser
-    private let app = AppModel.shared
-    @Environment(\.theme) private var theme
-
-    var body: some View {
-        let all = app.clips.clips(in: browser.desk)
-        VStack(alignment: .leading, spacing: 6) {
-            if all.isEmpty {
-                Text("Select text on a page and press ⌃⌘C, or right-click a picture, to keep it here.")
-                    .font(theme.font(-2)).foregroundStyle(theme.ink.opacity(0.5))
-                    .padding(.horizontal, 9)
-                    .fixedSize(horizontal: false, vertical: true)
-            }
-            ForEach(all.prefix(3)) { clip in SidebarClip(clip: clip) }
-            Button { browser.boardOpen = true } label: {
-                HStack(spacing: 9) {
-                    Image(systemName: "square.grid.2x2.fill").font(.system(size: 11, weight: .semibold)).frame(width: 18)
-                    Text(all.count > 3 ? "Open the Board (\(all.count))" : "Open the Board").font(theme.font())
-                    Spacer()
-                    Text("⌃⌘B").font(theme.font(-2)).foregroundStyle(theme.ink.opacity(0.45))
-                }
-                .foregroundStyle(theme.ink.opacity(0.8))
-                .padding(.horizontal, 9)
-                .frame(height: 30)
-                .contentShape(Rectangle())
-            }
-            .buttonStyle(.plain)
-        }
-    }
-}
-
-private struct SidebarClip: View {
-    @Environment(\.browser) private var browser
-    let clip: ClipsModel.Clip
-    private let app = AppModel.shared
-    @Environment(\.theme) private var theme
-    @State private var hovering = false
-
-    var body: some View {
-        let shape = RoundedRectangle(cornerRadius: 12, style: .continuous)
-        Button { browser.boardOpen = true } label: {
-            VStack(alignment: .leading, spacing: 5) {
-                if clip.isPicture, let image = app.clips.picture(clip) {
-                    Image(nsImage: image).resizable().aspectRatio(contentMode: .fill)
-                        .frame(height: 84).frame(maxWidth: .infinity).clipped()
-                        .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
-                } else {
-                    HStack(spacing: 6) {
-                        Image(systemName: clip.isNote ? "note.text" : "scissors").font(.system(size: 10, weight: .semibold))
-                        Text(clip.isNote ? "Note" : "From \(clip.title)").lineLimit(1)
-                    }
-                    .font(theme.font(-2))
-                    .foregroundStyle(theme.ink.opacity(0.6))
-                    Text(clip.isNote ? (clip.text.isEmpty ? "Empty note" : clip.text) : "“\(clip.text)”")
-                        .font(theme.font())
-                        .foregroundStyle(theme.ink)
-                        .lineLimit(3)
-                        .multilineTextAlignment(.leading)
-                        .fixedSize(horizontal: false, vertical: true)
-                }
-            }
-            .padding(clip.isPicture ? 6 : 10)
-            .padding(.horizontal, clip.isPicture ? 0 : 2)
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .background(theme.ink.opacity(hovering ? 0.1 : 0.07), in: shape)
-            .overlay(shape.strokeBorder(LinearGradient(colors: [.white.opacity(0.14), .clear], startPoint: .top, endPoint: .center), lineWidth: 0.5))
-            .contentShape(shape)
-        }
-        .buttonStyle(.plain)
-        .onHover { hovering = $0 }
-        .help("Open the Board")
-        .contextMenu {
-            if !clip.url.isEmpty { Button("Open the Page It Came From") { browser.open(clip.url, inNewTab: true) } }
-            if clip.isPicture, let image = app.clips.picture(clip) {
-                Button("Float on Top of Every App") { FloatWindow.show(image, title: clip.title) }
-            }
-            Divider()
-            Button("Delete") { app.clips.remove(clip.id) }
-        }
     }
 }
 

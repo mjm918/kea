@@ -5,7 +5,7 @@ import Foundation
 // MARK: What the vault holds
 
 public struct VaultItem: Codable, Identifiable, Equatable, Sendable {
-    public enum Kind: String, Codable, Sendable, CaseIterable { case login, card, note }
+    public enum Kind: String, Codable, Sendable, CaseIterable { case login, card, note, address, passkey }
 
     public var id = UUID().uuidString
     public var kind: Kind
@@ -14,6 +14,8 @@ public struct VaultItem: Codable, Identifiable, Equatable, Sendable {
     public var notes = ""
     public var created = Date()
     public var updated = Date()
+    /// The desk it is offered in. Nil: every desk.
+    public var desk: String?
 
     // A login.
     public var username = ""
@@ -31,6 +33,27 @@ public struct VaultItem: Codable, Identifiable, Equatable, Sendable {
     public var expiryMonth = ""
     public var expiryYear = ""
     public var code = ""
+
+    // An address. Street lines are kept one per line.
+    public var givenName = ""
+    public var familyName = ""
+    public var organization = ""
+    public var street = ""
+    public var city = ""
+    public var region = ""
+    public var postcode = ""
+    public var country = ""
+    public var phone = ""
+    public var email = ""
+
+    // A passkey. Its site is `sites[0]` and its account name `username`.
+    public var displayName = ""
+    /// The credential's id, base64url.
+    public var credentialID = ""
+    /// The site's id for the account, base64url.
+    public var userHandle = ""
+    /// The P-256 private key, base64. It never leaves the vault.
+    public var privateKey = ""
 
     public struct OldPassword: Codable, Equatable, Sendable {
         public var password: String
@@ -56,9 +79,26 @@ public struct VaultItem: Codable, Identifiable, Equatable, Sendable {
         updated = time
     }
 
+    /// The full name, from its two parts.
+    public var fullName: String {
+        [givenName, familyName].map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }.joined(separator: " ")
+    }
+
+    /// The street lines, without empty ones.
+    public var streetLines: [String] {
+        street.split(whereSeparator: \.isNewline).map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }
+    }
+
+    /// One short line for an address: "12 Jalan Ampang, Kuala Lumpur".
+    public var addressSummary: String {
+        ([streetLines.first ?? ""] + [city.isEmpty ? postcode : city]).filter { !$0.isEmpty }.joined(separator: ", ")
+    }
+
     private enum CodingKeys: String, CodingKey {
-        case id, kind, name, favourite, notes, created, updated, username, password, sites, totp, history
+        case id, kind, name, favourite, notes, created, updated, desk, username, password, sites, totp, history
         case cardholder, number, expiryMonth, expiryYear, code
+        case givenName, familyName, organization, street, city, region, postcode, country, phone, email
+        case displayName, credentialID, userHandle, privateKey
     }
 
     public init(from decoder: Decoder) throws {
@@ -80,6 +120,22 @@ public struct VaultItem: Codable, Identifiable, Equatable, Sendable {
         expiryMonth = try c.decodeIfPresent(String.self, forKey: .expiryMonth) ?? ""
         expiryYear = try c.decodeIfPresent(String.self, forKey: .expiryYear) ?? ""
         code = try c.decodeIfPresent(String.self, forKey: .code) ?? ""
+        desk = try c.decodeIfPresent(String.self, forKey: .desk)
+        let text = { (key: CodingKeys) in try c.decodeIfPresent(String.self, forKey: key) ?? "" }
+        givenName = try text(.givenName)
+        familyName = try text(.familyName)
+        organization = try text(.organization)
+        street = try text(.street)
+        city = try text(.city)
+        region = try text(.region)
+        postcode = try text(.postcode)
+        country = try text(.country)
+        phone = try text(.phone)
+        email = try text(.email)
+        displayName = try text(.displayName)
+        credentialID = try text(.credentialID)
+        userHandle = try text(.userHandle)
+        privateKey = try text(.privateKey)
     }
 }
 
@@ -87,7 +143,40 @@ public struct VaultContents: Codable, Equatable, Sendable {
     public var items: [VaultItem] = []
     /// Sites where Kea never offers to save a password.
     public var neverSave: [String] = []
+    /// Items a newer Kea made that this one cannot read. They are kept as they are, so nothing is lost.
+    public var unknown: [JSONValue] = []
+    /// The signature drawn in the PDF editor (its pen strokes, as JSON text). Sealed with everything else here.
+    public var signature: String?
     public init(items: [VaultItem] = [], neverSave: [String] = []) { self.items = items; self.neverSave = neverSave }
+
+    private enum CodingKeys: String, CodingKey { case items, neverSave, unknown, signature }
+
+    /// Reads each item on its own: one this Kea does not understand is kept aside, not taken as damage.
+    private struct Entry: Decodable {
+        let item: VaultItem?
+        let raw: JSONValue
+        init(from decoder: Decoder) throws {
+            item = try? VaultItem(from: decoder)
+            raw = try JSONValue(from: decoder)
+        }
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        let entries = try c.decodeIfPresent([Entry].self, forKey: .items) ?? []
+        items = entries.compactMap(\.item)
+        unknown = entries.filter { $0.item == nil }.map(\.raw) + (try c.decodeIfPresent([JSONValue].self, forKey: .unknown) ?? [])
+        neverSave = try c.decodeIfPresent([String].self, forKey: .neverSave) ?? []
+        signature = try c.decodeIfPresent(String.self, forKey: .signature)
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(items, forKey: .items)
+        try c.encode(neverSave, forKey: .neverSave)
+        if !unknown.isEmpty { try c.encode(unknown, forKey: .unknown) }
+        try c.encodeIfPresent(signature, forKey: .signature)
+    }
 }
 
 // MARK: The locked file
@@ -302,5 +391,23 @@ public enum TOTP {
             }
         }
         return out.isEmpty ? nil : out
+    }
+
+    /// The other way: bytes as base32 text, without padding.
+    public static func base32(from data: Data) -> String {
+        let alphabet = Array("ABCDEFGHIJKLMNOPQRSTUVWXYZ234567")
+        var bits = 0
+        var value = 0
+        var out = ""
+        for byte in data {
+            value = ((value << 8) | Int(byte)) & 0xfff
+            bits += 8
+            while bits >= 5 {
+                out.append(alphabet[(value >> (bits - 5)) & 31])
+                bits -= 5
+            }
+        }
+        if bits > 0 { out.append(alphabet[(value << (5 - bits)) & 31]) }
+        return out
     }
 }

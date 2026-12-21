@@ -143,8 +143,6 @@ private struct DeskPage: View {
                         SidebarHeader(text: "Earlier")
                         ForEach(older) { item in TabListLine(item: item, current: current) }
                     }
-
-                    SavedSection(desk: desk)
                 }
                 .padding(.horizontal, 10)
                 .padding(.top, 1)
@@ -153,192 +151,228 @@ private struct DeskPage: View {
             }
             .scrollIndicators(.never)
 
-            SidebarDock(pageHeight: pageHeight)
+            SidebarDock(desk: desk, pageHeight: pageHeight)
+                .environment(\.deskPage, desk.id)
         }
         .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { pageHeight = $0 }
     }
 }
 
-/// Watching, Routines, Local Servers, Board: kept at the bottom, apart from the tabs.
-/// Each folds to its title and stays folded after Kea restarts. Tall ones scroll here, so the tabs keep their room.
-private struct SidebarDock: View {
+/// Bookmarks, Watching, Routines, Local Servers, Board: kept at the bottom, apart from the tabs.
+/// One shows at a time, in a drawer under its name. The name is a menu: it picks the section, or hides the drawer.
+/// Nothing is clicked in place, so nothing jumps away from under the pointer. The pick stays after Kea restarts.
+struct SidebarDock: View {
+    @Environment(\.browser) private var browser
+    let desk: Desk
     let pageHeight: CGFloat
     private let app = AppModel.shared
     @Environment(\.theme) private var theme
-    @State private var contentHeight: CGFloat = 0
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    /// How tall each section's content is, once measured.
+    @State private var heights: [String: CGFloat] = [:]
+    /// The height last measured: a section not measured yet starts from it, so the drawer does not snap shut first.
+    @State private var lastHeight: CGFloat = 0
+    /// The section stays drawn while the drawer shuts, and is let go after.
+    @State private var drawn = false
 
     var body: some View {
         let sections = app.host.registry.panels(.sidebarSection)
-        if !sections.isEmpty {
+        if let (item, spec) = SidebarDock.picked(sections) {
+            let open = SidebarDock.isOpen(sections)
+            let content = heights[item.id] ?? lastHeight
+            // As tall as what it holds, up to about two fifths of the sidebar; past that it scrolls.
+            let room = min(content, max(120, pageHeight * 0.4))
+            let motion: Animation? = reduceMotion ? nil : .smooth(duration: 0.3)
             VStack(spacing: 0) {
                 Rectangle().fill(theme.ink.opacity(0.08)).frame(height: 1).padding(.horizontal, 16)
-                ScrollView {
-                    LazyVStack(alignment: .leading, spacing: 0) {
-                        // Sections that plugins add. Each says so, as it can be switched off in Settings › Plugins.
-                        ForEach(sections, id: \.0.id) { item, spec in
-                            let folded = app.settings.foldedSections.contains(item.id)
-                            VStack(alignment: .leading, spacing: 0) {
-                                FoldingHeader(id: item.id, text: spec.title, note: item.pluginID.hasPrefix("kea.") ? nil : "plugin", compact: true)
-                                if !folded {
-                                    PanelContent(pluginID: item.pluginID, content: spec.content)
-                                        .padding(.bottom, 6)
-                                        .transition(.opacity.combined(with: .move(edge: .top)))
+                DockTitle(sections: sections, picked: item.id, open: open, note: item.pluginID.hasPrefix("kea.") ? nil : "plugin",
+                          add: open ? adder(for: spec.content) : nil)
+                ZStack(alignment: .top) {
+                    if open || drawn {
+                        ScrollView {
+                            PanelContent(pluginID: item.pluginID, content: spec.content)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                                .padding(.horizontal, 10)
+                                .padding(.bottom, 6)
+                                .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { height in
+                                    heights[item.id] = height
+                                    lastHeight = height
                                 }
-                            }
-                            .clipped()
                         }
+                        .scrollIndicators(.never)
+                        .frame(height: room)
+                        .id(item.id)
+                        // One section fades out before the next fades in, so their words never lie over each other.
+                        .transition(.asymmetric(insertion: .opacity.animation(reduceMotion ? nil : .easeOut(duration: 0.2).delay(0.1)),
+                                                removal: .opacity.animation(reduceMotion ? nil : .easeIn(duration: 0.1))))
                     }
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .padding(.horizontal, 10)
-                    .padding(.vertical, 4)
-                    .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { contentHeight = $0 }
                 }
-                .scrollIndicators(.never)
-                // As tall as what it holds, up to about two fifths of the sidebar; past that it scrolls.
-                .frame(height: min(contentHeight, max(120, pageHeight * 0.42)))
+                .frame(height: open ? room : 0, alignment: .top)
+                .clipped()
+                .opacity(open ? 1 : 0)
+                .accessibilityHidden(!open)
             }
-            .animation(theme.spring, value: app.settings.foldedSections)
+            .animation(motion, value: open)
+            .animation(motion, value: item.id)
+            .animation(motion, value: content)
+            // Once the drawer has shut, its section is let go: nothing keeps running out of sight.
+            .task(id: open) {
+                if open { drawn = true; return }
+                try? await Task.sleep(for: .milliseconds(450))
+                if !Task.isCancelled { drawn = false }
+            }
         }
+    }
+
+    /// The section the drawer holds: the one picked, else the lowest one (the Board, mostly).
+    static func picked(_ sections: [(Contribution, PanelSpec)]) -> (Contribution, PanelSpec)? {
+        let settings = AppModel.shared.settings
+        if let id = settings.dockSection, let hit = sections.first(where: { $0.0.id == id }) { return hit }
+        // Nothing picked yet: the lowest section that was open when each one folded on its own.
+        return sections.last { !settings.foldedSections.contains($0.0.id) } ?? sections.last
+    }
+
+    static func isOpen(_ sections: [(Contribution, PanelSpec)]) -> Bool {
+        let settings = AppModel.shared.settings
+        if settings.dockShut { return false }
+        // Nothing picked yet, and every section was folded: it starts shut.
+        return settings.dockSection != nil || sections.contains { !settings.foldedSections.contains($0.0.id) }
+    }
+
+    /// What the section's name offers: every section, a tick on the one on show, and Hide.
+    static func menu(_ sections: [(Contribution, PanelSpec)]) -> NSMenu {
+        let menu = NSMenu()
+        let open = isOpen(sections)
+        let current = picked(sections)
+        for (item, spec) in sections {
+            let id = item.id
+            let entry = BlockMenuItem(spec.title) { show(id) }
+            entry.image = NSImage(systemSymbolName: Symbol.filled(spec.symbol ?? "puzzlepiece.extension"), accessibilityDescription: nil)
+            entry.state = open && id == current?.0.id ? .on : .off
+            menu.addItem(entry)
+        }
+        if open, let title = current?.1.title {
+            menu.addItem(.separator())
+            menu.addItem(BlockMenuItem("Hide \(title)") { hide() })
+        }
+        return menu
+    }
+
+    /// Shows a section in the drawer.
+    static func show(_ id: String) {
+        let app = AppModel.shared
+        app.settings.dockSection = id
+        app.settings.dockShut = false
+        app.save()
+    }
+
+    /// Shuts the drawer. Its name stays, to open it again.
+    static func hide() {
+        let app = AppModel.shared
+        // The section on screen is kept as the pick, so the name does not change as the drawer shuts.
+        if app.settings.dockSection == nil { app.settings.dockSection = picked(app.host.registry.panels(.sidebarSection))?.0.id }
+        app.settings.dockShut = true
+        app.save()
+    }
+
+    /// The + beside a section's name: a new folder of bookmarks, a new board.
+    private func adder(for content: ViewContent) -> DockTitle.Add? {
+        switch content {
+        case .native("bookmarks"):
+            return .init(help: "New Folder") {
+                // The first folder holds the bookmarks made so far; the new one comes after it.
+                if desk.saved.isEmpty { desk.saved.append(SavedFolder(name: "Bookmarks", open: true)) }
+                let folder = app.newFolder(in: desk)
+                browser.markEditing = MarkEdit(desk: desk.id, folder: folder.id)
+            }
+        case .native("clips"):
+            return .init(help: "New Board (⌃⇧⌘B)") { browser.newBoard(in: desk.id) }
+        default:
+            return nil
+        }
+    }
+}
+
+/// The name of the section in the drawer. It is a menu: pick another section, or hide the drawer.
+private struct DockTitle: View {
+    @Environment(\.browser) private var browser
+    let sections: [(Contribution, PanelSpec)]
+    let picked: String
+    let open: Bool
+    var note: String?
+    /// A + at the end: makes a new thing in the section.
+    var add: Add?
+    @Environment(\.theme) private var theme
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var hovering = false
+    @State private var frame: CGRect = .zero
+
+    static let height: CGFloat = 30
+
+    struct Add {
+        let help: String
+        let action: () -> Void
+    }
+
+    var body: some View {
+        let title = sections.first { $0.0.id == picked }?.1.title ?? ""
+        HStack(spacing: 4) {
+            Button(action: popUp) {
+                HStack(spacing: 5) {
+                    Text(title)
+                    if let note { Text(note).opacity(0.75) }
+                    Image(systemName: "chevron.up.chevron.down").font(.system(size: 7.5, weight: .bold)).opacity(0.8)
+                }
+                // A new name fades in where the old one was: its arrows never slide across the words.
+                .id(picked)
+                .transition(.asymmetric(insertion: .opacity.animation(reduceMotion ? nil : .easeOut(duration: 0.2).delay(0.1)),
+                                        removal: .opacity.animation(reduceMotion ? nil : .easeIn(duration: 0.1))))
+                .font(theme.font(-2, weight: .medium))
+                .foregroundStyle(theme.ink.opacity(hovering ? 0.85 : 0.55))
+                .frame(height: Self.height)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .onHover { hovering = $0 }
+            .animation(.snappy(duration: 0.15), value: hovering)
+            .onGeometryChange(for: CGRect.self) { $0.frame(in: .global) } action: { frame = $0 }
+            .help(open ? "Choose what shows here" : "Show \(title), or choose another")
+            .accessibilityLabel("\(title), \(open ? "shown" : "hidden")")
+            .accessibilityHint("Chooses the section shown in the sidebar")
+            .accessibilityAddTraits(.isButton)
+            Spacer(minLength: 4)
+            if let add {
+                Button(action: add.action) {
+                    Image(systemName: "plus").font(.system(size: 10, weight: .bold))
+                        .foregroundStyle(theme.ink.opacity(0.55))
+                        .frame(width: 22, height: 22)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .help(add.help)
+                .accessibilityLabel(add.help)
+                .transition(.opacity)
+            }
+        }
+        .padding(.leading, 19)
+        .padding(.trailing, 12)
+        .frame(height: Self.height)
+    }
+
+    /// Opens the menu as a pop-up button does: the section on show lies over its name.
+    private func popUp() {
+        let menu = SidebarDock.menu(sections)
+        // Test runs do not open it: a menu would wait for a click.
+        guard ProcessInfo.processInfo.environment["KEA_UI_TEST"] != "1", let view = browser.window?.contentView else { return }
+        let shown = menu.items.first { $0.state == .on }
+        let y = shown == nil ? frame.maxY + 2 : frame.minY + 4
+        menu.popUp(positioning: shown, at: NSPoint(x: frame.minX - 12, y: view.isFlipped ? y : view.bounds.height - y), in: view)
     }
 }
 
 extension SidebarHeader where Trailing == EmptyView {
     init(text: String, first: Bool = false, note: String? = nil) {
         self.init(text: text, first: first, note: note) { EmptyView() }
-    }
-}
-
-/// Saved pages in folders. A folder opens and closes in place; right-click to rename or delete.
-struct SavedSection: View {
-    let desk: Desk
-    private let app = AppModel.shared
-    @Environment(\.theme) private var theme
-    @State private var renaming: String?
-    @State private var newName = ""
-    @State private var hovering = false
-
-    var body: some View {
-        if !desk.saved.isEmpty || hovering {
-            VStack(alignment: .leading, spacing: 1) {
-                SidebarHeader(text: "Saved") {
-                    Button {
-                        let folder = app.newFolder(in: desk)
-                        newName = folder.name
-                        renaming = folder.id
-                    } label: { Image(systemName: "plus").font(.system(size: 11, weight: .semibold)) }
-                    .buttonStyle(.plain)
-                    .opacity(hovering ? 1 : 0)
-                    .help("New Folder")
-                }
-                ForEach(desk.saved) { folder in
-                    FolderRow(desk: desk, folder: folder, rename: { newName = folder.name; renaming = folder.id })
-                }
-            }
-            .onHover { hovering = $0 }
-            .alert("Rename Folder", isPresented: Binding(get: { renaming != nil }, set: { if !$0 { renaming = nil } })) {
-                TextField("Name", text: $newName)
-                Button("Cancel", role: .cancel) { renaming = nil }
-                Button("Rename") {
-                    let name = newName.trimmingCharacters(in: .whitespaces)
-                    if !name.isEmpty, let id = renaming, let i = desk.saved.firstIndex(where: { $0.id == id }) {
-                        desk.saved[i].name = String(name.prefix(40))
-                        app.save()
-                    }
-                    renaming = nil
-                }
-            }
-        }
-    }
-}
-
-private struct FolderRow: View {
-    @Environment(\.browser) private var browser
-    let desk: Desk
-    let folder: SavedFolder
-    let rename: () -> Void
-    private let app = AppModel.shared
-    @Environment(\.theme) private var theme
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 1) {
-            Button { toggle() } label: {
-                HStack(spacing: 9) {
-                    Image(systemName: "chevron.right")
-                        .font(.system(size: 10, weight: .bold))
-                        .foregroundStyle(theme.ink.opacity(0.6))
-                        .rotationEffect(.degrees(folder.open ? 90 : 0))
-                        .frame(width: 10)
-                    Image(systemName: "folder.fill").font(.system(size: 13)).foregroundStyle(theme.ink.opacity(0.9))
-                    Text(folder.name).font(theme.font(weight: .semibold)).foregroundStyle(theme.ink).lineLimit(1)
-                    Spacer(minLength: 0)
-                    Text("\(folder.links.count)").font(theme.font(-2)).foregroundStyle(theme.ink.opacity(0.5)).monospacedDigit()
-                }
-            }
-            .buttonStyle(RowButtonStyle())
-            .contextMenu {
-                Button("Rename…", action: rename)
-                Button("Open All in New Tabs") { for link in folder.links { if let url = URL(string: link.url) { browser.newTab(url: url, select: false) } } }
-                    .disabled(folder.links.isEmpty)
-                Divider()
-                Button("Delete Folder") { remove() }
-            }
-            if folder.open {
-                ForEach(folder.links) { link in LinkRow(desk: desk, folderID: folder.id, link: link) }
-                if folder.links.isEmpty {
-                    Text("Press ⌘D to save the page you’re on.")
-                        .font(theme.font(-2)).foregroundStyle(theme.ink.opacity(0.5))
-                        .padding(.leading, 38).padding(.vertical, 4)
-                }
-            }
-        }
-        .animation(theme.spring, value: folder.open)
-    }
-
-    private func toggle() {
-        guard let i = desk.saved.firstIndex(where: { $0.id == folder.id }) else { return }
-        desk.saved[i].open.toggle()
-        app.save()
-    }
-
-    private func remove() {
-        desk.saved.removeAll { $0.id == folder.id }
-        app.save()
-        app.toast("Folder deleted")
-    }
-}
-
-private struct LinkRow: View {
-    @Environment(\.browser) private var browser
-    let desk: Desk
-    let folderID: String
-    let link: SavedLink
-    private let app = AppModel.shared
-    @Environment(\.theme) private var theme
-
-    var body: some View {
-        Button { browser.open(link.url) } label: {
-            HStack(spacing: 8) {
-                Image(systemName: "globe").font(.system(size: 12)).foregroundStyle(theme.ink.opacity(0.6)).frame(width: 16)
-                Text(link.title).font(theme.font()).foregroundStyle(theme.ink).lineLimit(1)
-                Spacer(minLength: 0)
-            }
-            .padding(.leading, 19)
-        }
-        .buttonStyle(RowButtonStyle())
-        .help(link.url)
-        .contextMenu {
-            Button("Open in New Tab") { if let url = URL(string: link.url) { browser.newTab(url: url) } }
-            Button("Copy Address") {
-                NSPasteboard.general.clearContents()
-                NSPasteboard.general.setString(link.url, forType: .string)
-            }
-            Divider()
-            Button("Remove") {
-                guard let i = desk.saved.firstIndex(where: { $0.id == folderID }) else { return }
-                desk.saved[i].links.removeAll { $0.id == link.id }
-                app.save()
-            }
-        }
     }
 }
 
@@ -384,15 +418,18 @@ struct DeskMenu: View {
 /// Sites pinned at the top of the sidebar, as tiles. Drag one onto another to reorder.
 struct PinnedGrid: View {
     let desk: Desk
+    /// The grid's right edge: a pin's card shows past it, where tab cards show.
+    @State private var edge: CGFloat = 0
 
     var body: some View {
         // At least 5 in a row; more when the sidebar is wider.
         LazyVGrid(columns: [GridItem(.adaptive(minimum: 34, maximum: 64), spacing: 6)], spacing: 6) {
             ForEach(desk.pinned) { link in
-                PinnedTile(desk: desk, link: link)
+                PinnedTile(desk: desk, link: link, edge: edge)
                     .transition(.scale(scale: 0.4).combined(with: .opacity))
             }
         }
+        .onGeometryChange(for: CGFloat.self) { $0.frame(in: .global).maxX } action: { edge = $0 }
     }
 }
 
@@ -400,15 +437,20 @@ private struct PinnedTile: View {
     @Environment(\.browser) private var browser
     let desk: Desk
     let link: SavedLink
+    let edge: CGFloat
     private let app = AppModel.shared
     @Environment(\.theme) private var theme
     @State private var icon: NSImage?
     @State private var hovering = false
     @State private var targeted = false
+    @State private var frame: CGRect = .zero
+
+    /// The tile, stretched to the grid's edge, so its card sits beside the sidebar like a tab's.
+    private var row: CGRect { CGRect(x: frame.minX, y: frame.minY, width: max(frame.width, edge - frame.minX), height: frame.height) }
 
     private var url: URL? { URL(string: link.url) }
-    /// The open tab for this site in the desk, if there is one.
-    private var openTab: WebTab? { desk.tabs.first { $0.url?.host == url?.host } }
+    /// The pin's own tab, while it is open.
+    private var openTab: WebTab? { app.pinTab(link.id, in: desk) }
 
     var body: some View {
         let shape = RoundedRectangle(cornerRadius: 10, style: .continuous)
@@ -430,46 +472,105 @@ private struct PinnedTile: View {
             .background(theme.ink.opacity(current ? 0.16 : (hovering ? 0.11 : 0.07)), in: shape)
             .overlay(shape.strokeBorder(LinearGradient(colors: [.white.opacity(current ? 0.2 : 0.1), .clear], startPoint: .top, endPoint: .center), lineWidth: 0.5))
             .overlay { if targeted { shape.strokeBorder(theme.ink.opacity(0.5), lineWidth: 1.5) } }
-            // A small mark when the site is open in a tab.
+            // While its page loads: a thin bar that fills along the bottom. Open but not shown: a small mark.
             .overlay(alignment: .bottom) {
-                if openTab != nil, !current { Capsule().fill(theme.ink.opacity(0.5)).frame(width: 10, height: 2.5).padding(.bottom, 4) }
+                if let tab = openTab, tab.isLoading {
+                    PinLoadingBar(progress: tab.progress).padding(.horizontal, 7).padding(.bottom, 4)
+                        .transition(.opacity)
+                } else if openTab != nil, !current {
+                    Capsule().fill(theme.ink.opacity(0.5)).frame(width: 10, height: 2.5).padding(.bottom, 4)
+                }
             }
+            .animation(.easeOut(duration: 0.2), value: openTab?.isLoading == true)
             .contentShape(shape)
         }
         .buttonStyle(.plain)
-        .onHover { hovering = $0 }
+        // Its page makes sound, or you muted it: a small speaker in the corner. Click it to mute or unmute.
+        .overlay(alignment: .topTrailing) {
+            if let tab = openTab { TabSound(tab: tab, size: 9).padding(1) }
+        }
+        .animation(theme.spring, value: openTab.map(TabSound.shows(for:)) == true)
+        // Its video can go to a TV, or is on one: a small TV in the other corner.
+        .overlay(alignment: .topLeading) {
+            if let tab = openTab { TabCast(tab: tab, size: 9).padding(1) }
+        }
+        .animation(theme.spring, value: openTab.map(TabCast.shows(for:)) == true)
+        .onHover { inside in
+            hovering = inside
+            // Point at a pin to see its page; not the one already open.
+            if inside, !current { TabPeek.shared.point(at: link, tab: openTab, icon: icon, row: row, in: browser) } else { TabPeek.shared.leave(link) }
+        }
         .animation(.snappy(duration: 0.18), value: hovering)
         // A new pin: hidden while its icon flies in, then a small bounce as it lands.
         .opacity(PinFlight.shared.waiting == link.id ? 0.35 : 1)
         .scaleEffect(PinFlight.shared.landed == link.id ? 1.12 : 1)
         .animation(.spring(response: 0.3, dampingFraction: 0.45), value: PinFlight.shared.landed == link.id)
         .onGeometryChange(for: CGRect.self) { $0.frame(in: .global) } action: { frame in
+            self.frame = frame
+            TabPeek.shared.rows["pin:" + link.id] = row
             PinFlight.shared.tileMoved(ObjectIdentifier(browser), link: link.id, to: frame)
         }
-        .help(link.title)
+        .onChange(of: edge) { TabPeek.shared.rows["pin:" + link.id] = row }
         .accessibilityLabel(link.title)
         .task(id: link.url) { if let url { icon = await Favicons.icon(for: url) } }
         .draggable(link.id)
-        .dropDestination(for: String.self) { items, _ in
-            guard let moved = items.first, let from = desk.pinned.firstIndex(where: { $0.id == moved }),
-                  let to = desk.pinned.firstIndex(where: { $0.id == link.id }), from != to else { return false }
+        // A pin dragged here takes this place. A file dropped here opens.
+        .onDrop(of: RowDropDelegate.kinds, delegate: RowDropDelegate(browser: browser, targeted: { targeted = $0 }) { moved in
+            guard let from = desk.pinned.firstIndex(where: { $0.id == moved }),
+                  let to = desk.pinned.firstIndex(where: { $0.id == link.id }), from != to else { return }
             withAnimation(.snappy) { desk.pinned.move(fromOffsets: IndexSet(integer: from), toOffset: to > from ? to + 1 : to) }
             app.save()
-            return true
-        } isTargeted: { targeted = $0 }
+        })
         .contextMenu {
             Button("Open in New Tab") { if let url { browser.newTab(url: url) } }
+            // Its page closes; the pin stays, and opens it again with a click.
+            Button("Close Tab") {
+                TabPeek.shared.hide(now: true)
+                if let tab = openTab { browser.close(tab) }
+            }
+            .disabled(openTab == nil)
+            if let tab = openTab, tab.canMute {
+                Button(tab.muted ? "Unmute" : "Mute") { tab.toggleMuted() }
+            }
             Button("Copy Address") {
                 NSPasteboard.general.clearContents()
                 NSPasteboard.general.setString(link.url, forType: .string)
             }
             Divider()
-            Button("Unpin") { withAnimation(.snappy) { desk.pinned.removeAll { $0.id == link.id } }; app.save() }
+            Button("Unpin") {
+                TabPeek.shared.hide(now: true)
+                // Its tab, if open, goes back into the list.
+                withAnimation(.snappy) {
+                    openTab?.pinID = nil
+                    desk.pinned.removeAll { $0.id == link.id }
+                }
+                PinPictures.forget(link.id)
+                app.save()
+            }
         }
     }
 
     private func open() {
-        if let tab = openTab { browser.select(tab) } else if let url { browser.newTab(url: url) }
+        TabPeek.shared.hide(now: true)
+        app.openPin(link, in: desk, browser: browser)
+    }
+}
+
+/// How far a pinned site's page has loaded, along the bottom of its tile.
+private struct PinLoadingBar: View {
+    let progress: Double
+    @Environment(\.theme) private var theme
+
+    var body: some View {
+        GeometryReader { box in
+            ZStack(alignment: .leading) {
+                Capsule().fill(theme.ink.opacity(0.12))
+                Capsule().fill(theme.ink.opacity(0.6))
+                    .frame(width: max(4, box.size.width * min(max(progress, 0.1), 1)))
+                    .animation(.easeOut(duration: 0.25), value: progress)
+            }
+        }
+        .frame(height: 2.5)
     }
 }
 
@@ -501,41 +602,6 @@ private struct DeskDot: View {
 }
 
 /// A small grey label over a group in the sidebar.
-/// A sidebar section's title that folds the section: click it, or the chevron that shows on hover.
-struct FoldingHeader: View {
-    let id: String
-    let text: String
-    var note: String?
-    /// Less room above: for the sections kept at the bottom.
-    var compact = false
-    private let app = AppModel.shared
-    @Environment(\.theme) private var theme
-    @State private var hovering = false
-
-    var body: some View {
-        let folded = app.settings.foldedSections.contains(id)
-        Button {
-            withAnimation(theme.spring) {
-                if folded { app.settings.foldedSections.removeAll { $0 == id } } else { app.settings.foldedSections.append(id) }
-            }
-            app.save()
-        } label: {
-            SidebarHeader(text: text, first: compact, note: note) {
-                Image(systemName: "chevron.right")
-                    .font(.system(size: 9, weight: .bold))
-                    .rotationEffect(.degrees(folded ? 0 : 90))
-                    .opacity(hovering || folded ? 1 : 0)
-            }
-            .contentShape(Rectangle())
-        }
-        .buttonStyle(.plain)
-        .onHover { hovering = $0 }
-        .help(folded ? "Show \(text)" : "Fold \(text)")
-        .accessibilityLabel("\(text), \(folded ? "folded" : "open")")
-        .accessibilityHint("Folds or shows the section")
-    }
-}
-
 struct SidebarHeader<Trailing: View>: View {
     let text: String
     var first = false
@@ -615,7 +681,10 @@ extension TabListItem {
     static func sections(_ desk: Desk, current: String?) -> (recent: [TabListItem], older: [TabListItem]) {
         let today = Calendar.current.startOfDay(for: Date())
         let isRecent = { (tab: WebTab) in tab.id == current || tab.lastSeen >= today }
-        let items = items(desk.tabs, grouping: AppModel.shared.settings.groupTabs, splits: desk.splits)
+        // A pinned site's own tab is shown by its pin, not in the list (unless it is in a split view).
+        let inSplit = Set(desk.splits.filter { $0.tabs.count > 1 }.flatMap(\.tabs))
+        let listed = desk.tabs.filter { $0.pinID == nil || inSplit.contains($0.id) }
+        let items = items(listed, grouping: AppModel.shared.settings.groupTabs, splits: desk.splits)
         return (items.filter { $0.tabs.contains(where: isRecent) }, items.filter { !$0.tabs.contains(where: isRecent) })
     }
 
@@ -670,6 +739,13 @@ private struct SiteGroup: View {
                         .font(theme.font(-1, weight: .medium)).monospacedDigit()
                         .foregroundStyle(theme.ink.opacity(0.5))
                     Spacer(minLength: 0)
+                    // Folded, its tabs are out of sight: the group shows the speaker of the one that makes sound.
+                    if folded, let loud = tabs.first(where: { $0.playingSound && !$0.muted }) ?? tabs.first(where: TabSound.shows(for:)) {
+                        TabSound(tab: loud)
+                    }
+                    if folded, let sent = tabs.first(where: { Casting.shared.session?.tab === $0 }) {
+                        TabCast(tab: sent)
+                    }
                     if hovering {
                         Button { closeAll() } label: { Image(systemName: "xmark") }
                             .buttonStyle(CloseButtonStyle()).help("Close All \(tabs.count) Tabs")
@@ -720,9 +796,38 @@ struct TabRow: View {
     @State private var rowFrame: CGRect = .zero
     @State private var dropZone: TabDropZone?
 
+    private var closeButton: some View {
+        Button { browser.close(tab) } label: { Image(systemName: "xmark") }
+            .buttonStyle(CloseButtonStyle()).help("Close Tab (⌘W)")
+    }
+
+    /// What the end of the row says while the pointer is elsewhere: your turn, an agent at work, or how long ago.
+    @ViewBuilder private func note(agentHere: Bool) -> some View {
+        if app.agents.takenOver, app.agents.waitingReason != nil, app.agents.waitingTabID == tab.id {
+            HStack(spacing: 4) {
+                Image(systemName: "hand.raised.fill").font(.system(size: 11))
+                Text("Your turn").font(theme.font(-2))
+            }
+            .foregroundStyle(theme.ink.opacity(0.65))
+        } else if agentHere {
+            Image(systemName: "sparkle").font(.system(size: 11, weight: .semibold)).foregroundStyle(theme.ink.opacity(0.9))
+                .symbolEffect(.pulse, options: .repeating)
+                .help("\(app.agents.session ?? "An agent") is working here")
+        } else if !selected, let ago = TabRow.ago(tab.lastSeen) {
+            Text(ago).font(theme.font(-2)).foregroundStyle(theme.ink.opacity(0.5)).monospacedDigit()
+        }
+    }
+
     var body: some View {
         // An agent works in the open tab of the desk on screen.
         let agentHere = app.agents.session != nil && tab.id == app.agents.workingTabID
+        let sound = TabSound.shows(for: tab) || TabCast.shows(for: tab)
+        #if DEBUG
+        // Test runs can show rows as they look with the pointer on them.
+        let hovering = self.hovering || DebugState.hoverRows
+        #else
+        let hovering = self.hovering
+        #endif
         Button { browser.select(tab) } label: {
             HStack(spacing: 9) {
                 Favicon(tab: tab)
@@ -731,31 +836,29 @@ struct TabRow: View {
                     }
                 TabTitle(tab: tab, vertical: true, font: theme.font()).foregroundStyle(theme.ink)
                 Spacer(minLength: 0)
-                if app.agents.takenOver, app.agents.waitingReason != nil, app.agents.waitingTabID == tab.id, !hovering {
-                    HStack(spacing: 4) {
-                        Image(systemName: "hand.raised.fill").font(.system(size: 11))
-                        Text("Your turn").font(theme.font(-2))
+                TabCast(tab: tab)
+                TabSound(tab: tab)
+                // With a speaker in the row, the end of the row keeps its width: the speaker stays where it is
+                // when the pointer comes in and the close button takes the place of the note.
+                if sound {
+                    ZStack(alignment: .trailing) {
+                        note(agentHere: agentHere).opacity(hovering ? 0 : 1)
+                        closeButton.opacity(hovering ? 1 : 0).allowsHitTesting(hovering)
                     }
-                    .foregroundStyle(theme.ink.opacity(0.65))
-                } else if agentHere, !hovering {
-                    Image(systemName: "sparkle").font(.system(size: 11, weight: .semibold)).foregroundStyle(theme.ink.opacity(0.9))
-                        .symbolEffect(.pulse, options: .repeating)
-                        .help("\(app.agents.session ?? "An agent") is working here")
-                } else if !selected, !hovering, let ago = TabRow.ago(tab.lastSeen) {
-                    Text(ago).font(theme.font(-2)).foregroundStyle(theme.ink.opacity(0.5)).monospacedDigit()
-                }
-                if hovering {
-                    Button { browser.close(tab) } label: { Image(systemName: "xmark") }
-                        .buttonStyle(CloseButtonStyle()).help("Close Tab (⌘W)")
+                } else if hovering {
+                    closeButton
+                } else {
+                    note(agentHere: agentHere)
                 }
             }
         }
         .buttonStyle(RowButtonStyle(selected: selected))
+        .animation(theme.spring, value: sound)
         // Double-click a tab to rename it.
         .simultaneousGesture(TapGesture(count: 2).onEnded { browser.renaming = TabRename(id: tab.id, vertical: true) })
         .onGeometryChange(for: CGRect.self) { $0.frame(in: .global) } action: { rowFrame = $0; TabPeek.shared.rows[tab.id] = $0 }
         .onHover { inside in
-            hovering = inside
+            self.hovering = inside
             // Point at a tab you are not on to see its page.
             if inside, !selected { TabPeek.shared.point(at: tab, row: rowFrame, in: browser) } else { TabPeek.shared.leave(tab) }
         }
@@ -764,7 +867,7 @@ struct TabRow: View {
             Divider()
             Button("Pin Site") { app.pin(tab) }
                 .disabled(tab.url == nil)
-            Menu("Save to") {
+            Menu("Bookmark in") {
                 ForEach(tab.desk.saved) { folder in
                     Button(folder.name) { app.savePage(tab, to: folder.id) }
                 }
@@ -772,6 +875,7 @@ struct TabRow: View {
                 Button("New Folder") {
                     let folder = app.newFolder(in: tab.desk)
                     app.savePage(tab, to: folder.id)
+                    browser.markEditing = MarkEdit(desk: tab.desk.id, folder: folder.id)
                 }
             }
             Divider()
@@ -791,7 +895,7 @@ struct TabRow: View {
             return TabDrag.provider(tab)
         } preview: { TabDragPreview(tab: tab) }
         .overlay { TabDropMark(zone: dropZone) }
-        .onDrop(of: [.utf8PlainText], delegate: TabDropDelegate(browser: browser, first: tab, last: tab, height: rowFrame.height, zone: $dropZone))
+        .onDrop(of: [.utf8PlainText, .fileURL], delegate: TabDropDelegate(browser: browser, first: tab, last: tab, height: rowFrame.height, zone: $dropZone))
         .transition(.opacity.combined(with: .move(edge: .leading)))
     }
 
@@ -809,6 +913,7 @@ struct StartPage: View {
     private let app = AppModel.shared
     @Environment(\.theme) private var theme
     @Environment(\.chrome) private var chrome
+    @Environment(\.startTab) private var startTab
     @State private var text = ""
     @FocusState private var focused: Bool
 
@@ -892,7 +997,41 @@ struct StartPage: View {
         }
         .padding(.bottom, 50)
         .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .onAppear { focused = true }
+        // Whenever this page shows, typing goes straight into the box: a new tab, a tab you come back to,
+        // and the window coming forward.
+        .task(id: browser.tab?.id) { await takeFocus(fromElsewhere: true) }
+        .onReceive(NotificationCenter.default.publisher(for: NSWindow.didBecomeKeyNotification)) { note in
+            guard let window = note.object as? NSWindow, window === browser.window else { return }
+            Task { await takeFocus(fromElsewhere: false) }
+        }
+        .onChange(of: browser.overlayOpen) { _, open in if !open { Task { await takeFocus(fromElsewhere: false) } } }
+        .onChange(of: focused) { _, on in
+            let me = startTab ?? browser.tab?.id ?? "none"
+            if on { browser.startFieldTab = me } else if browser.startFieldTab == me { browser.startFieldTab = nil }
+        }
+        .onDisappear { if browser.startFieldTab == (startTab ?? browser.startFieldTab) { browser.startFieldTab = nil } }
+    }
+
+    /// This page belongs to the tab in use (in a split view, the pane you are in).
+    private var mine: Bool { startTab == nil || startTab == browser.tab?.id }
+
+    /// Puts the typing focus in the box. The hidden page (or nothing) may hold it first; it gives it up.
+    /// `fromElsewhere`: also from another text box, as a new tab should. When the window only comes forward,
+    /// a box you were typing in elsewhere keeps it.
+    private func takeFocus(fromElsewhere: Bool) async {
+        for _ in 0..<8 {
+            guard mine, browser.tab?.isStartPage ?? true, !Task.isCancelled else { return }
+            if !browser.overlayOpen, let window = browser.window {
+                let responder = window.firstResponder
+                if !fromElsewhere, !focused, responder is NSTextView { return }
+                if let view = responder as? NSView, sequence(first: view, next: \.superview).contains(where: { $0 is WKWebView }) {
+                    window.makeFirstResponder(nil)
+                }
+                focused = true
+            }
+            try? await Task.sleep(for: .milliseconds(60))
+            if focused, browser.window?.firstResponder is NSTextView { return }
+        }
     }
 
     /// ↩: a site or a search.
@@ -974,7 +1113,12 @@ private struct StartSite: View {
         let shape = RoundedRectangle(cornerRadius: 16, style: .continuous)
         let host = URL(string: link.url)?.host?.replacingOccurrences(of: "www.", with: "") ?? link.title
         Button {
-            if let url = URL(string: link.url) { browser.open(url.absoluteString) }
+            // With no tab open, the site opens as its pin does: in the pin's own tab, with no new row in the list.
+            if browser.tab == nil, browser.desk.pinned.contains(where: { $0.id == link.id }) {
+                app.openPin(link, in: browser.desk, browser: browser)
+            } else if let url = URL(string: link.url) {
+                browser.open(url.absoluteString)
+            }
         } label: {
             VStack(spacing: 7) {
                 Group {

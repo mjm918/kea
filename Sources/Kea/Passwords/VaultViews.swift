@@ -33,7 +33,7 @@ private struct VaultSetupView: View {
         VStack(spacing: 14) {
             Image(systemName: "lock.shield.fill").font(.system(size: 44)).foregroundStyle(.tint)
             Text("Protect Your Passwords").font(.title2.weight(.semibold))
-            Text("Kea keeps passwords, cards and notes in a vault locked with your master password. Only you can open it, and Kea cannot get the master password back if you forget it.")
+            Text("Kea keeps passwords, passkeys, cards, addresses and notes in a vault locked with your master password. Only you can open it, and Kea cannot get the master password back if you forget it.")
                 .multilineTextAlignment(.center).foregroundStyle(.secondary).frame(maxWidth: 420)
             if earlier > 0 {
                 Text("Your \(earlier) saved passwords move into the vault.").font(.callout)
@@ -129,13 +129,15 @@ private struct VaultLockedView: View {
 // MARK: Open
 
 private enum VaultFilter: String, CaseIterable, Identifiable {
-    case all, logins, cards, notes, favourites, weak, reused
+    case all, logins, passkeys, cards, addresses, notes, favourites, weak, reused
     var id: String { rawValue }
     var title: String {
         switch self {
         case .all: "All Items"
         case .logins: "Logins"
+        case .passkeys: "Passkeys"
         case .cards: "Cards"
+        case .addresses: "Addresses"
         case .notes: "Secure Notes"
         case .favourites: "Favourites"
         case .weak: "Weak Passwords"
@@ -166,6 +168,7 @@ private struct VaultBrowser: View {
                 Menu {
                     Button("New Login") { start(.login) }
                     Button("New Card") { start(.card) }
+                    Button("New Address") { start(.address) }
                     Button("New Secure Note") { start(.note) }
                 } label: { Image(systemName: "plus") }
                 .menuStyle(.borderlessButton).fixedSize()
@@ -205,6 +208,7 @@ private struct VaultBrowser: View {
                 Menu("Import") {
                     Button("From Another Browser…") { BrowserImport.open() }
                     Button("Passwords File (.csv)…") { BrowserImport.choosePasswordsFile() }
+                    if PasswordsImport.offered { Button("From Apple Passwords, with Passkeys…") { PasswordsImport.explain() } }
                 }
                 .menuStyle(.borderlessButton).fixedSize()
                 Spacer()
@@ -212,7 +216,15 @@ private struct VaultBrowser: View {
             }
             .padding(.horizontal, 12).padding(.vertical, 8)
         }
+        // Test runs pick an item ("id") or start a new one ("new:address") the way a click would.
+        .onReceive(NotificationCenter.default.publisher(for: VaultBrowser.testPick)) { note in
+            guard let what = note.object as? String else { return }
+            if what.hasPrefix("new:"), let kind = VaultItem.Kind(rawValue: String(what.dropFirst(4))) { start(kind) }
+            else { draft = nil; selected = what }
+        }
     }
+
+    static let testPick = Notification.Name("kea.vault.testPick")
 
     private func label(_ f: VaultFilter) -> String {
         switch f {
@@ -226,7 +238,9 @@ private struct VaultBrowser: View {
         let base: [VaultItem] = switch filter {
         case .all: vault.items
         case .logins: vault.items.filter { $0.kind == .login }
+        case .passkeys: vault.items.filter { $0.kind == .passkey }
         case .cards: vault.items.filter { $0.kind == .card }
+        case .addresses: vault.items.filter { $0.kind == .address }
         case .notes: vault.items.filter { $0.kind == .note }
         case .favourites: vault.items.filter(\.favourite)
         case .weak: vault.weak
@@ -235,6 +249,8 @@ private struct VaultBrowser: View {
         let found = search.isEmpty ? base : base.filter {
             $0.name.localizedCaseInsensitiveContains(search) || $0.username.localizedCaseInsensitiveContains(search)
                 || $0.sites.contains { $0.localizedCaseInsensitiveContains(search) }
+                || $0.street.localizedCaseInsensitiveContains(search) || $0.city.localizedCaseInsensitiveContains(search)
+                || $0.fullName.localizedCaseInsensitiveContains(search)
         }
         return found.sorted { ($0.favourite ? 0 : 1, $0.name.lowercased()) < ($1.favourite ? 0 : 1, $1.name.lowercased()) }
     }
@@ -268,6 +284,8 @@ private struct VaultRow: View {
         case .login: item.username.isEmpty ? (item.sites.first ?? "") : item.username
         case .card: item.number.isEmpty ? "Card" : "•••• " + item.number.filter(\.isNumber).suffix(4)
         case .note: item.notes.split(separator: "\n").first.map(String.init) ?? "Secure note"
+        case .address: item.addressSummary.isEmpty ? "Address" : item.addressSummary
+        case .passkey: item.username.isEmpty ? "Passkey" : "Passkey · \(item.username)"
         }
     }
 }
@@ -283,6 +301,8 @@ struct VaultIcon: View {
             else { symbol("key.fill") }
         case .card: symbol("creditcard.fill")
         case .note: symbol("note.text")
+        case .address: symbol("house.fill")
+        case .passkey: symbol("person.badge.key.fill")
         }
     }
 
@@ -326,7 +346,12 @@ private struct VaultDetail: View {
                 switch item.kind {
                 case .login: login
                 case .card: card
+                case .address: address
+                case .passkey: passkey
                 case .note: EmptyView()
+                }
+                if item.kind != .note {
+                    Section { LabeledContent("Use in", value: VaultDesks.name(of: item.desk)) }
                 }
                 if !item.notes.isEmpty {
                     Section(item.kind == .note ? "Note" : "Notes") { Text(item.notes).textSelection(.enabled) }
@@ -352,7 +377,7 @@ private struct VaultDetail: View {
     }
 
     private var kindName: String {
-        switch item.kind { case .login: "Login"; case .card: "Card"; case .note: "Secure Note" }
+        switch item.kind { case .login: "Login"; case .card: "Card"; case .note: "Secure Note"; case .address: "Address"; case .passkey: "Passkey" }
     }
 
     @ViewBuilder private var login: some View {
@@ -405,6 +430,42 @@ private struct VaultDetail: View {
         }
     }
 
+    @ViewBuilder private var address: some View {
+        Section {
+            if !item.fullName.isEmpty { plain("Name", item.fullName) }
+            if !item.organization.isEmpty { plain("Company", item.organization) }
+            if !item.street.isEmpty { plain("Street", item.streetLines.joined(separator: "\n")) }
+            if !item.city.isEmpty { plain("City", item.city) }
+            if !item.region.isEmpty { plain("State or region", item.region) }
+            if !item.postcode.isEmpty { plain("Postcode", item.postcode) }
+            if !item.country.isEmpty { plain("Country", item.country) }
+        }
+        if !item.phone.isEmpty || !item.email.isEmpty {
+            Section {
+                if !item.phone.isEmpty { plain("Phone", item.phone) }
+                if !item.email.isEmpty { plain("Email", item.email) }
+            }
+        }
+    }
+
+    @ViewBuilder private var passkey: some View {
+        Section {
+            if let site = item.sites.first {
+                LabeledContent("Site") { HStack(spacing: 6) { SiteIcon(site: site); Text(site) } }
+            }
+            if !item.username.isEmpty { plain("Account", item.username) }
+            if !item.displayName.isEmpty, item.displayName != item.username { plain("Shown as", item.displayName) }
+            LabeledContent("Made", value: item.created.formatted(date: .abbreviated, time: .shortened))
+        } footer: {
+            Text("You sign in to this site with Touch ID or your Mac’s password. The key itself never leaves Kea’s vault, and the site never sees it.")
+                .font(.caption).foregroundStyle(.secondary)
+        }
+    }
+
+    private func plain(_ title: String, _ value: String) -> some View {
+        LabeledContent(title) { Text(value).textSelection(.enabled).multilineTextAlignment(.trailing) }
+    }
+
     private func secret(_ title: String, _ value: String, key: String, what: String) -> some View {
         LabeledContent(title) {
             HStack {
@@ -439,7 +500,7 @@ private struct VaultEditor: View {
     var body: some View {
         Form {
             Section {
-                TextField("Name", text: $item.name, prompt: Text(item.kind == .login ? "GitHub" : item.kind == .card ? "Personal Visa" : "Wi-Fi at home"))
+                TextField("Name", text: $item.name, prompt: Text(namePrompt))
             }
             switch item.kind {
             case .login:
@@ -476,8 +537,43 @@ private struct VaultEditor: View {
                     }
                     SecureField("Security code", text: $item.code)
                 }
+            case .address:
+                Section {
+                    TextField("First name", text: $item.givenName)
+                    TextField("Last name", text: $item.familyName)
+                    TextField("Company", text: $item.organization)
+                }
+                Section {
+                    TextField("Street", text: $item.street, prompt: Text("One line each"), axis: .vertical).lineLimit(1...4)
+                    TextField("City", text: $item.city)
+                    TextField("State or region", text: $item.region)
+                    TextField("Postcode", text: $item.postcode)
+                    TextField("Country", text: $item.country)
+                }
+                Section {
+                    TextField("Phone", text: $item.phone)
+                    TextField("Email", text: $item.email)
+                }
+            case .passkey:
+                Section {
+                    LabeledContent("Site", value: item.sites.first ?? "")
+                    LabeledContent("Account", value: item.username)
+                }
             case .note:
                 EmptyView()
+            }
+            if item.kind != .note {
+                Section {
+                    Picker("Use in", selection: deskBinding) {
+                        Text("All Desks").tag("")
+                        ForEach(VaultDesks.choices, id: \.id) { desk in Text(desk.name).tag(desk.id) }
+                    }
+                } footer: {
+                    Text(item.kind == .address || item.kind == .card
+                         ? "Kea offers it only in the desk you pick, so each desk keeps its own."
+                         : "Kea offers it only in the desk you pick.")
+                        .font(.caption).foregroundStyle(.secondary)
+                }
             }
             Section(item.kind == .note ? "Note" : "Notes") {
                 TextEditor(text: $item.notes).font(.body).frame(minHeight: item.kind == .note ? 160 : 60)
@@ -488,11 +584,28 @@ private struct VaultEditor: View {
                     Button("Cancel") { done(nil) }.keyboardShortcut(.cancelAction)
                     Button(isNew ? "Add" : "Save") { finish() }
                         .buttonStyle(.borderedProminent).keyboardShortcut(.defaultAction)
-                        .disabled(item.name.trimmingCharacters(in: .whitespaces).isEmpty && sites.isEmpty)
+                        .disabled(item.name.trimmingCharacters(in: .whitespaces).isEmpty && sites.isEmpty
+                                  && (item.kind != .address || item.street.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty))
                 }
             }
         }
         .formStyle(.grouped)
+    }
+
+    private var namePrompt: String {
+        switch item.kind {
+        case .login: "GitHub"
+        case .card: "Personal Visa"
+        case .address: "Home"
+        case .passkey: item.sites.first ?? "Passkey"
+        case .note: "Wi-Fi at home"
+        }
+    }
+
+    /// The desk it is offered in; "" for every desk, and for a desk that is gone.
+    private var deskBinding: Binding<String> {
+        Binding(get: { VaultDesks.choices.contains { $0.id == item.desk } ? item.desk ?? "" : "" },
+                set: { item.desk = $0.isEmpty ? nil : $0 })
     }
 
     /// Typing a new password keeps the old one in the item's history.
@@ -512,7 +625,23 @@ private struct VaultEditor: View {
                 out.setPassword(new)
             }
         }
+        if out.kind == .address, out.name.trimmingCharacters(in: .whitespaces).isEmpty {
+            out.name = out.fullName.isEmpty ? (out.streetLines.first ?? "Address") : out.fullName
+        }
         done(out)
+    }
+}
+
+/// The desks a vault item can belong to.
+@MainActor
+enum VaultDesks {
+    static var choices: [(id: String, name: String)] {
+        AppModel.shared.desks.filter { !$0.isGhost }.map { ($0.id, $0.name) }
+    }
+
+    static func name(of id: String?) -> String {
+        guard let id, let desk = choices.first(where: { $0.id == id }) else { return "All Desks" }
+        return desk.name
     }
 }
 
@@ -571,6 +700,7 @@ private struct VaultSettings: View {
                 Text("Only when Kea quits").tag(0)
             }
             Toggle("Lock when the Mac sleeps or locks", isOn: $app.settings.vaultLockOnSleep)
+            Toggle("Offer to save cards and addresses after checkout", isOn: $app.settings.vaultOfferWallet)
             if Vault.canUseTouchID {
                 Toggle("Unlock with Touch ID", isOn: $app.settings.vaultTouchID)
             }
@@ -594,6 +724,7 @@ private struct VaultSettings: View {
         .formStyle(.grouped)
         .onChange(of: app.settings.vaultLockMinutes) { _, _ in app.save(); Vault.shared.used() }
         .onChange(of: app.settings.vaultLockOnSleep) { _, _ in app.save() }
+        .onChange(of: app.settings.vaultOfferWallet) { _, _ in app.save() }
         .onChange(of: app.settings.vaultClipboardSeconds) { _, _ in app.save() }
         .onChange(of: app.settings.vaultTouchID) { _, on in app.save(); Vault.shared.setTouchID(on) }
     }

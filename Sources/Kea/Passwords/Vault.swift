@@ -21,6 +21,7 @@ final class Vault {
     @ObservationIgnored private var key: SymmetricKey?
     @ObservationIgnored private var lockTask: Task<Void, Never>?
     @ObservationIgnored private var watching = false
+    @ObservationIgnored private var passkeySitesNoted: String?
 
     private var settings: AppSettings { AppModel.shared.settings }
     private var fileURL: URL { AppModel.shared.supportDir.appendingPathComponent("vault.json") }
@@ -52,6 +53,7 @@ final class Vault {
         legacyChecked = false
         if settings.vaultTouchID, Self.canUseTouchID { keepTouchIDKey() }
         used()
+        PDFSignature.moveIntoVault()
     }
 
     /// Opens with the master password. False when it is wrong.
@@ -61,8 +63,10 @@ final class Vault {
         key = opened
         contents = read
         state = .unlocked
+        notePasskeySites()
         if settings.vaultTouchID, Self.canUseTouchID { keepTouchIDKey() }
         used()
+        PDFSignature.moveIntoVault()
         return true
     }
 
@@ -85,7 +89,9 @@ final class Vault {
         key = opened
         contents = read
         state = .unlocked
+        notePasskeySites()
         used()
+        PDFSignature.moveIntoVault()
         return true
     }
 
@@ -140,6 +146,20 @@ final class Vault {
         }
     }
 
+    // MARK: Signature
+
+    /// The signature drawn in the PDF editor, as JSON text. Nil while the vault is locked, or when none is kept.
+    var signature: String? { state == .unlocked ? contents.signature : nil }
+
+    /// Keeps the signature (nil forgets it). False when the vault is not open.
+    @discardableResult
+    func setSignature(_ text: String?) -> Bool {
+        guard state == .unlocked else { return false }
+        contents.signature = text
+        persist()
+        return true
+    }
+
     // MARK: Items
 
     func save(_ item: VaultItem) {
@@ -179,11 +199,46 @@ final class Vault {
         return added
     }
 
+    /// What another password manager handed over (see PasswordsImport). Nil while the vault is closed.
+    func add(exchanged entries: [ExchangedEntry]) -> CredentialExchange.Result? {
+        guard state == .unlocked else { return nil }
+        let result = CredentialExchange.merge(entries, into: &contents.items)
+        persist()
+        return result
+    }
+
     private func persist() {
         guard let key, let file, let next = try? VaultCrypto.write(contents, into: file, key: key) else { return }
         self.file = next
         try? writeFile()
+        notePasskeySites()
         used()
+    }
+
+    /// Kea's passkeys by site and id (the id is what a site itself hands out when it asks for a sign-in), kept
+    /// where Kea can read them while the vault is locked: in the Keychain, which other apps can't read. A sign-in
+    /// Kea has no passkey for then goes straight to the Mac, with no vault to unlock.
+    private func notePasskeySites() {
+        let lines = Set(contents.items.filter { $0.kind == .passkey }.compactMap { item in item.sites.first.map { $0 + "\t" + item.credentialID } })
+        let sites = lines.sorted().joined(separator: "\n")
+        guard sites != passkeySitesNoted else { return }
+        if sites.isEmpty, Keychain.read("passkey-sites").isEmpty { passkeySitesNoted = sites; return }
+        if Keychain.write("passkey-sites", sites) { passkeySitesNoted = sites }
+    }
+
+    /// Whether Kea may have a passkey for this site: any, or one of those the site lists. While locked, from the
+    /// list kept in the Keychain (a line from an older Kea has no id, and may be any of them).
+    func mayHavePasskey(rpID: String, among ids: [String] = []) -> Bool {
+        if state == .unlocked { return passkeys(rpID: rpID).contains { ids.isEmpty || ids.contains($0.credentialID) } }
+        return passkeySites.contains { line in
+            let parts = line.split(separator: "\t", maxSplits: 1).map(String.init)
+            return parts.first == rpID && (ids.isEmpty || parts.count < 2 || ids.contains(parts[1]))
+        }
+    }
+
+    private var passkeySites: [String] {
+        if passkeySitesNoted == nil { passkeySitesNoted = Keychain.read("passkey-sites") }
+        return (passkeySitesNoted ?? "").split(separator: "\n").map(String.init)
     }
 
     private func writeFile() throws {
@@ -209,14 +264,55 @@ final class Vault {
     }
 
     /// Logins for a page: its own site first, then others of the same owner (accounts.google.com for google.com).
-    func logins(for host: String) -> [VaultItem] {
+    /// With a desk, only the logins offered there.
+    func logins(for host: String, in desk: Desk? = nil, anyDesk: Bool = true) -> [VaultItem] {
         let site = Self.site(of: host) ?? host
         let base = Self.base(of: site)
-        return items.filter { $0.kind == .login && $0.sites.contains { Self.base(of: $0) == base } }
+        return items.filter { $0.kind == .login && $0.sites.contains { Self.base(of: $0) == base } && (anyDesk || Self.usable($0, in: desk)) }
             .sorted { ($0.sites.contains(site) ? 0 : 1, $0.username) < ($1.sites.contains(site) ? 0 : 1, $1.username) }
     }
 
     var cards: [VaultItem] { items.filter { $0.kind == .card } }
+
+    /// Whether an item is offered in a desk: items for every desk always are, items for one desk only there.
+    /// An item whose desk is gone counts as for every desk, so nothing is lost with a desk.
+    static func usable(_ item: VaultItem, in desk: Desk?) -> Bool {
+        guard let owner = item.desk else { return true }
+        if let desk, !desk.isGhost, owner == desk.id { return true }
+        return !AppModel.shared.desks.contains { $0.id == owner && !$0.isGhost }
+    }
+
+    func cards(in desk: Desk?) -> [VaultItem] { cards.filter { Self.usable($0, in: desk) } }
+
+    func addresses(in desk: Desk?) -> [VaultItem] {
+        items.filter { $0.kind == .address && Self.usable($0, in: desk) }
+            .sorted { ($0.favourite ? 0 : 1, $0.name.lowercased()) < ($1.favourite ? 0 : 1, $1.name.lowercased()) }
+    }
+
+    /// Passkeys a page on `host` may use: for its site id, or a parent of it.
+    func passkeys(rpID: String) -> [VaultItem] {
+        items.filter { $0.kind == .passkey && $0.sites.first == rpID }.sorted { $0.username < $1.username }
+    }
+
+    /// Passkeys a page on this host could ask for.
+    func passkeys(forHost host: String) -> [VaultItem] {
+        items.filter { $0.kind == .passkey && Passkey.allowed(rpID: $0.sites.first ?? "", host: host) }.sorted { $0.username < $1.username }
+    }
+
+    /// Whether the vault has this card or address already: the same card number, or the same street and postcode.
+    func hasLike(_ item: VaultItem) -> Bool {
+        let plain = { (text: String) in text.lowercased().filter { $0.isLetter || $0.isNumber } }
+        switch item.kind {
+        case .card:
+            let digits = item.number.filter(\.isNumber)
+            return cards.contains { $0.number.filter(\.isNumber) == digits }
+        case .address:
+            let key = { (a: VaultItem) in plain(a.streetLines.first ?? "") + "|" + plain(a.postcode) }
+            return items.contains { $0.kind == .address && key($0) == key(item) }
+        default:
+            return false
+        }
+    }
 
     /// Passwords that are easy to guess.
     var weak: [VaultItem] { items.filter { $0.kind == .login && !$0.password.isEmpty && PasswordGenerator.strength($0.password) < 2 } }

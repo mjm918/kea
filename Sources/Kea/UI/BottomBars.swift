@@ -26,6 +26,9 @@ struct BottomBars: View {
             if let approval = agents.approval {
                 ApprovalCard(approval: approval).transition(.scale(scale: 0.96, anchor: .bottom).combined(with: .opacity))
             }
+            if let cast = Casting.shared.session, let tab = browser.tab, cast.tab === tab {
+                CastBar(session: cast).transition(.move(edge: .bottom).combined(with: .opacity))
+            }
             if agents.humanCheckHost != nil {
                 YourTurnCard().transition(.scale(scale: 0.96, anchor: .bottom).combined(with: .opacity))
             } else if agents.session != nil {
@@ -40,6 +43,8 @@ struct BottomBars: View {
         .animation(theme.spring, value: agents.takenOver)
         .animation(theme.spring, value: agents.humanCheckHost)
         .animation(theme.spring, value: browser.toast)
+        .animation(theme.spring, value: Casting.shared.session?.tabID)
+        .animation(theme.spring, value: Casting.shared.session?.state)
         .animation(theme.spring, value: trials.map(\.id))
     }
 }

@@ -129,7 +129,8 @@ final class AgentGate {
         waitingReason = reason
         waitingTabID = workingTabID ?? AppModel.shared.browser.tab?.id
         assistant?.pause(reason)
-        NSApp.requestUserAttention(.informationalRequest)
+        // A test copy does not bounce in the Dock: that calls the person at the Mac over to a test window.
+        if ProcessInfo.processInfo.environment["KEA_UI_TEST"] != "1" { NSApp.requestUserAttention(.informationalRequest) }
     }
 
     func humanCheckAppeared(_ check: BotCheck) {

@@ -46,6 +46,9 @@ off, and you can write your own.
 - **Desks**: each desk has its own tabs and its own logins. Swipe sideways on the sidebar to switch.
 - **Split View**: up to three pages side by side. Drag one tab onto another to pair them.
 - **Tabs group by site** on their own. Rename any tab with a double-click.
+- **Mute a tab**: a speaker shows on any tab that makes sound. Click it, or press **⌃M**, and the tab stays quiet.
+- **Cast to your TV**: add a Chromecast or a TV with Google Cast once, in Settings › TVs. After that a TV icon shows on any tab that plays a video. Click it, or press **⌃⌘T**, and the video plays on the TV, with a small remote over the page. It works for videos behind a sign-in too, and for video files on your Mac. Videos locked by their site stay on the Mac. For an Apple TV, use File › AirPlay Video.
+- **Swipe to go back**: two fingers left or right on a page go back and forward. Each tab remembers the pages behind it, even after Kea restarts.
 - **⌘Z** brings back the tab you just closed (or the whole batch). **⇧Tab** flips between your recent tabs.
 - **Right-click a tab** to close the others, or every tab above or below it.
 - **Ghost Mode** (⇧⌘N): browse without keeping anything.
@@ -53,10 +56,37 @@ off, and you can write your own.
 ### Built in, no extensions needed
 - **Ad blocker**: EasyList and EasyPrivacy, with a per-site switch in the toolbar.
 - **Password vault**: AES-256-GCM, unlocked with your master password or Touch ID. It fills sign-ins, makes strong
-  passwords, keeps 2FA codes, cards and notes, and flags weak or reused passwords.
+  passwords, keeps 2FA codes, cards, addresses and notes, and flags weak or reused passwords. Each desk can keep its
+  own cards and addresses.
+- **Passkeys**: sites can make passkeys in Kea. They live in the vault, and you sign in with Touch ID. For a passkey
+  kept on your phone, Kea shows a QR code: scan it and approve on the phone. The passkey never leaves the phone.
 - **Download manager**: fetches each file over up to 16 connections at once, with pause and resume that survive a
   restart. Saves videos and HLS streams from pages (never DRM-protected ones).
-- **Board**: clip text and pictures from pages, add notes, and float any picture above every app.
+- **PDF editor**: open a PDF from your Mac (⌘O), or click **Edit PDF** on one in a tab. Highlight, underline, draw,
+  type, add notes, shapes and pictures, and sign. Reorder, rotate, add and delete pages, or bring in pages from
+  another file. Fill forms, search, print, and save. Export a flattened, a smaller or a password-locked copy.
+  Redact removes what is under the mark from the file for good. A signature you choose to keep goes into the vault,
+  sealed with your passwords.
+- **Drop any file on Kea**: on the window, the sidebar or the Dock icon. A PDF opens in the editor. Pictures, video,
+  text and web pages open as a page. A Word file, a zip or a folder shows with Quick Look, with **Show in Finder** and
+  **Open in** its own app beside it. A page with its own upload area still gets the file. Kea shows files, it never runs them.
+- **Print and Save as PDF**: ⌘P prints any page. File › Export as PDF saves it.
+- **Site permissions**: Kea asks before a site uses the camera, microphone, your location, screen sharing or
+  notifications. It can remember the answer for that site, and Settings › Sites lists and changes every answer.
+- **Sign-in boxes**: sites that ask for a name and password with the browser's own box get one, with the vault's fill.
+- **A page that stops is brought back**: Kea reloads it once, and says so if it keeps stopping.
+- **Boards**: clip text and pictures from pages, add notes, and float any picture above every app. A desk can have
+  several boards. They sit in the sidebar as a stack of cards: swipe sideways to go through them. With more than one
+  board, Kea asks which one a new clip goes on.
+- **Bookmarks**: the bookmark button in the address bar (or ⌘D) keeps the page, in folders, for each desk. They show
+  at the bottom of the sidebar; point at one to see the page. Bookmarks you bring in from another browser land here too.
+  The button beside it copies the page's address.
+- **A sidebar that stays still**: Bookmarks, Routines, Local Servers and the Board share one drawer at the bottom of
+  the sidebar. Its name is a small menu: pick which one shows, or hide the drawer. One opens at a time, with a smooth
+  change, so rows no longer jump around as you open and shut them.
+- **Pinned sites wait for you**: a pinned site loads when you click its pin, never on its own. Close the last tab, or
+  come to a desk with no tab open, and you get the start page. Right-click a pin and choose **Close Tab** to close its
+  page and keep the pin.
 - **Watchers**: right-click a price or a status and Kea tells you when it changes.
 - **Video Notes**: the transcript beside a video. Click a line to jump there.
 - **History you can search** by what the page said, not just its title. It is also in Spotlight.
@@ -127,7 +157,14 @@ can, right on your Mac.
 | ⇧⌘1 | Circle to Ask |
 | ⇧⌘2 | Screenshot the page, then mark it up |
 | ⌃⌘C / ⌃⌘B | Clip the selection / open the Board |
+| ⌃⌘→ / ⌃⌘← | Next board / previous board (← and → while the Board is open) |
+| ⌃⇧⌘B | New board |
+| ⌘D / ⇧⌘C | Bookmark the page / copy its address |
 | ⌥⌘L | Downloads |
+| ⌘P | Print the page or the PDF |
+| ⌘O / ⇧⌘E | Open a file from your Mac / edit the PDF in this tab |
+| ⌥⌘O / ⇧⌘O | Show the open file in Finder / open it in its own app |
+| ⌃⌘T | Cast the tab's video to your TV / stop casting |
 | ⌘Z or ⇧⌘T | Reopen the last closed tab |
 | ⇧Tab | Switch to your last tab (hold Shift to keep going) |
 | ⌥⌘← / ⌥⌘→ | Previous or next desk |

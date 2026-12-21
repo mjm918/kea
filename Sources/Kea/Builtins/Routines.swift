@@ -83,7 +83,7 @@ final class RoutinesPlugin: NativePlugin {
             app.routines.load(from: folder.appendingPathComponent("routines.json"))
         }
         app.routines.on = true
-        ctx.add(.sidebarSection, "section", order: 40, .panel(.init(title: "Routines", content: .native("routines"))))
+        ctx.add(.sidebarSection, "section", order: 40, .panel(.init(title: "Routines", symbol: "clock", content: .native("routines"))))
         ctx.add(.command, "new", order: 60, .command(.init(title: "New Routine…", subtitle: "A job for the Assistant you can run again", symbol: "repeat") {
             app.routines.newBlank()
         }))

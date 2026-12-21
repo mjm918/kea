@@ -21,12 +21,22 @@
         <key>NSAllowsArbitraryLoadsInWebContent</key><true/>
         <key>NSAllowsLocalNetworking</key><true/>
     </dict>
+    <key>NSLocalNetworkUsageDescription</key><string>Kea looks for TVs on your network, so you can play a page’s video on them.</string>
+    <key>NSBonjourServices</key>
+    <array>
+        <string>_googlecast._tcp</string>
+    </array>
     <key>NSCameraUsageDescription</key><string>A website you opened in Kea wants to use the camera.</string>
     <key>NSMicrophoneUsageDescription</key><string>A website you opened in Kea wants to use the microphone.</string>
     <key>NSLocationUsageDescription</key><string>A website you opened in Kea wants to know where you are.</string>
+    <key>NSBluetoothAlwaysUsageDescription</key><string>When you sign in with a passkey kept on your phone, Kea uses Bluetooth to check that the phone is near this Mac.</string>
     <key>NSUserActivityTypes</key>
     <array>
         <string>NSUserActivityTypeBrowsingWeb</string>
+        <!-- Another password manager handing its passwords and passkeys to Kea (PasswordsImport). The first is
+             the name in Apple's SDK, the second the one its documentation prints. -->
+        <string>ASCredentialExchangeActivity</string>
+        <string>ASCredentialExchangeActivityType</string>
     </array>
     <key>CFBundleURLTypes</key>
     <array>
@@ -50,6 +60,20 @@
             <key>CFBundleTypeRole</key><string>Viewer</string>
             <key>LSItemContentTypes</key>
             <array><string>public.html</string></array>
+        </dict>
+        <dict>
+            <key>CFBundleTypeName</key><string>PDF document</string>
+            <key>CFBundleTypeRole</key><string>Editor</string>
+            <key>LSHandlerRank</key><string>Alternate</string>
+            <key>LSItemContentTypes</key>
+            <array><string>com.adobe.pdf</string></array>
+        </dict>
+        <dict>
+            <key>CFBundleTypeName</key><string>File</string>
+            <key>CFBundleTypeRole</key><string>Viewer</string>
+            <key>LSHandlerRank</key><string>None</string>
+            <key>LSItemContentTypes</key>
+            <array><string>public.item</string></array>
         </dict>
     </array>
 </dict>
