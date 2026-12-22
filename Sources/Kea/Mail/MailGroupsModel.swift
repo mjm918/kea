@@ -1,0 +1,552 @@
+import AppKit
+import KeaCore
+import SwiftUI
+
+/// Groups in the Mail sidebar: the five sorts of mail Kea knows by itself, and the ones a person made by saying
+/// what goes in them. A group is a view on the inbox. Its mail is never moved on the server by being in a group.
+extension MailModel {
+    /// The sorts of mail Kea knows by itself, in the order they show.
+    static let builtInKinds = ["person", "receipt", "travel", "newsletter", "code"]
+
+    /// How far back the Mac's model reads mail for a group that needs it.
+    static let judgeDays = 60.0
+
+    func group(_ id: String) -> MailGroup? { prefs.groups.first { $0.id == id } }
+
+    /// Tells the saved mail which groups are kept out of the inbox lists.
+    func syncGroupsOut() {
+        store.setGroupsOut(prefs.groups.filter(\.keepOut).map(\.id) + prefs.kindsOut.map { "kind:" + $0 })
+    }
+
+    /// Once the saved mail is open: mail that is gone leaves its groups, and every group looks at the whole inbox
+    /// again, off the main thread. Nothing is taken out of a group here.
+    func startGroups() {
+        syncGroupsOut()
+        store.pruneGroupMail()
+        let groups = prefs.groups
+        guard !groups.isEmpty else { return }
+        let store = store
+        Task.detached(priority: .utility) {
+            let all = store.inboxMail()
+            for group in groups { store.addGroupMail(group.id, ids: all.filter { group.rule.matches($0) }.map(\.id)) }
+            await MainActor.run { MailModel.shared.reloadSoon() }
+        }
+    }
+
+    /// Mail that came in, or got its text, since the last look joins the groups it fits. Cheap: it runs on every reload.
+    func groupNewMail() {
+        guard !prefs.groups.isEmpty else { return }
+        let stamp = store.groupStamp()
+        guard stamp != groupStamp else { return }
+        groupStamp = stamp
+        let fresh = store.inboxMail(limit: 400)
+        for group in prefs.groups where !group.rule.any.isEmpty {
+            store.addGroupMail(group.id, ids: fresh.filter { group.rule.matches($0) }.map(\.id))
+        }
+        judgeSoon()
+    }
+
+    /// A new group, or a changed one. `holding` is the mail its rule takes, when the card counted it already.
+    func saveGroup(_ group: MailGroup, holding ids: [Int64]? = nil) {
+        if let index = prefs.groups.firstIndex(where: { $0.id == group.id }) {
+            let ruleChanged = prefs.groups[index].rule != group.rule
+            prefs.groups[index] = group
+            if ruleChanged { fill(group, holding: ids) }
+        } else {
+            prefs.groups.append(group)
+            fill(group, holding: ids)
+        }
+        syncGroupsOut()
+        reload()
+    }
+
+    private func fill(_ group: MailGroup, holding ids: [Int64]?) {
+        store.clearJudged(group.id)
+        store.setGroupMail(group.id, ids: ids ?? store.inboxMail().filter { group.rule.matches($0) }.map(\.id))
+        judgeSoon()
+    }
+
+    /// Takes a group off the sidebar. Its mail stays where it is.
+    func removeGroup(_ id: String) {
+        if place == .group(id) { place = .inbox(nil) }
+        prefs.groups.removeAll { $0.id == id }
+        store.removeGroup(id)
+        syncGroupsOut()
+        reload()
+    }
+
+    func setKeepOut(_ on: Bool, place: MailPlace) {
+        switch place {
+        case .group(let id):
+            guard let index = prefs.groups.firstIndex(where: { $0.id == id }) else { return }
+            prefs.groups[index].keepOut = on
+        case .kind(let kind):
+            prefs.kindsOut.removeAll { $0 == kind }
+            if on { prefs.kindsOut.append(kind) }
+        default: return
+        }
+        syncGroupsOut()
+        reload()
+    }
+
+    func keepsOut(_ place: MailPlace) -> Bool {
+        switch place {
+        case .group(let id): group(id)?.keepOut == true
+        case .kind(let kind): prefs.kindsOut.contains(kind)
+        default: false
+        }
+    }
+
+    /// "" for as usual, "always" or "never".
+    func notice(of place: MailPlace) -> String {
+        switch place {
+        case .group(let id): group(id)?.notice ?? ""
+        case .kind(let kind): prefs.kindNotice[kind] ?? ""
+        default: ""
+        }
+    }
+
+    func setNotice(_ notice: String, place: MailPlace) {
+        switch place {
+        case .group(let id):
+            guard let index = prefs.groups.firstIndex(where: { $0.id == id }) else { return }
+            prefs.groups[index].notice = notice
+        case .kind(let kind):
+            prefs.kindNotice[kind] = notice.isEmpty ? nil : notice
+        default: break
+        }
+    }
+
+    /// What the groups of a new mail say about telling you: "never" from any of them wins, then "always".
+    func noticeWish(for row: MailRow) -> String {
+        var wishes = store.groups(of: row.id).compactMap { group($0)?.notice }
+        if let kind = prefs.kindNotice[row.kind] { wishes.append(kind) }
+        if wishes.contains("never") { return "never" }
+        return wishes.contains("always") ? "always" : ""
+    }
+
+    // MARK: One thing for all mail of a group
+
+    func markAllRead(_ place: MailPlace) {
+        let count = readAll(in: place)
+        AppModel.shared.toast(count == 0 ? "Nothing was unread" : (count == 1 ? "Marked 1 mail as read" : "Marked \(count) mails as read"))
+    }
+
+    func archiveAll(_ place: MailPlace) {
+        let count = fileAll(in: place, to: "archive")
+        AppModel.shared.toast(count == 0 ? "Nothing to archive" : (count == 1 ? "Archived 1 conversation" : "Archived \(count) conversations"))
+    }
+
+    /// Asks first, with the number. The mail goes to Trash, from where it can be put back.
+    func trashAll(_ place: MailPlace, asking: Bool = true) {
+        guard let query = query(for: place) else { return }
+        let count = store.count(query)
+        guard count > 0 else { AppModel.shared.toast("Nothing to delete"); return }
+        if asking {
+            let alert = NSAlert()
+            alert.messageText = count == 1 ? "Move 1 conversation in \(place.title) to Trash?" : "Move all \(count) conversations in \(place.title) to Trash?"
+            alert.informativeText = "They go to the Trash of their accounts. You can move them back from there."
+            alert.addButton(withTitle: "Move to Trash")
+            alert.addButton(withTitle: "Cancel")
+            alert.buttons.first?.hasDestructiveAction = true
+            guard alert.runModal() == .alertFirstButtonReturn else { return }
+        }
+        let moved = fileAll(in: place, to: "trash")
+        AppModel.shared.toast(moved == 1 ? "Moved 1 conversation to Trash" : "Moved \(moved) conversations to Trash")
+    }
+
+    // MARK: Groups the Mac's model fills
+
+    /// Asks the Mac's model about mail of the last weeks that a group with a question has not seen. One mail at a
+    /// time, in the background. Mail text never leaves this Mac for this.
+    func judgeSoon() {
+        guard judging == nil, AppModel.shared.onDevice.ready, prefs.groups.contains(where: \.rule.needsModel) else { return }
+        judging = Task { [weak self] in
+            defer { self?.judging = nil }
+            let since = Date().addingTimeInterval(-Self.judgeDays * 86400)
+            var failed = 0
+            while !Task.isCancelled, let self {
+                let asking = self.prefs.groups.filter(\.rule.needsModel)
+                var asked = 0
+                for group in asking {
+                    for mail in self.store.unjudged(group: group.id, since: since, limit: 20) {
+                        guard !Task.isCancelled, self.group(group.id)?.rule == group.rule else { break }
+                        // Mail whose text is not here yet waits for it.
+                        guard mail.hasBody || !mail.snippet.isEmpty else { continue }
+                        var answer = ""
+                        do {
+                            answer = try await AppModel.shared.onDevice.rewrite(
+                                MailGroupReader.judgePrompt(group.rule.judge, mail: mail, text: MailSmart.words(of: mail, limit: 1800)),
+                                instructions: "You sort one mail. Answer with one word: yes or no." + MailSmart.guardLine)
+                            failed = 0
+                        } catch {
+                            // One mail the model will not read is skipped. When it refuses again and again it is
+                            // busy or off: the rest waits for the next new mail.
+                            failed += 1
+                            #if DEBUG
+                            DebugState.mailJudgeLog.append("error \(mail.subject): \(error)")
+                            #endif
+                            if failed >= 3 { return }
+                        }
+                        #if DEBUG
+                        DebugState.mailJudgeLog.append("\(mail.subject) -> \(answer.prefix(40))")
+                        #endif
+                        asked += 1
+                        // A breath between mails: the model is heavy, and the Mac has other work.
+                        try? await Task.sleep(nanoseconds: 700_000_000)
+                        self.store.markJudged(group.id, ids: [mail.id])
+                        if MailGroupReader.saysYes(answer) {
+                            self.store.addGroupMail(group.id, ids: [mail.id])
+                            self.reloadSoon()
+                        }
+                    }
+                }
+                if asked == 0 { return }
+            }
+        }
+    }
+}
+
+/// A group being made or changed, in its card.
+@MainActor @Observable
+final class MailGroupDraft {
+    /// The group being changed. Nil for a new one.
+    let editing: String?
+    var name = ""
+    /// What goes in it, in the person's words.
+    var said = ""
+    /// A change, said in words.
+    var more = ""
+    var symbol = MailGroup.symbols[0]
+    var rule = MailGroupRule()
+    /// The words the rule was last read from.
+    private(set) var readFrom = ""
+    var busy = false
+    var counting = false
+    /// How many inbox mails the rule takes right now.
+    var count: Int?
+    var newest: [MailRow] = []
+    private(set) var ids: [Int64]?
+    /// Who turned the words into the rule: "mac", "claude", or "words" when they were read as they stand.
+    var reader = ""
+    @ObservationIgnored private var task: Task<Void, Never>?
+    @ObservationIgnored private var countTask: Task<Void, Never>?
+
+    private var mail: MailModel { .shared }
+
+    init() { editing = nil }
+
+    init(changing group: MailGroup) {
+        editing = group.id
+        name = group.name
+        said = group.said
+        symbol = group.symbol
+        rule = group.rule
+        readFrom = group.said.trimmingCharacters(in: .whitespacesAndNewlines)
+        recount()
+    }
+
+    private var wish: String { said.trimmingCharacters(in: .whitespacesAndNewlines) }
+
+    /// The words changed since the rule was read: they are read first, before the group can be made.
+    var needsReading: Bool { !wish.isEmpty && (wish != readFrom || rule.isEmpty) }
+    var canMake: Bool { !name.trimmingCharacters(in: .whitespaces).isEmpty && !rule.isEmpty && !busy && !needsReading }
+
+    /// A rule that asks the model about each mail only works with Apple Intelligence on.
+    var modelMissing: Bool { rule.needsModel && !AppModel.shared.onDevice.ready }
+
+    /// Turns the words into a rule. With `change`, the line under the rule is read as a change to it.
+    func read(change: Bool = false) {
+        let words = (change ? more : said).trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !words.isEmpty, !busy else { return }
+        let old: MailGroupRule? = change && !rule.isEmpty ? rule : nil
+        busy = true
+        task?.cancel()
+        task = Task { [weak self] in
+            let (answer, who) = await Self.ask(MailGroupReader.prompt(said: words, changing: old))
+            guard let self, !Task.isCancelled else { return }
+            let result = MailGroupReader.rule(from: answer, said: words, changing: old)
+            self.rule = result.rule
+            self.reader = result.byModel ? who : "words"
+            if change {
+                self.said = self.wish.isEmpty ? words : self.wish + "\n" + words
+                self.more = ""
+            }
+            self.readFrom = self.wish
+            self.busy = false
+            self.recount()
+        }
+    }
+
+    /// The Mac's model reads the wish. Claude does only when there is a key and an account that lets Claude help
+    /// with mail. Only the wish is sent, never a mail.
+    private static func ask(_ prompt: String) async -> (String?, String) {
+        let app = AppModel.shared
+        #if DEBUG
+        if let canned = DebugState.mailGroupAnswer { return (canned.isEmpty ? nil : canned, "mac") }
+        #endif
+        if app.onDevice.ready, let text = try? await app.onDevice.rewrite(prompt, instructions: MailGroupReader.instructions) {
+            return (text, "mac")
+        }
+        if app.hasAPIKey, MailModel.shared.accounts.contains(where: \.claude) {
+            let client = ClaudeClient(config: ClaudeConfig(apiKey: app.apiKey(), model: app.settings.model, effort: "low"))
+            if let reply = try? await client.send(system: MailGroupReader.instructions, tools: [], messages: [["role": "user", "content": .string(prompt)]]) {
+                return (reply.text, "claude")
+            }
+        }
+        return (nil, "words")
+    }
+
+    /// Counts the inbox mail the rule takes, and keeps the newest three to show.
+    func recount() {
+        countTask?.cancel()
+        guard !rule.any.isEmpty else {
+            count = rule.needsModel ? nil : 0
+            newest = []
+            ids = rule.needsModel ? [] : nil
+            counting = false
+            return
+        }
+        counting = true
+        let rule = rule
+        let store = mail.store
+        countTask = Task { [weak self] in
+            let found = await Task.detached(priority: .userInitiated) { store.inboxMail().filter { rule.matches($0) } }.value
+            guard let self, !Task.isCancelled else { return }
+            self.ids = found.map(\.id)
+            self.count = found.count
+            self.newest = Array(found.prefix(3))
+            self.counting = false
+        }
+    }
+
+    func make() {
+        guard canMake else { return }
+        var group = editing.flatMap { mail.group($0) } ?? MailGroup(name: "")
+        group.name = name.trimmingCharacters(in: .whitespaces)
+        group.said = wish
+        group.rule = rule
+        group.symbol = symbol
+        mail.saveGroup(group, holding: counting ? nil : ids)
+        mail.grouping = nil
+        if editing == nil { mail.place = .group(group.id) }
+    }
+
+    func close() {
+        task?.cancel()
+        countTask?.cancel()
+        mail.grouping = nil
+    }
+}
+
+/// The card for a group: its name, what goes in it in your words, how Kea reads that, and what fits right now.
+struct MailGroupCard: View {
+    @Bindable var model: MailGroupDraft
+    @Environment(\.theme) private var theme
+    @FocusState private var focus: Field?
+
+    enum Field { case name, said, more }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            Text(model.editing == nil ? "New Group" : "Edit Group").font(.system(size: 14, weight: .semibold))
+            Text("Say which mail goes in it. Kea turns your words into a rule and keeps the group filled, with old mail and new.")
+                .font(.system(size: 13)).foregroundStyle(.secondary).padding(.top, 4).fixedSize(horizontal: false, vertical: true)
+
+            label("Name").padding(.top, 16)
+            HStack(spacing: 8) {
+                Menu {
+                    ForEach(MailGroup.symbols, id: \.self) { symbol in
+                        Button { model.symbol = symbol } label: { Image(systemName: symbol) }
+                    }
+                } label: {
+                    Image(systemName: model.symbol).font(.system(size: 13, weight: .medium)).foregroundStyle(.secondary)
+                        .frame(width: 34, height: 32)
+                        .background(Color.primary.opacity(0.07), in: RoundedRectangle(cornerRadius: 9, style: .continuous))
+                        .contentShape(Rectangle())
+                }
+                .menuStyle(.button).buttonStyle(.plain).menuIndicator(.hidden).fixedSize()
+                .help("The group’s icon").accessibilityLabel("Icon")
+                TextField("", text: $model.name, prompt: Text("YouTrack")).textFieldStyle(.plain).font(.system(size: 13))
+                    .focused($focus, equals: .name)
+                    .padding(.horizontal, 10).frame(height: 32)
+                    .mailField(typing: focus == .name)
+                    .onSubmit { focus = .said }
+            }
+            .padding(.top, 5)
+
+            label("What goes in it").padding(.top, 14)
+            TextField("", text: $model.said, prompt: Text("Put all the mail from YouTrack in here"), axis: .vertical)
+                .textFieldStyle(.plain).font(.system(size: 13)).lineLimit(2...5)
+                .focused($focus, equals: .said)
+                .padding(.horizontal, 10).padding(.vertical, 8)
+                .mailField(typing: focus == .said)
+                .padding(.top, 5)
+                .onSubmit { if model.needsReading { model.read() } }
+
+            if !model.rule.isEmpty { reading.padding(.top, 16) }
+
+            HStack(spacing: 8) {
+                if model.busy {
+                    ProgressView().controlSize(.small)
+                    Text("Reading that…").font(.system(size: 12)).foregroundStyle(.secondary)
+                }
+                Spacer()
+                Button("Cancel") { model.close() }.buttonStyle(BarButtonStyle()).keyboardShortcut(.cancelAction)
+                if model.needsReading {
+                    Button("Read It") { model.read() }.buttonStyle(BarButtonStyle(main: true)).keyboardShortcut(.defaultAction).disabled(model.busy)
+                } else {
+                    Button(model.editing == nil ? "Make Group" : "Save") { model.make() }
+                        .buttonStyle(BarButtonStyle(main: true)).keyboardShortcut(.defaultAction).disabled(!model.canMake)
+                }
+            }
+            .padding(.top, 18)
+        }
+        .padding(22)
+        .frame(maxWidth: 520)
+        .mailFloat(radius: 16)
+        .onAppear { focus = model.editing == nil ? .name : .said }
+    }
+
+    private func label(_ text: String) -> some View {
+        Text(text).font(.system(size: 12, weight: .medium)).foregroundStyle(.secondary)
+    }
+
+    /// How Kea reads the words, what fits now, and a line to change it by saying so.
+    @ViewBuilder private var reading: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            HStack(alignment: .firstTextBaseline) {
+                label("How Kea reads that")
+                Spacer()
+                if !readerWords.isEmpty { Text(readerWords).font(.system(size: 11)).foregroundStyle(.secondary) }
+            }
+            Text(model.rule.words).font(.system(size: 13)).foregroundStyle(.primary)
+                .fixedSize(horizontal: false, vertical: true)
+                .textSelection(.enabled)
+                .padding(.horizontal, 12).padding(.vertical, 10)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .mailBox(radius: 10)
+                .padding(.top, 5)
+                .opacity(model.needsReading ? 0.45 : 1)
+
+            if model.modelMissing {
+                note("exclamationmark.triangle.fill", "This needs Apple Intelligence, which is off on this Mac. Say it with senders or words instead, like “from youtrack”.")
+            } else if model.counting {
+                Text("Counting…").font(.system(size: 12)).foregroundStyle(.secondary).padding(.top, 12)
+            } else if let count = model.count, !model.rule.any.isEmpty {
+                Text(fits(count)).font(.system(size: 12, weight: .medium)).foregroundStyle(.primary).padding(.top, 12)
+                if !model.newest.isEmpty {
+                    VStack(spacing: 0) {
+                        ForEach(model.newest) { row in
+                            HStack(alignment: .firstTextBaseline, spacing: 8) {
+                                Text(row.from.shown).font(.system(size: 12, weight: .medium)).lineLimit(1).frame(width: 130, alignment: .leading)
+                                Text(row.subject.isEmpty ? "(no subject)" : row.subject).font(.system(size: 12)).foregroundStyle(.secondary).lineLimit(1)
+                                Spacer(minLength: 6)
+                                Text(MailFormat.short(row.date)).font(.system(size: 11)).monospacedDigit().foregroundStyle(.secondary)
+                            }
+                            .padding(.horizontal, 12).frame(height: 26)
+                        }
+                    }
+                    .padding(.vertical, 4)
+                    .mailBox(radius: 10, lift: 0.7)
+                    .padding(.top, 6)
+                }
+            } else if model.rule.needsModel {
+                Text("Kea reads each mail of the last \(Int(MailModel.judgeDays)) days with the model on this Mac. The group fills while you work.")
+                    .font(.system(size: 12)).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true).padding(.top, 12)
+            }
+
+            label("Change it by saying so").padding(.top, 14)
+            HStack(spacing: 8) {
+                TextField("", text: $model.more, prompt: Text("Also take mail about builds")).textFieldStyle(.plain).font(.system(size: 13))
+                    .focused($focus, equals: .more)
+                    .padding(.horizontal, 10).frame(height: 32)
+                    .mailField(typing: focus == .more)
+                    .onSubmit { model.read(change: true) }
+                Button("Change") { model.read(change: true) }.buttonStyle(BarButtonStyle())
+                    .disabled(model.busy || model.more.trimmingCharacters(in: .whitespaces).isEmpty)
+            }
+            .padding(.top, 5)
+        }
+    }
+
+    private var readerWords: String {
+        switch model.reader {
+        case "mac": "Read on this Mac"
+        case "claude": "Read by Claude"
+        default: ""
+        }
+    }
+
+    private func fits(_ count: Int) -> String {
+        var words: String
+        if count == 0 {
+            words = "No mail in your inboxes fits yet. New mail that fits will go in."
+        } else {
+            words = count == 1 ? "1 mail fits." : "\(count) mails fit."
+            if !model.newest.isEmpty { words += " The newest:" }
+        }
+        if model.rule.needsModel { words += " More may join as Kea reads each mail on this Mac." }
+        return words
+    }
+
+    private func note(_ symbol: String, _ text: String) -> some View {
+        HStack(alignment: .firstTextBaseline, spacing: 8) {
+            Image(systemName: symbol).font(.system(size: 11)).foregroundStyle(.secondary)
+            Text(text).font(.system(size: 12)).foregroundStyle(.primary).fixedSize(horizontal: false, vertical: true)
+        }
+        .padding(.top, 12)
+    }
+}
+
+/// The right-click menu of a group in the sidebar: the five Kea knows, and the ones you made.
+struct MailGroupMenu: View {
+    let place: MailPlace
+    /// Starts renaming, in the row itself.
+    var rename: () -> Void = {}
+    private let mail = MailModel.shared
+
+    var body: some View {
+        Button("Mark All as Read") { mail.markAllRead(place) }
+        Button("Archive All") { mail.archiveAll(place) }
+        Button("Delete All…") { mail.trashAll(place) }
+        Divider()
+        Picker("Tell Me About New Mail", selection: Binding(get: { mail.notice(of: place) }, set: { mail.setNotice($0, place: place) })) {
+            Text("As Usual").tag("")
+            Text("Always").tag("always")
+            Text("Never").tag("never")
+        }
+        // Mail from people is what the inbox is for.
+        if place != .kind("person") {
+            Toggle("Keep Out of Inbox", isOn: Binding(get: { mail.keepsOut(place) }, set: { mail.setKeepOut($0, place: place) }))
+        }
+        Divider()
+        switch place {
+        case .group(let id):
+            if let group = mail.group(id) {
+                Button("Edit Group…") { mail.grouping = MailGroupDraft(changing: group) }
+                Button("Rename") { rename() }
+                Menu("Change Icon") {
+                    ForEach(MailGroup.symbols, id: \.self) { symbol in
+                        Button {
+                            var changed = group
+                            changed.symbol = symbol
+                            mail.saveGroup(changed)
+                        } label: { Image(systemName: symbol) }
+                    }
+                }
+                Divider()
+                Button("Remove Group") { mail.removeGroup(id) }
+            }
+        case .kind(let kind):
+            Button("Hide") {
+                if mail.place == place { mail.place = .inbox(nil) }
+                mail.prefs.kindsHidden.append(kind)
+            }
+        default: EmptyView()
+        }
+        if !mail.prefs.kindsHidden.isEmpty {
+            Button("Show Hidden Groups") { mail.prefs.kindsHidden = [] }
+        }
+    }
+}

@@ -48,6 +48,34 @@ public protocol BrowserServices: AnyObject {
     func tabsList() -> JSONValue
     func openTab(_ url: String)
     func toast(_ text: String)
+    /// Shows a page a plugin added, in a tab. `id` is the page's contribution id.
+    func openPluginPage(_ id: String)
+    /// Shows a notification on the Mac, in a plugin's name.
+    func notify(_ notice: PluginNotice)
+}
+
+extension BrowserServices {
+    public func openPluginPage(_ id: String) {}
+    public func notify(_ notice: PluginNotice) {}
+}
+
+/// A notification a plugin asked for.
+public struct PluginNotice: Sendable, Equatable {
+    public var pluginID: String
+    public var pluginName: String
+    public var title: String
+    public var body: String
+    /// A newer notice with the same tag takes the place of the older one.
+    public var tag: String?
+    /// What the plugin wants called when the notice is clicked, and the run of the script that asked:
+    /// a click after the plugin was started again must not call into the new run.
+    public var handler: String?
+    public var stamp: String
+
+    public init(pluginID: String, pluginName: String, title: String, body: String, tag: String? = nil, handler: String? = nil, stamp: String = "") {
+        self.pluginID = pluginID; self.pluginName = pluginName; self.title = title; self.body = body
+        self.tag = tag; self.handler = handler; self.stamp = stamp
+    }
 }
 
 /// Named events plugins can listen to: "page.loaded", "tab.changed", "look.changed", …
@@ -174,6 +202,10 @@ public final class PluginHost {
     @ObservationIgnored public var onPluginFailure: ((PluginRecord, String) -> Void)?
     /// Network fetch for script plugins. Replaced in tests.
     @ObservationIgnored public var fetcher: PluginFetcher = URLSessionPluginFetcher()
+    /// The model plugins may ask: Kea's own, with the user's settings.
+    @ObservationIgnored public let ai = PluginAI()
+    /// How deep plugins are calling into each other right now.
+    @ObservationIgnored private var crossDepth = 0
 
     @ObservationIgnored private var factories: [String: () -> NativePlugin] = [:]
     @ObservationIgnored private var contexts: [String: PluginContext] = [:]
@@ -259,6 +291,7 @@ public final class PluginHost {
     func unload(_ id: String) {
         scripts[id]?.shutdown()
         scripts[id] = nil
+        ai.forget(id)
         natives[id] = nil
         contexts[id]?.unwind()
         contexts[id] = nil
@@ -288,5 +321,125 @@ public final class PluginHost {
     /// Runs a handler a script plugin gave for a button, toggle or field.
     public func invoke(pluginID: String, handler: String, args: [JSONValue] = []) {
         scripts[pluginID]?.invoke(handler, args)
+    }
+
+    /// Calls a handler only if the script is still the run that handed it out (a notification clicked later).
+    @discardableResult
+    public func invoke(pluginID: String, handler: String, args: [JSONValue] = [], stamp: String) -> Bool {
+        guard let runtime = scripts[pluginID], runtime.stamp == stamp else { return false }
+        runtime.invoke(handler, args)
+        return true
+    }
+
+    /// The user closed a sheet (Esc, or a click beside it). The plugin is told, and the sheet goes either way.
+    public func dismissSheet(_ id: String) {
+        guard let item = registry.item(id), item.slot == .sheet else { return }
+        if case .panel(let spec) = item.payload, let handler = spec.onClose { invoke(pluginID: item.pluginID, handler: handler) }
+        registry.remove(id)
+    }
+
+    // MARK: What plugins keep, shared with agents
+
+    public struct StateError: LocalizedError {
+        public var message: String
+        public var errorDescription: String? { message }
+    }
+
+    /// The names of what a plugin keeps and lets agents see. Most plugins have one, named "state".
+    public func sharedStates(of pluginID: String) -> [String] {
+        (scripts[pluginID]?.states ?? [:]).filter { $0.value.shared }.keys.sorted()
+    }
+
+    /// What a plugin keeps right now, whole.
+    public func readState(pluginID: String, name: String = "state") async throws -> JSONValue {
+        guard let runtime = scripts[pluginID] else { throw StateError(message: "That plugin is off, or it is not a script plugin.") }
+        guard let hooks = runtime.states[name], hooks.shared else {
+            throw StateError(message: "That plugin keeps nothing called \"\(name)\" that agents can see.")
+        }
+        return try await runtime.invokeAsync(hooks.get, [], timeout: 5)
+    }
+
+    /// Replaces what a plugin keeps. Its screens redraw, and it saves the new value if it saves at all.
+    public func writeState(pluginID: String, name: String = "state", value: JSONValue) throws {
+        guard let runtime = scripts[pluginID], let hooks = runtime.states[name], hooks.shared else {
+            throw StateError(message: "That plugin keeps nothing called \"\(name)\" that agents can change.")
+        }
+        runtime.invoke(hooks.set, [value])
+    }
+
+    // MARK: One plugin reaching another
+
+    // Only plugins the user added can be reached this way. What is built into Kea (pages, tabs, mail,
+    // passwords) stays behind its own rights: a plugin must not get to it through a side door.
+
+    private func reachable(_ id: String) -> PluginRecord? {
+        guard let record = record(id), record.origin != .builtin, record.manifest.kind == "feature" else { return nil }
+        return record
+    }
+
+    /// The plugins the user added, with what each one offers: `[{ id, name, summary, on, pages, states, commands, tools }]`.
+    public func others() -> JSONValue {
+        .array(records.filter { $0.origin != .builtin && $0.manifest.kind == "feature" }.map { record in
+            let id = record.id
+            let commands = registry.commands().filter { $0.0.pluginID == id }.map { JSONValue.string($0.1.title) }
+            let tools: [JSONValue] = registry.all(.agentTool).filter { $0.pluginID == id }.compactMap { item in
+                guard case .tool(let tool) = item.payload else { return nil }
+                return ["name": .string(tool.name), "description": .string(tool.description), "input": tool.inputSchema]
+            }
+            return ["id": .string(id), "name": .string(record.manifest.name), "summary": .string(record.manifest.summary),
+                    "on": .bool(record.loaded),
+                    "pages": .array(registry.panels(.page).filter { $0.0.pluginID == id }.map { .string($0.1.title) }),
+                    "states": .array(sharedStates(of: id).map { .string($0) }),
+                    "commands": .array(commands), "tools": .array(tools)]
+        })
+    }
+
+    /// Runs a command another plugin added, by its title.
+    public func runCommand(of pluginID: String, title: String) throws {
+        guard reachable(pluginID) != nil else { throw StateError(message: "There is no plugin \"\(pluginID)\" that you added.") }
+        guard let command = registry.commands().first(where: { $0.0.pluginID == pluginID && $0.1.title == title }) else {
+            throw StateError(message: "That plugin has no command called \"\(title)\".")
+        }
+        guard crossDepth < 4 else { throw StateError(message: "Plugins are calling each other in a circle.") }
+        crossDepth += 1
+        defer { crossDepth -= 1 }
+        command.1.run()
+    }
+
+    /// Calls a tool another plugin offers to agents. `by` is the calling plugin's name.
+    public func callTool(of pluginID: String, name: String, input: JSONValue, by: String) async throws -> String {
+        guard reachable(pluginID) != nil else { throw StateError(message: "There is no plugin \"\(pluginID)\" that you added.") }
+        let found = registry.all(.agentTool).first { item in
+            guard item.pluginID == pluginID, case .tool(let tool) = item.payload else { return false }
+            return tool.name == name
+        }
+        guard let found, case .tool(let tool) = found.payload else {
+            throw StateError(message: "That plugin has no tool called \"\(name)\".")
+        }
+        guard crossDepth < 4 else { throw StateError(message: "Plugins are calling each other in a circle.") }
+        crossDepth += 1
+        defer { crossDepth -= 1 }
+        let output = await tool.run(input, .agent("The plugin \(by)"))
+        if output.isError { throw StateError(message: output.text) }
+        return output.text
+    }
+
+    /// What another plugin keeps. Only plugins the user added.
+    public func readState(of pluginID: String, name: String) async throws -> JSONValue {
+        guard reachable(pluginID) != nil else { throw StateError(message: "There is no plugin \"\(pluginID)\" that you added.") }
+        return try await readState(pluginID: pluginID, name: name)
+    }
+
+    public func writeState(of pluginID: String, name: String, value: JSONValue) throws {
+        guard reachable(pluginID) != nil else { throw StateError(message: "There is no plugin \"\(pluginID)\" that you added.") }
+        try writeState(pluginID: pluginID, name: name, value: value)
+    }
+
+    /// Opens another plugin's page in a tab.
+    public func openPage(of pluginID: String) throws {
+        guard reachable(pluginID) != nil, let page = registry.panels(.page).first(where: { $0.0.pluginID == pluginID }) else {
+            throw StateError(message: "That plugin has no page.")
+        }
+        services?.openPluginPage(page.0.id)
     }
 }

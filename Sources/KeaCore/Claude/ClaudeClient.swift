@@ -112,10 +112,10 @@ public struct ClaudeClient: Sendable {
         self.config = config; self.transport = transport
     }
 
-    public func requestBody(system: String, tools: [ToolSpec], messages: [JSONValue]) -> JSONValue {
+    public func requestBody(system: String, tools: [ToolSpec], messages: [JSONValue], maxTokens: Int = 64000) -> JSONValue {
         var body: [String: JSONValue] = [
             "model": .string(config.model),
-            "max_tokens": 64000,
+            "max_tokens": .number(Double(maxTokens)),
             "stream": true,
             "system": [["type": "text", "text": .string(system)]],
             "messages": .array(messages),
@@ -149,9 +149,9 @@ public struct ClaudeClient: Sendable {
     }
 
     /// Sends one request and reads the stream to the end. `onText` gets visible text as it arrives.
-    public func send(system: String, tools: [ToolSpec], messages: [JSONValue],
+    public func send(system: String, tools: [ToolSpec], messages: [JSONValue], maxTokens: Int = 64000,
                      onText: (@Sendable (String) -> Void)? = nil) async throws -> ClaudeReply {
-        let body = requestBody(system: system, tools: tools, messages: messages)
+        let body = requestBody(system: system, tools: tools, messages: messages, maxTokens: maxTokens)
         var attempt = 0
         while true {
             do {

@@ -69,6 +69,18 @@ final class ScriptRuntime {
     private var waiting: [Int: CheckedContinuation<JSONValue, Error>] = [:]
     private var nextWaiting = 1
     private var alive = true
+    /// True while the script runs for the first time. A page cannot open itself then: starting Kea must not
+    /// throw tabs at the user.
+    private var starting = false
+
+    struct StateHooks { var get: String; var set: String; var shared: Bool }
+    /// What the script keeps with `kea.state`, by name: how to read it and how to replace it.
+    private(set) var states: [String: StateHooks] = [:]
+
+    /// This run of the script. Handler ids start again at 1 on every run, so what is handed out to be
+    /// called much later (a notification's click) carries the stamp and is dropped when it no longer matches.
+    let stamp = UUID().uuidString
+    private var noticeTimes: [Date] = []
 
     init(ctx: PluginContext) {
         self.ctx = ctx
@@ -126,7 +138,9 @@ final class ScriptRuntime {
             let line = exception?.objectForKeyedSubscript("line")?.toString() ?? "?"
             thrown = "\(exception?.toString() ?? "error") (line \(line))"
         }
+        starting = true
         js.evaluateScript(source, withSourceURL: URL(string: "kea://\(ctx.manifest.id)/main.js"))
+        starting = false
         js.exceptionHandler = previous
         if let thrown { throw ScriptError(message: thrown) }
     }
@@ -215,14 +229,35 @@ final class ScriptRuntime {
 
         case "panel.add":
             guard let slot = Slot(rawValue: a["slot"]?.stringValue ?? ""),
-                  [.sidebarSection, .sidePanel, .bottomPanel, .pageLayer, .topBar, .startPage].contains(slot) else {
+                  [.sidebarSection, .sidePanel, .bottomPanel, .pageLayer, .topBar, .startPage, .page, .sheet].contains(slot) else {
                 throw ScriptError(message: "unknown place for a panel")
             }
             guard let view = a["view"].flatMap(ViewNode.init(json:)) else { throw ScriptError(message: "the view is not made of known parts") }
+            if slot == .sheet, ctx.host.registry.all(.sheet).filter({ $0.pluginID == id }).count >= 3 {
+                throw ScriptError(message: "close a sheet before opening more")
+            }
             let spec = PanelSpec(title: a["title"]?.stringValue ?? ctx.manifest.name, symbol: a["symbol"]?.stringValue,
                                  edge: a["edge"]?.stringValue == "leading" ? "leading" : "trailing",
-                                 content: .tree(view), size: a["size"]?.doubleValue)
+                                 content: .tree(view), size: a["size"]?.doubleValue, onClose: a["onClose"]?.stringValue)
             return .string(ctx.add(slot, a["id"]?.stringValue, order: a["order"]?.intValue ?? 100, .panel(spec)))
+
+        case "page.open":
+            // Only its own pages, and not while it starts: Kea opening must not throw tabs at the user.
+            guard let cid = a["id"]?.stringValue, cid.hasPrefix(id + "/"), ctx.host.registry.item(cid)?.slot == .page else {
+                throw ScriptError(message: "that is not a page of this plugin")
+            }
+            if !starting { ctx.host.services?.openPluginPage(cid) }
+            return .null
+
+        case "state.add":
+            guard let name = a["name"]?.stringValue, name.range(of: #"^[a-z][a-zA-Z0-9_-]{0,30}$"#, options: .regularExpression) != nil,
+                  let get = a["get"]?.stringValue, let set = a["set"]?.stringValue else {
+                throw ScriptError(message: "a state needs a short name in letters")
+            }
+            guard states[name] == nil else { throw ScriptError(message: "this plugin already keeps a state called \"\(name)\"") }
+            guard states.count < 8 else { throw ScriptError(message: "too many states") }
+            states[name] = StateHooks(get: get, set: set, shared: a["shared"]?.boolValue ?? true)
+            return .null
 
         case "panel.set":
             guard let cid = a["id"]?.stringValue, let existing = ctx.host.registry.item(cid),
@@ -310,6 +345,49 @@ final class ScriptRuntime {
             ctx.host.events.emit("plugin.log", ["id": .string(id), "text": .string(a["text"]?.stringValue ?? "")])
             return .null
 
+        case "notify.show":
+            try need(.notifications)
+            let title = String((a["title"]?.stringValue ?? "").prefix(120))
+            let body = String((a["body"]?.stringValue ?? "").prefix(300))
+            guard !title.isEmpty || !body.isEmpty else { throw ScriptError(message: "a notification needs a title or a body") }
+            // A plugin that went wrong must not bury the user in banners.
+            let now = Date()
+            noticeTimes = noticeTimes.filter { now.timeIntervalSince($0) < 60 }
+            guard noticeTimes.count < 5 else { throw ScriptError(message: "too many notifications (5 a minute at most)") }
+            noticeTimes.append(now)
+            ctx.host.services?.notify(PluginNotice(pluginID: id, pluginName: ctx.manifest.name, title: title, body: body,
+                                                   tag: a["tag"]?.stringValue.map { String($0.prefix(60)) },
+                                                   handler: a["onClick"]?.stringValue, stamp: stamp))
+            return .null
+
+        case "ai.info":
+            try need(.ai)
+            return ctx.host.ai.info()
+
+        case "ai.forget":
+            try need(.ai)
+            if let talk = a["talk"]?.stringValue { ctx.host.ai.forget(id, talk: talk) }
+            return .null
+
+        case "plugins.list":
+            try need(.plugins)
+            return ctx.host.others()
+
+        case "plugins.set":
+            try need(.plugins)
+            try ctx.host.writeState(of: a["id"]?.stringValue ?? "", name: a["name"]?.stringValue ?? "state", value: a["value"] ?? .null)
+            return .null
+
+        case "plugins.run":
+            try need(.plugins)
+            try ctx.host.runCommand(of: a["id"]?.stringValue ?? "", title: a["command"]?.stringValue ?? "")
+            return .null
+
+        case "plugins.open":
+            try need(.plugins)
+            if !starting { try ctx.host.openPage(of: a["id"]?.stringValue ?? "") }
+            return .null
+
         case "timer.set":
             guard let handler = a["handler"]?.stringValue else { return .null }
             guard timers.count < 50 else { throw ScriptError(message: "too many timers") }
@@ -349,6 +427,34 @@ final class ScriptRuntime {
             // Redirects are followed only to other sites the plugin listed, over https.
             return try await ctx.host.fetcher.fetch(url: url, method: a["method"]?.stringValue ?? "GET",
                                                     headers: headers, body: a["body"]?.stringValue, allowedHosts: listed)
+
+        case "ai.send":
+            try need(.ai)
+            guard let handler = a["onText"]?.stringValue else { return try await ctx.host.ai.send(plugin: ctx.manifest.id, a) }
+            var seen = 0
+            return try await ctx.host.ai.send(plugin: ctx.manifest.id, a) { [weak self] text in
+                // The answer so far. A piece that arrives out of turn is shorter than what was shown, and is skipped.
+                guard let self, self.alive, text.count > seen else { return }
+                seen = text.count
+                self.invoke(handler, [.string(text)])
+            }
+
+        case "plugins.get":
+            try need(.plugins)
+            return try await ctx.host.readState(of: a["id"]?.stringValue ?? "", name: a["name"]?.stringValue ?? "state")
+
+        case "plugins.patch":
+            try need(.plugins)
+            let other = a["id"]?.stringValue ?? "", name = a["name"]?.stringValue ?? "state"
+            let now = try await ctx.host.readState(of: other, name: name)
+            let next = try JSONPatch.apply(a["patch"] ?? .array([]), to: now)
+            try ctx.host.writeState(of: other, name: name, value: next)
+            return next
+
+        case "plugins.call":
+            try need(.plugins)
+            return .string(try await ctx.host.callTool(of: a["id"]?.stringValue ?? "", name: a["tool"]?.stringValue ?? "",
+                                                       input: a["input"] ?? .object([:]), by: ctx.manifest.name))
 
         default:
             throw ScriptError(message: "kea has no \"\(method)\"")
@@ -401,6 +507,26 @@ final class ScriptRuntime {
       }
       function message(e) { return String((e && e.message) || e); }
 
+      // Views given as functions are drawn again when a state changes: once, after the code that changed it is done.
+      const liveViews = new Set();
+      let dirty = false, flushing = false, depth = 0, flushTimer = false;
+      function flush() {
+        if (!dirty || flushing) return;
+        flushing = true; dirty = false;
+        try { liveViews.forEach(function (draw) { draw(); }); } finally { flushing = false; }
+      }
+      function markDirty() {
+        dirty = true;
+        if (depth === 0 && !flushTimer) {
+          flushTimer = true;
+          globalThis.setTimeout(function () { flushTimer = false; flush(); }, 0);
+        }
+      }
+      function entered(fn, args) {
+        depth++;
+        try { return fn.apply(null, args); } finally { depth--; if (depth === 0) flush(); }
+      }
+
       globalThis.__settle = function (id, error, json) {
         const p = pending.get(id);
         if (!p) return;
@@ -409,44 +535,71 @@ final class ScriptRuntime {
       };
       globalThis.__invoke = function (id, json) {
         const fn = handlers.get(id);
-        if (fn) fn.apply(null, JSON.parse(json));
+        if (fn) entered(fn, JSON.parse(json));
       };
       globalThis.__invokeAsync = function (id, json, pid) {
         const fn = handlers.get(id);
         if (!fn) { hostSettled(pid, 'the handler is gone', 'null'); return; }
         let result;
-        try { result = fn.apply(null, JSON.parse(json)); } catch (e) { hostSettled(pid, message(e), 'null'); return; }
+        try { result = entered(fn, JSON.parse(json)); } catch (e) { hostSettled(pid, message(e), 'null'); return; }
         Promise.resolve(result).then(
-          function (v) { hostSettled(pid, '', JSON.stringify(v === undefined ? null : v)); },
+          function (v) { flush(); hostSettled(pid, '', JSON.stringify(v === undefined ? null : v)); },
           function (e) { hostSettled(pid, message(e) || 'failed', 'null'); });
       };
 
-      // Functions inside a view (onTap, onChange, onSubmit) become handler ids the app can call back.
+      // Functions anywhere inside a view (onTap, onChange, a card's menu) become handler ids the app can call back.
+      function encodeValue(v, bucket) {
+        if (typeof v === 'function') { const id = keep(v); bucket.push(id); return id; }
+        if (Array.isArray(v)) return v.map(function (x) { return encodeValue(x, bucket); });
+        if (v && typeof v === 'object') {
+          // A part kept inside a property (a card's own face) is a part like any other.
+          if (typeof v.type === 'string' && v.children !== undefined) return encode(v, bucket);
+          const out = {};
+          for (const key of Object.keys(v)) { const e = encodeValue(v[key], bucket); if (e !== undefined) out[key] = e; }
+          return out;
+        }
+        return v;
+      }
+      function flat(list, out) {
+        for (const item of list) { if (Array.isArray(item)) flat(item, out); else out.push(item); }
+        return out;
+      }
       function encode(node, bucket) {
-        if (typeof node === 'string') return { type: 'text', text: node };
+        if (typeof node === 'string' || typeof node === 'number') return { type: 'text', text: String(node) };
         if (!node || typeof node !== 'object') return null;
         const out = {};
         for (const key of Object.keys(node)) {
           const v = node[key];
-          if (typeof v === 'function') { const id = keep(v); bucket.push(id); out[key] = id; }
-          else if (key === 'children') out.children = (Array.isArray(v) ? v : [v]).map(function (c) { return encode(c, bucket); }).filter(Boolean);
-          else out[key] = v;
+          // Children may be one part, a list, lists in lists, and may hold nothing (false, null) for parts left out.
+          if (key === 'children') out.children = flat(Array.isArray(v) ? v : [v], []).map(function (c) { return encode(c, bucket); }).filter(Boolean);
+          else { const e = encodeValue(v, bucket); if (e !== undefined) out[key] = e; }
         }
         return out;
       }
       function panel(slot, spec) {
         let bucket = [];
-        const view = encode(typeof spec.view === 'function' ? spec.view() : spec.view, bucket);
-        const id = call('panel.add', { slot: slot, id: spec.id, title: spec.title, symbol: spec.symbol, edge: spec.edge, size: spec.size, order: spec.order, view: view });
+        const render = typeof spec.view === 'function' ? spec.view : null;
+        const view = encode(render ? render() : spec.view, bucket);
+        const id = call('panel.add', { slot: slot, id: spec.id, title: spec.title, symbol: spec.symbol, edge: spec.edge, size: spec.size,
+                                       order: spec.order, view: view, onClose: typeof spec.onClose === 'function' ? keep(spec.onClose) : undefined });
+        function set(next) {
+          const fresh = [];
+          call('panel.set', { id: id, view: encode(typeof next === 'function' ? next() : next, fresh) });
+          for (const old of bucket) handlers.delete(old);
+          bucket = fresh;
+        }
+        const draw = render ? function () { set(render()); } : null;
+        if (draw) liveViews.add(draw);
         return {
           id: id,
-          set: function (next) {
-            const fresh = [];
-            call('panel.set', { id: id, view: encode(next, fresh) });
+          set: set,
+          refresh: function () { if (draw) draw(); },
+          remove: function () {
+            if (draw) liveViews.delete(draw);
+            call('contrib.remove', { id: id });
             for (const old of bucket) handlers.delete(old);
-            bucket = fresh;
-          },
-          remove: function () { call('contrib.remove', { id: id }); for (const old of bucket) handlers.delete(old); bucket = []; }
+            bucket = [];
+          }
         };
       }
       function removable(id) { return { id: id, remove: function () { call('contrib.remove', { id: id }); } }; }
@@ -457,6 +610,139 @@ final class ScriptRuntime {
           return out;
         };
       }
+      function plain(v) { return v !== null && typeof v === 'object' && !Array.isArray(v); }
+
+      const ui = {
+        toast: function (text) { call('ui.toast', { text: String(text) }); },
+        vstack: part('vstack'), hstack: part('hstack'), list: part('list'), section: part('section'),
+        scroll: part('scroll'), grid: part('grid'), card: part('card'), header: part('header'), disclosure: part('disclosure'),
+        text: function (text, props) { return Object.assign({ type: 'text', text: String(text) }, props || {}); },
+        label: function (text, symbol, props) { return Object.assign({ type: 'label', text: String(text), symbol: symbol }, props || {}); },
+        button: function (title, onTap, props) { return Object.assign({ type: 'button', title: String(title), onTap: onTap }, props || {}); },
+        row: part('row'), field: part('field'), toggle: part('toggle'),
+        textarea: part('textarea'), checkbox: part('checkbox'), picker: part('picker'), segmented: part('segmented'),
+        slider: part('slider'), stepper: part('stepper'), date: part('date'), menu: part('menu'),
+        image: part('image'), stat: part('stat'), empty: part('empty'), chart: part('chart'), table: part('table'),
+        tag: function (text, props) { return Object.assign({ type: 'tag', text: String(text) }, props || {}); },
+        board: part('board'), sortable: part('sortable'), chat: part('chat'),
+        symbol: function (name, props) { return Object.assign({ type: 'symbol', name: name }, props || {}); },
+        progress: function (value, props) { return Object.assign({ type: 'progress', value: value }, props || {}); },
+        divider: function () { return { type: 'divider' }; },
+        spacer: function () { return { type: 'spacer' }; }
+      };
+      const sheets = {
+        open: function (spec) {
+          let sheet = null;
+          sheet = panel('sheet', Object.assign({}, spec, {
+            onClose: function () { if (sheet) sheet.remove(); if (typeof spec.onClose === 'function') spec.onClose(); }
+          }));
+          return { id: sheet.id, set: sheet.set, refresh: sheet.refresh, close: sheet.remove };
+        }
+      };
+      // A yes-or-no question over the window. Resolves true only when the user picks the main button.
+      ui.confirm = function (spec) {
+        spec = typeof spec === 'string' ? { title: spec } : (spec || {});
+        return new Promise(function (resolve) {
+          let sheet = null, answered = false;
+          function answer(yes) { if (answered) return; answered = true; if (sheet) sheet.close(); resolve(yes); }
+          sheet = sheets.open({
+            title: spec.title || 'Are you sure?', size: 380, onClose: function () { answer(false); },
+            view: ui.vstack({ spacing: 14 }, [
+              spec.message ? ui.text(spec.message, { color: 'secondary' }) : null,
+              ui.hstack({}, [ui.spacer(),
+                ui.button(spec.cancel || 'Cancel', function () { answer(false); }),
+                ui.button(spec.confirm || 'OK', function () { answer(true); }, { style: spec.destructive ? 'destructive' : 'main' })])
+            ])
+          });
+        });
+      };
+
+      // The model Kea's Assistant uses. The request leaves from Kea: the script never holds the key.
+      let nextTalk = 1;
+      function askModel(payload, onText) {
+        const id = typeof onText === 'function' ? keep(onText) : undefined;
+        function done() { if (id) handlers.delete(id); }
+        return callAsync('ai.send', Object.assign({}, payload, { onText: id }))
+          .then(function (r) { done(); return r; }, function (e) { done(); throw e; });
+      }
+      const ai = {
+        info: function () { return call('ai.info'); },
+        // One question, one answer. `input` is the question, or { system, prompt, messages, maxTokens, effort, onText }.
+        ask: function (input, options) {
+          const o = Object.assign({}, typeof input === 'string' ? { prompt: input } : (input || {}), options || {});
+          return askModel({ system: o.system, text: o.prompt, messages: o.messages, maxTokens: o.maxTokens, effort: o.effort }, o.onText)
+            .then(function (r) { return r.text; });
+        },
+        // An agent of the plugin's own: it remembers the talk and uses the tools given, each { name, description, input, run }.
+        // `tools` may be a function, and `plugins: true` adds the tools of the other plugins: both are read again
+        // at every send, so a plugin that started later, or was added since, is there too.
+        agent: function (spec) {
+          spec = spec || {};
+          const talk = 'talk' + (nextTalk++);
+          let busy = false;
+          function toolsNow() {
+            let own = typeof spec.tools === 'function' ? spec.tools() : spec.tools;
+            own = Array.isArray(own) ? own.slice() : [];
+            if (spec.plugins) {
+              for (const t of plugins.tools()) { if (!own.some(function (o) { return o.name === t.name; })) own.push(t); }
+            }
+            return own;
+          }
+          function runTool(c, tools) {
+            const tool = tools.find(function (t) { return t.name === c.name; });
+            if (!tool || typeof tool.run !== 'function') return Promise.resolve({ id: c.id, error: 'There is no tool called ' + c.name });
+            if (typeof spec.onTool === 'function') { try { spec.onTool({ name: c.name, input: c.input }); } catch (e) {} }
+            return Promise.resolve().then(function () { return tool.run(c.input || {}); }).then(
+              function (out) { return { id: c.id, output: typeof out === 'string' ? out : JSON.stringify(out === undefined ? 'Done.' : out) }; },
+              function (e) { return { id: c.id, error: message(e) || 'The tool failed.' }; });
+          }
+          function step(payload, left, tools) {
+            const wire = tools.map(function (t) { return { name: t.name, description: t.description, input: t.input }; });
+            return askModel(Object.assign({ talk: talk, system: spec.system, tools: wire, maxTokens: spec.maxTokens, effort: spec.effort }, payload), spec.onText)
+              .then(function (r) {
+                if (!r.calls || !r.calls.length || left <= 0) return r.text;
+                return Promise.all(r.calls.map(function (c) { return runTool(c, tools); }))
+                  .then(function (results) { return step({ results: results }, left - 1, tools); });
+              });
+          }
+          const agent = {
+            send: function (text) {
+              if (busy) return Promise.reject(new Error('the agent is still answering'));
+              let tools;
+              try { tools = toolsNow(); } catch (e) { return Promise.reject(e); }
+              busy = true; markDirty();
+              return step({ text: String(text) }, spec.maxSteps || 12, tools).then(
+                function (t) { busy = false; markDirty(); return t; },
+                function (e) { busy = false; markDirty(); throw e; });
+            },
+            reset: function () { call('ai.forget', { talk: talk }); }
+          };
+          Object.defineProperty(agent, 'busy', { get: function () { return busy; } });
+          return agent;
+        }
+      };
+      // The other plugins the user added: what they keep, their commands, their tools.
+      const plugins = {
+        list: function () { return call('plugins.list'); },
+        get: function (id, name) { return callAsync('plugins.get', { id: id, name: name }); },
+        set: function (id, value, name) { call('plugins.set', { id: id, value: value, name: name }); },
+        patch: function (id, patch, name) { return callAsync('plugins.patch', { id: id, patch: patch, name: name }); },
+        run: function (id, command) { call('plugins.run', { id: id, command: command }); },
+        call: function (id, tool, input) { return callAsync('plugins.call', { id: id, tool: tool, input: input || {} }); },
+        open: function (id) { call('plugins.open', { id: id }); },
+        // Every tool the other plugins offer, ready to hand to kea.ai.agent({ tools }).
+        tools: function () {
+          const own = kea.plugin && kea.plugin.id, out = [];
+          for (const p of call('plugins.list')) {
+            if (p.id === own || !p.on) continue;
+            for (const t of p.tools) {
+              out.push({ name: t.name, description: '[' + p.name + '] ' + (t.description || ''), input: t.input,
+                         run: function (input) { return callAsync('plugins.call', { id: p.id, tool: t.name, input: input || {} }); } });
+            }
+          }
+          return out;
+        }
+      };
 
       const kea = {
         plugin: call('plugin.info'),
@@ -482,9 +768,48 @@ final class ScriptRuntime {
         },
         sidebar: { addSection: function (spec) { return panel('sidebarSection', spec); } },
         panels: { add: function (spec) { return panel('sidePanel', spec); } },
+        pages: {
+          add: function (spec) {
+            const page = panel('page', spec);
+            page.open = function () { call('page.open', { id: page.id }); };
+            return page;
+          }
+        },
+        sheets: sheets,
         layers: { add: function (spec) { return panel('pageLayer', spec); } },
         bars: { add: function (spec) { return panel('topBar', spec); } },
         startPage: { set: function (spec) { return panel('startPage', spec); } },
+        // Something the plugin keeps. Views given as functions redraw when it changes; with save it comes back
+        // next time; agents can read and change it unless shared is false.
+        state: function (initial, options) {
+          options = options || {};
+          const name = options.name || 'state';
+          let value = initial === undefined ? {} : initial;
+          const watchers = [];
+          if (options.save) {
+            const saved = call('storage.get', { key: 'state:' + name });
+            if (saved !== null && saved !== undefined) value = plain(value) && plain(saved) ? Object.assign({}, value, saved) : saved;
+          }
+          function changed() {
+            if (options.save) call('storage.set', { key: 'state:' + name, value: value });
+            markDirty();
+            for (const fn of watchers.slice()) fn(value);
+          }
+          const api = {
+            get: function () { return value; },
+            set: function (next) { value = next; changed(); },
+            update: function (fn) {
+              const draft = JSON.parse(JSON.stringify(value));
+              const out = fn(draft);
+              value = out === undefined ? draft : out;
+              changed();
+            },
+            watch: function (fn) { watchers.push(fn); }
+          };
+          call('state.add', { name: name, shared: options.shared !== false,
+                              get: keep(function () { return value; }), set: keep(function (next) { api.set(next); }) });
+          return api;
+        },
         page: {
           info: function () { return call('page.info'); },
           text: function () { return callAsync('page.text'); },
@@ -505,25 +830,26 @@ final class ScriptRuntime {
         agents: {
           addTool: function (spec) { return removable(call('tool.add', Object.assign({}, spec, { run: keep(spec.run) }))); }
         },
-        ui: {
-          toast: function (text) { call('ui.toast', { text: String(text) }); },
-          vstack: part('vstack'), hstack: part('hstack'), list: part('list'), section: part('section'),
-          text: function (text, props) { return Object.assign({ type: 'text', text: String(text) }, props || {}); },
-          label: function (text, symbol, props) { return Object.assign({ type: 'label', text: String(text), symbol: symbol }, props || {}); },
-          button: function (title, onTap, props) { return Object.assign({ type: 'button', title: String(title), onTap: onTap }, props || {}); },
-          row: part('row'), field: part('field'), toggle: part('toggle'),
-          symbol: function (name, props) { return Object.assign({ type: 'symbol', name: name }, props || {}); },
-          progress: function (value) { return { type: 'progress', value: value }; },
-          divider: function () { return { type: 'divider' }; },
-          spacer: function () { return { type: 'spacer' }; }
+        ai: ai,
+        plugins: plugins,
+        // A notification on the Mac. `spec` is the words, or { title, body, tag, onClick }.
+        notify: function (spec) {
+          spec = typeof spec === 'string' ? { title: spec } : (spec || {});
+          call('notify.show', { title: spec.title, body: spec.body, tag: spec.tag,
+                                onClick: typeof spec.onClick === 'function' ? keep(spec.onClick) : undefined });
         },
+        ui: ui,
         on: function (name, fn) { call('events.on', { name: name, handler: keep(fn) }); },
         log: function () { call('log', { text: Array.prototype.map.call(arguments, function (a) { return typeof a === 'string' ? a : JSON.stringify(a); }).join(' ') }); }
       };
       Object.freeze(kea.ui);
       globalThis.kea = Object.freeze(kea);
       globalThis.console = Object.freeze({ log: kea.log, info: kea.log, warn: kea.log, error: kea.log });
-      globalThis.setTimeout = function (fn, ms) { return call('timer.set', { handler: keep(fn), ms: ms || 0, repeat: false }); };
+      // A timer that fires once lets go of its function afterwards.
+      globalThis.setTimeout = function (fn, ms) {
+        const id = keep(function () { handlers.delete(id); fn(); });
+        return call('timer.set', { handler: id, ms: ms || 0, repeat: false });
+      };
       globalThis.setInterval = function (fn, ms) { return call('timer.set', { handler: keep(fn), ms: ms || 0, repeat: true }); };
       globalThis.clearTimeout = globalThis.clearInterval = function (id) { call('timer.clear', { id: id }); };
     })();

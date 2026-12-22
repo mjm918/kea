@@ -379,7 +379,7 @@ enum BrowserTools {
 enum MakerTools {
     private static var app: AppModel { AppModel.shared }
 
-    static func all() -> [ToolSpec] { [guide, pluginList, pluginInstall, lookInstall, commandList, commandRun] }
+    static func all() -> [ToolSpec] { [guide, pluginList, pluginInstall, pluginRemove, lookInstall, commandList, commandRun, stateGet, statePatch] }
 
     private static func origin(_ caller: ToolCaller) -> PluginOrigin {
         switch caller {
@@ -401,6 +401,8 @@ enum MakerTools {
     ) { _, _ in
         let lines = app.host.records.map { record in
             "\(record.id)  \(record.manifest.name)  [\(record.manifest.kind)]  \(record.enabled ? "on" : "off")\(record.trial ? ", on trial" : "")  \(record.origin.plainWords)"
+                // What its script last tripped over, so whoever made it can fix it.
+                + (record.error.map { "  last problem: \($0.prefix(300))" } ?? "")
         }
         return ToolOutput(lines.joined(separator: "\n") + "\nLook in use: \(app.theme.look.id)")
     }
@@ -438,11 +440,50 @@ enum MakerTools {
         if runsInPages { app.setPageAccess(manifest, allow: true) }
         do {
             try app.store.install(manifest: manifest, files: files, origin: origin(caller), trial: true)
-            return ToolOutput("\(manifest.name) is live, on trial. The user has been shown Keep and Undo.")
+            // What it made is put in front of the user at once: its page in a tab, or its panel beside the page.
+            var shown = ""
+            if let page = app.host.registry.panels(.page).first(where: { $0.0.pluginID == manifest.id }) {
+                app.openPluginPage(page.0.id)
+                shown = " Its page \"\(page.1.title)\" is open in a tab."
+            } else if let panel = app.host.registry.panels(.sidePanel).first(where: { $0.0.pluginID == manifest.id }) {
+                app.browser.showPanel(panel.0.id)
+                shown = " Its panel \"\(panel.1.title)\" is open beside the page."
+            }
+            if app.settings.pluginRail { shown += " Its icon is on the plugin rail at the right edge of the window." }
+            let states = app.host.sharedStates(of: manifest.id)
+            if !states.isEmpty { shown += " You can read and change what it keeps with plugin_state_get and plugin_state_patch." }
+            return ToolOutput("\(manifest.name) is live, on trial. The user has been shown Keep and Undo." + shown)
         } catch {
             if runsInPages { app.setPageAccess(manifest, allow: nil) }
             return .error("The plugin was not added: \(error.localizedDescription)")
         }
+    }
+
+    static let pluginRemove = ToolSpec(
+        name: "plugin_remove",
+        description: "Delete a plugin or a look the user added, by its id from plugin_list. The user is asked first. What is built into Kea cannot be deleted.",
+        inputSchema: ToolSpec.schema([
+            "id": ["type": "string", "description": "The plugin's id, for example \"user.kanban\"."],
+        ], required: ["id"])
+    ) { input, caller in
+        guard let id = input["id"]?.stringValue, let record = app.host.record(id) else {
+            return .error("There is no plugin with that id. plugin_list shows the ids.")
+        }
+        let name = record.manifest.name
+        guard record.origin != .builtin else {
+            return .error("\(name) is part of Kea and cannot be deleted. The user can switch it off in Settings › Plugins.")
+        }
+        let kind = record.manifest.kind == "look" ? "look" : "plugin"
+        // Deleting is the user's call: they see which one, and how to get it back.
+        guard await app.agents.ask(who: caller.displayName, title: "Delete the \(kind) “\(name)”",
+                                   reason: app.store.canBringBack(id)
+                                       ? "It goes away from Kea, with its page and its icon. You can bring it back under History in Settings › Plugins."
+                                       : "It is still on trial, so it goes away for good, with its page and its icon.",
+                                   allowLabel: "Delete") else {
+            return .error("The user said no to deleting \(name).")
+        }
+        app.removePlugin(id, by: origin(caller))
+        return ToolOutput("\(name) is deleted.")
     }
 
     static let lookInstall = ToolSpec(
@@ -461,6 +502,50 @@ enum MakerTools {
             return ToolOutput("The look \"\(look.name)\" is showing now, on trial. The user has been shown Keep and Undo.")
         } catch {
             return .error("The look was not added: \(error.localizedDescription)")
+        }
+    }
+
+    static let stateGet = ToolSpec(
+        name: "plugin_state_get",
+        description: "Read what a plugin keeps and shows (its shared state), as JSON: for example the columns and cards of a board. Without a name it reads the state called \"state\".",
+        inputSchema: ToolSpec.schema([
+            "plugin": ["type": "string", "description": "The plugin's id, from plugin_list."],
+            "name": ["type": "string", "description": "Which state, when the plugin keeps more than one."],
+        ], required: ["plugin"])
+    ) { input, _ in
+        guard let plugin = input["plugin"]?.stringValue else { return .error("Give the plugin's id.") }
+        let names = app.host.sharedStates(of: plugin)
+        let name = input["name"]?.stringValue ?? (names.contains("state") ? "state" : names.first ?? "state")
+        do {
+            let value = try await app.host.readState(pluginID: plugin, name: name)
+            let text = value.serialized()
+            let more = names.count > 1 ? "\nIt keeps: " + names.joined(separator: ", ") + "." : ""
+            return ToolOutput((text.count > 60_000 ? String(text.prefix(60_000)) + "\n… cut short" : text) + more)
+        } catch {
+            return .error(error.localizedDescription)
+        }
+    }
+
+    static let statePatch = ToolSpec(
+        name: "plugin_state_patch",
+        description: "Change what a plugin keeps and shows, with a JSON Patch (RFC 6902): a list of steps like {\"op\":\"add\",\"path\":\"/columns/0/cards/-\",\"value\":{…}}, {\"op\":\"replace\",…}, {\"op\":\"remove\",…}, {\"op\":\"move\",\"from\":…,\"path\":…}. The plugin's screens redraw at once. Read the state first with plugin_state_get.",
+        inputSchema: ToolSpec.schema([
+            "plugin": ["type": "string", "description": "The plugin's id, from plugin_list."],
+            "name": ["type": "string", "description": "Which state, when the plugin keeps more than one."],
+            "patch": ["type": "array", "description": "The JSON Patch steps, done in order. If one fails, nothing changes.", "items": ["type": "object"]],
+        ], required: ["plugin", "patch"])
+    ) { input, _ in
+        guard let plugin = input["plugin"]?.stringValue, let patch = input["patch"] else { return .error("Give the plugin's id and the patch.") }
+        let names = app.host.sharedStates(of: plugin)
+        let name = input["name"]?.stringValue ?? (names.contains("state") ? "state" : names.first ?? "state")
+        do {
+            let before = try await app.host.readState(pluginID: plugin, name: name)
+            let after = try JSONPatch.apply(patch, to: before)
+            guard after != before else { return ToolOutput("Nothing changed: the state was already like that.") }
+            try app.host.writeState(pluginID: plugin, name: name, value: after)
+            return ToolOutput("Changed. The plugin shows the new state now.")
+        } catch {
+            return .error(error.localizedDescription)
         }
     }
 

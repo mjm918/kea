@@ -12,6 +12,8 @@ struct PDFEditorView: View {
         VStack(spacing: 0) {
             PDFTitleBar(model: model)
             Rectangle().fill(theme.line).frame(height: 1)
+            // A PDF that came with a mail can go back to its sender, filled in and signed.
+            MailPDFStrip(model: model)
             if !model.locked {
                 PDFToolBar(model: model)
                 Rectangle().fill(theme.line).frame(height: 1)

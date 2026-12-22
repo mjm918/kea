@@ -251,15 +251,25 @@ struct CommandBar: View {
         }
 
         // Ask about the page: what you typed, or a few ideas when the field is empty.
-        if canAsk, browser.tab?.url != nil {
-            let ideas = text.isEmpty ? ["Sum up this page", "What are the key numbers here?", "Find the contact details on this site"]
+        let inMail = MailAssist.on
+        if canAsk, inMail || browser.tab?.url != nil {
+            let ideas = text.isEmpty ? (inMail ? MailAssist.ideas : ["Sum up this page", "What are the key numbers here?", "Find the contact details on this site"])
                                      : (text.contains(" ") ? [text] : [])
             for (i, idea) in ideas.enumerated() {
-                rows.append(Row(id: "ask-\(i)", group: "Ask about this page", symbol: "sparkle", title: idea, ask: idea) {
+                rows.append(Row(id: "ask-\(i)", group: inMail ? "Ask about your mail" : "Ask about this page", symbol: "sparkle", title: idea, ask: idea) {
                     browser.showPanel(Builtins.assistantPanel)
                     app.assistant.send(idea)
                 })
             }
+        }
+
+        // A question typed anywhere can be asked of your mail: Mail opens with the answer.
+        if !inMail, MailModel.shared.enabled, !MailModel.shared.accounts.isEmpty, MailSmart.isQuestion(text) {
+            rows.append(Row(id: "ask-mail", group: "Ask your mail", symbol: "envelope.fill", title: text) {
+                browser.showMail()
+                MailModel.shared.composer = nil
+                MailSmart.askMail(text)
+            })
         }
 
         // Tabs on every desk. With nothing typed, the ones you used last.
@@ -305,6 +315,16 @@ struct CommandBar: View {
                 let from = item.pluginID.hasPrefix("kea.") ? nil : app.host.record(item.pluginID).map { "\($0.manifest.name) plugin" }
                 rows.append(Row(id: item.id, group: "Commands", symbol: command.symbol ?? "command", title: command.title,
                                 meta: command.shortcut.map(Shortcut.display) ?? from, run: command.run))
+            }
+        }
+        // Pages that plugins added open in a tab. A plugin that added a command of the same name already has its row.
+        let named = Set(app.host.registry.commands().map { $0.1.title.lowercased() })
+        for (item, spec) in app.host.registry.panels(.page) {
+            let title = "Open \(spec.title)"
+            if !named.contains(title.lowercased()), needle.isEmpty || title.lowercased().contains(needle) {
+                let from = app.host.record(item.pluginID).map { "\($0.manifest.name) plugin" }
+                rows.append(Row(id: "page-" + item.id, group: "Commands", symbol: spec.symbol ?? "puzzlepiece.extension", title: title,
+                                meta: from == "\(spec.title) plugin" ? "Plugin" : from) { app.openPluginPage(item.id) })
             }
         }
         // Side panels that plugins added can be opened from here.

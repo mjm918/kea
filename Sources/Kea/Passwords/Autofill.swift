@@ -11,6 +11,23 @@ enum Autofill {
     private static var askedToUnlock: [String: String] = [:]
     /// What the last offer would do, by entry, for test runs.
     static var lastOfferRuns: [() -> Void] = []
+    /// The last box that asked for a code. A code that comes by mail a moment later is offered there.
+    private static var codeAsk: (tab: String, url: String, point: CGPoint, at: Date)?
+
+    /// A sign-in code just came by mail from this sender's site.
+    static func codeArrived(from domain: String) {
+        guard let ask = codeAsk, Date().timeIntervalSince(ask.at) < 10 * 60 else { return }
+        let browser = AppModel.shared.browser
+        guard !browser.inMail, let tab = browser.tab, tab.id == ask.tab, let url = tab.webView.url, url.absoluteString == ask.url,
+              let host = url.host, PublicSuffix.sameSite(domain, host) else { return }
+        // The menu opens by itself only while you are still in the page's code box. Anywhere else it would
+        // get in the way of what you are typing, so a short note says the code is ready.
+        if tab.pageFocused, browser.window?.isKeyWindow == true || ProcessInfo.processInfo.environment["KEA_UI_TEST"] == "1" {
+            offer(in: tab, at: ask.point, kind: "otp")
+        } else {
+            AppModel.shared.toast("The sign-in code for \(PublicSuffix.registrableDomain(of: host)) came by mail. Click the code box to fill it in.")
+        }
+    }
 
     static func isLocal(_ host: String) -> Bool { host == "localhost" || host == "127.0.0.1" || host.hasSuffix(".localhost") }
 
@@ -30,6 +47,19 @@ enum Autofill {
                 guard let tab else { return }
                 Task { await fill(tab, mode: "new", ["password": made], site: host) }
             }))
+        }
+        // A code that came by mail in the last few minutes, from this same site. It needs no vault.
+        if kind == "otp" {
+            codeAsk = (tab.id, url.absoluteString, point, Date())
+            for row in MailBrowserTies.codes(for: host) {
+                entries.append((MailBrowserTies.codeTitle(row), "envelope.fill", { [weak tab] in
+                    guard let tab else { return }
+                    Task {
+                        await fill(tab, mode: "code", ["code": row.code], site: host)
+                        MailBrowserTies.used(row)
+                    }
+                }))
+            }
         }
         switch vault.state {
         case .none:

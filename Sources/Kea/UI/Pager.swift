@@ -10,6 +10,8 @@ struct Pager<Page: Identifiable, Content: View>: View {
     var spring: Animation = .spring(response: 0.32, dampingFraction: 0.86)
     /// A pager that lies over or inside another has the higher level: a swipe on it is its own.
     var level = 0
+    /// Off while something else covers the pages: no swipe moves them then.
+    var awake = true
     @ViewBuilder var content: (Page) -> Content
 
     /// How far the fingers have pulled the pages sideways.
@@ -62,6 +64,7 @@ struct Pager<Page: Identifiable, Content: View>: View {
 
     private func connect(index: Int, width: CGFloat) {
         watcher.level = level
+        watcher.asleep = !awake
         watcher.moved = { step in
             let pastEnd = (index == 0 && pull + step > 0) || (index == pages.count - 1 && pull + step < 0)
             pull += pastEnd ? step * 0.25 : step
@@ -99,6 +102,8 @@ final class SwipeWatcher {
 
     /// Where two watchers cover the same spot, the one with the higher level takes the swipe.
     var level = 0
+    /// Its pages are covered: it takes no swipe, and stands in no other watcher's way.
+    var asleep = false
     /// A view that lies under the watched part. When set, the part's place is read from it at the moment of each
     /// swipe, so it is right after the part has scrolled, and only what shows of it counts.
     weak var marker: NSView?
@@ -151,7 +156,7 @@ final class SwipeWatcher {
 
     /// This point (in the window, from the top left) is on this watcher, and on no watcher above it.
     func owns(_ point: CGPoint) -> Bool {
-        area.contains(point) && !Self.live.contains { $0 !== self && $0.level > level && $0.area.contains(point) }
+        !asleep && area.contains(point) && !Self.live.contains { $0 !== self && !$0.asleep && $0.level > level && $0.area.contains(point) }
     }
 
     private func inside(_ event: NSEvent) -> Bool {

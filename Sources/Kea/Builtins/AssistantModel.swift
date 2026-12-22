@@ -13,12 +13,15 @@ final class AssistantModel {
     var focusRequest = 0
     /// Goes with the next message, after what the user typed: what Circle to Ask found.
     var note: String?
+    /// What the Assistant was last told about a press in parts it drew. For checking a test build.
+    @ObservationIgnored var lastPartReport: String?
 
     private var app: AppModel { AppModel.shared }
 
     init() {
         run = AgentRun(client: ClaudeClient(config: ClaudeConfig()), tools: { [] }, system: { "" })
-        run.tools = { AppModel.shared.host.registry.tools() }
+        // Drawing in the chat is the Assistant's alone: agents outside Kea have no chat here.
+        run.tools = { AppModel.shared.host.registry.tools() + [ChatParts.tool] }
         run.system = { [weak self] in self?.systemPrompt() ?? "" }
         run.context = { [weak self] in self?.context() ?? "" }
         run.describe = { name, input in AssistantModel.describe(name, input) }
@@ -30,6 +33,12 @@ final class AssistantModel {
         let images = attachments
         let message = typed.isEmpty && !images.isEmpty ? "Take a look at this." : text
         var hidden = note
+        // With Mail on screen, questions are about your mail, and Mail's own rules say who may read it.
+        if images.isEmpty, MailAssist.takes(message, hasKey: !key.isEmpty) {
+            note = nil
+            MailAssist.send(message, run: run)
+            return
+        }
         if app.onDevice.shouldAnswer(message, images: !images.isEmpty, hasKey: !key.isEmpty) {
             attachments = []
             note = nil
@@ -56,6 +65,8 @@ final class AssistantModel {
         watch()
     }
 
+    func watchRun() { watch() }
+
     /// Tells the gate when the run ends, so the take-over bar can go away.
     private func watch() {
         Task { [weak self] in
@@ -67,6 +78,7 @@ final class AssistantModel {
     func newChat() {
         run.reset()
         app.onDevice.forget()
+        MailAssist.forget()
         app.agents.assistantEnded()
     }
 
@@ -98,8 +110,19 @@ final class AssistantModel {
         The user can take the page over at any time. After they hand it back, read the page again before you go on.
 
         Kea itself is built from plugins. When the user asks to change the browser (a new button, panel or command, \
-        a different look, moved panels), read kea_plugin_guide and then use plugin_install or look_install. What you \
-        add goes live on trial and the user chooses Keep or Undo.
+        a different look, moved panels) or asks for a tool of their own (a kanban board, a tracker, a dashboard, \
+        a to-do list), read kea_plugin_guide and then use plugin_install or look_install. What you \
+        add goes live on trial and the user chooses Keep or Undo. A tool of their own gets a page of its own with \
+        the real parts the guide lists (a board with drag and drop, tables, charts, forms), never a bare list. \
+        To change what such a plugin shows (add a card, tick a task), use plugin_state_get and plugin_state_patch. \
+        To delete a plugin or a look the user added, use plugin_remove (the user is asked first). A plugin can also \
+        send Mac notifications, hold an agent of its own that answers with the model and key set in Kea, and use \
+        the other plugins the user added: the guide says how.
+
+        You can draw in the chat with show_ui: real buttons, forms, tables, charts, cards and a board. When the user \
+        has to pick between options or give a few details, show parts they can press instead of asking in a list. \
+        When the answer is numbers, a comparison or a set of items, show a chart, a table or cards and keep the \
+        words short. For a plain answer, plain text is still best.
 
         Write to the user in plain, short sentences. Say what you did and what you found. When a task is done, \
         say so in a line or two rather than listing every step, because the steps are already shown to them.
@@ -141,7 +164,11 @@ final class AssistantModel {
         case "tab_select": return "Switch tabs"
         case "tab_close": return "Close a tab"
         case "kea_plugin_guide": return "Read how plugins work"
+        case "show_ui": return "Show it in the chat"
         case "plugin_list": return "Look at the plugins"
+        case "plugin_state_get": return "Read what a plugin shows"
+        case "plugin_state_patch": return "Change what a plugin shows"
+        case "plugin_remove": return "Delete the plugin “\(AppModel.shared.host.record(input["id"]?.stringValue ?? "")?.manifest.name ?? String((input["id"]?.stringValue ?? "").prefix(40)))”"
         case "plugin_install": return "Add the plugin “\(String((input["manifest"]?["name"]?.stringValue ?? "").prefix(40)))”"
         case "look_install": return "Show the look “\(String((input["look"]?["name"]?.stringValue ?? "").prefix(40)))”"
         case "command_list": return "Look at the commands"

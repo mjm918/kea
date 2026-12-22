@@ -105,7 +105,11 @@ struct ToolbarItemView: View {
         let ink = chrome.ink.opacity(0.86)
         switch spec.native {
         case "sidebar-toggle":
-            SidebarToggle(tint: ink, help: spec.help ?? "")
+            // With the sidebar shut, Mail's button sits right beside the sidebar's.
+            HStack(spacing: 0) {
+                SidebarToggle(tint: ink, help: spec.help ?? "")
+                MailButton(tint: ink)
+            }
         case "nav-buttons":
             let tab = browser.tab
             Button { tab?.goBack() } label: { Image(systemName: "chevron.left") }
@@ -113,7 +117,7 @@ struct ToolbarItemView: View {
             Button { tab?.goForward() } label: { Image(systemName: "chevron.right") }
                 .buttonStyle(IconButtonStyle(tint: ink, size: 26, iconSize: 13)).disabled(!(tab?.canGoForward ?? false)).help("Forward (⌘])")
         case "address":
-            if let tab = browser.tab, !tab.isStartPage { AddressButton() }
+            if let tab = browser.tab, !tab.isStartPage || tab.pluginPage != nil { AddressButton() }
         case "shield":
             ShieldButton()
         case "ghost":
@@ -202,12 +206,16 @@ struct AddressButton: View {
         let tab = browser.tab
         // A file on this Mac has no site: the bar shows the file's name.
         let file = tab?.url.flatMap { $0.isFileURL ? $0 : nil }
-        let host = file?.lastPathComponent ?? tab?.displayHost ?? ""
+        // A plugin's page has no address: the bar shows the page's name.
+        let plugin = tab?.pluginPage != nil
+        let host = plugin ? (tab?.title ?? "") : file?.lastPathComponent ?? tab?.displayHost ?? ""
         let section = file != nil ? "" : (tab?.url?.pathComponents.dropFirst().first ?? "")
         HStack(spacing: 4) {
             Button { browser.openLocation() } label: {
                 HStack(spacing: 7) {
-                    if let scheme = tab?.url?.scheme, !host.isEmpty {
+                    if plugin {
+                        Image(systemName: "puzzlepiece.extension.fill").font(.system(size: 10, weight: .semibold)).opacity(0.7)
+                    } else if let scheme = tab?.url?.scheme, !host.isEmpty {
                         Image(systemName: file != nil ? "doc.fill" : (scheme == "https" ? "lock.fill" : "exclamationmark.triangle.fill"))
                             .font(.system(size: 10, weight: .semibold))
                             .opacity(0.7)
@@ -226,11 +234,12 @@ struct AddressButton: View {
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
-            .help(tab?.url?.absoluteString ?? "Search or enter address (⌘L)")
+            .help(tab?.url?.absoluteString ?? (plugin ? "A plugin's page. Click to search or enter an address (⌘L)" : "Search or enter address (⌘L)"))
 
             // The bar's own buttons sit close together, as one group at its end.
             HStack(spacing: 0) {
                 if let tab, tab.hasVideo { SaveVideoButton(tab: tab) }
+                if let tab { MailSiteButton(tab: tab) }
                 if let tab, let url = tab.url {
                     CopyAddressButton(url: url)
                     // Only web pages can be bookmarked.
@@ -323,6 +332,7 @@ struct TabStrip: View {
                         Favicon(tab: tab)
                         TabTitle(tab: tab, vertical: false, font: theme.font(-1))
                         Spacer(minLength: 0)
+                        TabMail(tab: tab, tint: chrome.ink).opacity(selected ? 1 : 0.7)
                         TabCast(tab: tab, tint: chrome.ink).opacity(selected ? 1 : 0.7)
                         TabSound(tab: tab, tint: chrome.ink).opacity(selected ? 1 : 0.7)
                         Button { browser.close(tab) } label: { Image(systemName: "xmark") }
@@ -357,6 +367,11 @@ struct Favicon: View {
         Group {
             if let icon = tab.favicon {
                 Image(nsImage: icon).resizable().interpolation(.high)
+            } else if let page = tab.pluginPage {
+                let symbol = AppModel.shared.host.registry.panels(.page).first { $0.0.id == page }?.1.symbol
+                    ?? AppModel.shared.host.record(String(page.split(separator: "/").first ?? ""))?.manifest.symbol
+                Image(systemName: Symbol.filled(symbol.flatMap { NSImage(systemSymbolName: $0, accessibilityDescription: nil) == nil ? nil : $0 } ?? "puzzlepiece.extension"))
+                    .resizable().scaledToFit().opacity(0.75).padding(1)
             } else {
                 Image(systemName: tab.isStartPage ? "plus.square.dashed" : "globe").resizable().scaledToFit().opacity(0.6)
             }

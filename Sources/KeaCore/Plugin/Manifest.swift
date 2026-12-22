@@ -7,6 +7,8 @@ public struct PluginManifest: Codable, Equatable, Identifiable, Sendable {
     public var version: String
     /// One short line for the plugins list.
     public var summary: String
+    /// An SF Symbols name for the plugin's own icon, in the plugin rail. Optional.
+    public var symbol: String?
     /// "feature" or "look".
     public var kind: String
     /// The script file, for plugins written in JavaScript.
@@ -21,10 +23,10 @@ public struct PluginManifest: Codable, Equatable, Identifiable, Sendable {
     /// Whether it is on when first installed.
     public var enabled: Bool
 
-    public init(id: String, name: String, version: String = "1.0.0", summary: String = "", kind: String = "feature",
+    public init(id: String, name: String, version: String = "1.0.0", summary: String = "", symbol: String? = nil, kind: String = "feature",
                 main: String? = nil, native: String? = nil, permissions: [String] = [], hosts: [String] = [],
                 look: Look? = nil, enabled: Bool = true) {
-        self.id = id; self.name = name; self.version = version; self.summary = summary; self.kind = kind
+        self.id = id; self.name = name; self.version = version; self.summary = summary; self.symbol = symbol; self.kind = kind
         self.main = main; self.native = native; self.permissions = permissions; self.hosts = hosts
         self.look = look; self.enabled = enabled
     }
@@ -35,6 +37,7 @@ public struct PluginManifest: Codable, Equatable, Identifiable, Sendable {
         name = try c.decodeIfPresent(String.self, forKey: .name) ?? id
         version = try c.decodeIfPresent(String.self, forKey: .version) ?? "1.0.0"
         summary = try c.decodeIfPresent(String.self, forKey: .summary) ?? ""
+        symbol = try c.decodeIfPresent(String.self, forKey: .symbol)
         kind = try c.decodeIfPresent(String.self, forKey: .kind) ?? "feature"
         main = try c.decodeIfPresent(String.self, forKey: .main)
         native = try c.decodeIfPresent(String.self, forKey: .native)
@@ -63,6 +66,12 @@ public enum PluginPermission: String, CaseIterable, Sendable {
     case storage = "storage"
     /// Offer a tool to the Assistant and to outside agents.
     case agentTool = "agent.tool"
+    /// Show notifications on this Mac.
+    case notifications = "notifications"
+    /// Ask the model Kea's Assistant uses, with the user's own settings. The plugin never holds the key.
+    case ai = "ai"
+    /// See the other plugins the user added, read and change what they keep, run their commands and tools.
+    case plugins = "plugins"
 
     /// Plain words for the "Can read" and "Sends" lines.
     public var plainWords: String {
@@ -75,6 +84,9 @@ public enum PluginPermission: String, CaseIterable, Sendable {
         case .network: return "The internet, only the sites it lists"
         case .storage: return "Its own notes on this Mac"
         case .agentTool: return "Nothing by itself. It gives agents a new tool."
+        case .notifications: return "Notifications on your Mac"
+        case .ai: return "The model the Assistant uses, which can cost money on your Claude key (the plugin never sees the key)"
+        case .plugins: return "The other plugins you added: what they keep, their commands and their tools"
         }
     }
 }
@@ -94,6 +106,9 @@ public enum ManifestCheck {
         if !idOK { out.append("id must look like \"maker.plugin-name\" (small letters, numbers, dots, dashes)") }
         if m.name.trimmingCharacters(in: .whitespaces).isEmpty { out.append("name is empty") }
         if m.name.count > 40 { out.append("name is longer than 40 letters") }
+        if let symbol = m.symbol, symbol.range(of: #"^[a-z0-9.]{1,60}$"#, options: .regularExpression) == nil {
+            out.append("symbol must be an SF Symbols name like \"checklist\"")
+        }
         if !["feature", "look"].contains(m.kind) { out.append("kind must be feature or look") }
         for p in m.permissions where PluginPermission(rawValue: p) == nil {
             out.append("\"\(p)\" is not something a plugin can ask for")

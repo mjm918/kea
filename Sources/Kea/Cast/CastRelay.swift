@@ -13,11 +13,15 @@ final class CastRelay: @unchecked Sendable {
     let table = RelayTable()
     private let listener: NWListener
     private let queue = DispatchQueue(label: "kea.cast.relay")
-    private let session = DownloadSession.make(connections: 6)
+    private let session: URLSession
     private let local: String
     private let allowed: String
     private let page: URL?
     private let deskID: String?
+    /// True when the page is itself on this Mac or the local network (or there is no page: a file you picked).
+    /// Only then may the relay fetch local addresses. A page from the internet never sends Kea there.
+    private let localOK: Bool
+    private var checked: [String: Bool] = [:]
     private let lock = NSLock()
     private var open = 0
     private var stopped = false
@@ -32,6 +36,9 @@ final class CastRelay: @unchecked Sendable {
         self.allowed = allowed
         self.page = page
         self.deskID = deskID
+        let localOK = page?.host.map(PrivateHosts.isPrivate) ?? true
+        self.localOK = localOK
+        session = DownloadSession.make(connections: 6, delegate: RelayRedirects(localOK: localOK))
         let parameters = NWParameters.tcp
         parameters.requiredLocalEndpoint = .hostPort(host: NWEndpoint.Host(local), port: .any)
         parameters.allowLocalEndpointReuse = true
@@ -155,8 +162,30 @@ final class CastRelay: @unchecked Sendable {
 
     // MARK: From the web
 
+    /// Whether the relay may fetch this address. A stream list is written by the site, so it can name anything:
+    /// plain web addresses only, and never one on this Mac or the local network for a page from the internet.
+    private func mayFetch(_ url: URL) async -> Bool {
+        guard let scheme = url.scheme?.lowercased(), scheme == "http" || scheme == "https",
+              let host = url.host?.lowercased(), !host.isEmpty else { return false }
+        if localOK { return true }
+        if let known = lock.withLock({ checked[host] }) { return !known }
+        let local = await Task.detached { PrivateHosts.resolvesToPrivate(host) }.value
+        lock.withLock { checked[host] = local }
+        return !local
+    }
+
     private func serveRemote(_ url: URL, _ request: RelayRequest, to connection: NWConnection) async {
+        guard await mayFetch(url) else {
+            _ = await send(connection, RelayRequest.head(403, [("Content-Length", "0")]))
+            return
+        }
         var headers = await Downloads.shared.headers(for: url, page: page, deskID: deskID, topLevel: false)
+        // Cookies go only to the page's own site, as the page's own player would send them: WebKit holds
+        // back another site's cookies, so the relay must not hand them over either.
+        if let site = page?.host, let host = url.host, !PublicSuffix.sameSite(site, host) {
+            headers["Cookie"] = nil
+            headers[DownloadSession.cookieHostKey] = nil
+        }
         if let range = request.range { headers["Range"] = range }
         var upstream = DownloadSession.request(url, headers: headers)
         upstream.httpMethod = request.method
@@ -264,5 +293,21 @@ private final class Once: @unchecked Sendable {
         if taken { return false }
         taken = true
         return true
+    }
+}
+
+/// Follows a redirect the way downloads do (cookies never move to another host), and never to this Mac or
+/// the local network when the page came from the internet.
+private final class RelayRedirects: NSObject, URLSessionTaskDelegate, Sendable {
+    private let localOK: Bool
+    init(localOK: Bool) { self.localOK = localOK }
+
+    func urlSession(_ session: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse,
+                    newRequest request: URLRequest) async -> URLRequest? {
+        let next = DownloadRedirects.safe(request, from: response)
+        guard !localOK else { return next }
+        guard let scheme = next.url?.scheme?.lowercased(), scheme == "http" || scheme == "https", let host = next.url?.host else { return nil }
+        let local = await Task.detached { PrivateHosts.resolvesToPrivate(host) }.value
+        return local ? nil : next
     }
 }

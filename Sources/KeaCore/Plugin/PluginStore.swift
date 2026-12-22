@@ -139,13 +139,35 @@ public final class PluginStore {
         if let (manifest, origin) = read(kept) { host.register(manifest, origin: origin, directory: kept, enabled: true) }
     }
 
-    public func remove(_ id: String) {
+    public func remove(_ id: String, by origin: PluginOrigin = .user) {
         guard let record = host.record(id), record.origin != .builtin else { return }
+        let who = PluginStore.doer(origin)
+        // "Go Back" must be able to bring it back just as it is now. When the newest point does not hold
+        // these files (they were changed outside Kea, or the point is long gone), one that does is kept first.
+        if canBringBack(id), !newestPointHolds(id) { addHistory("\(record.manifest.name), before it was removed", by: origin, who: who) }
         host.remove(id)
         trials.removeAll { $0 == id }
         try? fm.removeItem(at: pluginsDir.appendingPathComponent(id))
         try? fm.removeItem(at: trialDir.appendingPathComponent(id))
-        addHistory("\(record.manifest.name) removed", by: .user)
+        addHistory("\(record.manifest.name) removed", by: origin, who: who)
+    }
+
+    /// Whether History can bring this plugin back after it is removed: only what was kept, not what is still on trial.
+    public func canBringBack(_ id: String) -> Bool { fm.fileExists(atPath: pluginsDir.appendingPathComponent(id).path) }
+
+    private func newestPointHolds(_ id: String) -> Bool {
+        guard let last = history.last else { return false }
+        let then = historyDir.appendingPathComponent(String(last.id)).appendingPathComponent("Plugins").appendingPathComponent(id)
+        return fm.contentsEqual(atPath: then.path, andPath: pluginsDir.appendingPathComponent(id).path)
+    }
+
+    /// Who did something, for the history: "By you", "By the Assistant", "By Claude Code".
+    static func doer(_ origin: PluginOrigin) -> String {
+        switch origin {
+        case .assistant: return "By the Assistant"
+        case .agent(let name): return "By \(name)"
+        default: return "By you"
+        }
     }
 
     /// The files of a user plugin, for showing and editing.
@@ -161,7 +183,7 @@ public final class PluginStore {
     // MARK: History
 
     /// Records a point the user can go back to. Called after every kept change.
-    public func addHistory(_ title: String, by origin: PluginOrigin) {
+    public func addHistory(_ title: String, by origin: PluginOrigin, who: String? = nil) {
         let id = (history.map(\.id).max() ?? 0) + 1
         let snapshot = historyDir.appendingPathComponent(String(id))
         try? fm.removeItem(at: snapshot)
@@ -173,7 +195,7 @@ public final class PluginStore {
         case .user, .builtin: by = "By you"
         default: by = origin.plainWords
         }
-        history.append(Change(id: id, date: Date(), title: title, by: by))
+        history.append(Change(id: id, date: Date(), title: title, by: who ?? by))
         while history.count > PluginStore.maxHistory {
             let old = history.removeFirst()
             try? fm.removeItem(at: historyDir.appendingPathComponent(String(old.id)))

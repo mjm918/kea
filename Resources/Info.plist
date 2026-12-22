@@ -2,79 +2,121 @@
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
 <dict>
-    <key>CFBundleName</key><string>Kea</string>
-    <key>CFBundleDisplayName</key><string>Kea</string>
-    <key>CFBundleIdentifier</key><string>app.kea.desktop</string>
-    <key>CFBundleExecutable</key><string>Kea</string>
-    <key>CFBundlePackageType</key><string>APPL</string>
-    <key>CFBundleShortVersionString</key><string>0.1.0</string>
-    <key>CFBundleVersion</key><string>1</string>
-    <key>CFBundleInfoDictionaryVersion</key><string>6.0</string>
-    <key>CFBundleIconFile</key><string>Kea</string>
-    <key>LSMinimumSystemVersion</key><string>26.0</string>
-    <key>LSApplicationCategoryType</key><string>public.app-category.productivity</string>
-    <key>NSPrincipalClass</key><string>NSApplication</string>
-    <key>NSHighResolutionCapable</key><true/>
-    <key>NSSupportsAutomaticTermination</key><false/>
-    <key>NSAppTransportSecurity</key>
-    <dict>
-        <key>NSAllowsArbitraryLoadsInWebContent</key><true/>
-        <key>NSAllowsLocalNetworking</key><true/>
-    </dict>
-    <key>NSLocalNetworkUsageDescription</key><string>Kea looks for TVs on your network, so you can play a page’s video on them.</string>
-    <key>NSBonjourServices</key>
-    <array>
-        <string>_googlecast._tcp</string>
-    </array>
-    <key>NSCameraUsageDescription</key><string>A website you opened in Kea wants to use the camera.</string>
-    <key>NSMicrophoneUsageDescription</key><string>A website you opened in Kea wants to use the microphone.</string>
-    <key>NSLocationUsageDescription</key><string>A website you opened in Kea wants to know where you are.</string>
-    <key>NSBluetoothAlwaysUsageDescription</key><string>When you sign in with a passkey kept on your phone, Kea uses Bluetooth to check that the phone is near this Mac.</string>
-    <key>NSUserActivityTypes</key>
-    <array>
-        <string>NSUserActivityTypeBrowsingWeb</string>
-        <!-- Another password manager handing its passwords and passkeys to Kea (PasswordsImport). The first is
-             the name in Apple's SDK, the second the one its documentation prints. -->
-        <string>ASCredentialExchangeActivity</string>
-        <string>ASCredentialExchangeActivityType</string>
-    </array>
-    <key>CFBundleURLTypes</key>
-    <array>
-        <dict>
-            <key>CFBundleURLName</key><string>Web address</string>
-            <key>CFBundleTypeRole</key><string>Viewer</string>
-            <key>CFBundleURLSchemes</key>
-            <array><string>http</string><string>https</string></array>
-        </dict>
-        <dict>
-            <key>CFBundleURLName</key><string>Kea link</string>
-            <key>CFBundleTypeRole</key><string>Viewer</string>
-            <key>CFBundleURLSchemes</key>
-            <array><string>kea</string></array>
-        </dict>
-    </array>
-    <key>CFBundleDocumentTypes</key>
-    <array>
-        <dict>
-            <key>CFBundleTypeName</key><string>Web page</string>
-            <key>CFBundleTypeRole</key><string>Viewer</string>
-            <key>LSItemContentTypes</key>
-            <array><string>public.html</string></array>
-        </dict>
-        <dict>
-            <key>CFBundleTypeName</key><string>PDF document</string>
-            <key>CFBundleTypeRole</key><string>Editor</string>
-            <key>LSHandlerRank</key><string>Alternate</string>
-            <key>LSItemContentTypes</key>
-            <array><string>com.adobe.pdf</string></array>
-        </dict>
-        <dict>
-            <key>CFBundleTypeName</key><string>File</string>
-            <key>CFBundleTypeRole</key><string>Viewer</string>
-            <key>LSHandlerRank</key><string>None</string>
-            <key>LSItemContentTypes</key>
-            <array><string>public.item</string></array>
-        </dict>
-    </array>
+	<key>CFBundleDisplayName</key>
+	<string>Kea</string>
+	<key>CFBundleDocumentTypes</key>
+	<array>
+		<dict>
+			<key>CFBundleTypeName</key>
+			<string>Web page</string>
+			<key>CFBundleTypeRole</key>
+			<string>Viewer</string>
+			<key>LSItemContentTypes</key>
+			<array>
+				<string>public.html</string>
+			</array>
+		</dict>
+		<dict>
+			<key>CFBundleTypeName</key>
+			<string>PDF document</string>
+			<key>CFBundleTypeRole</key>
+			<string>Editor</string>
+			<key>LSHandlerRank</key>
+			<string>Alternate</string>
+			<key>LSItemContentTypes</key>
+			<array>
+				<string>com.adobe.pdf</string>
+			</array>
+		</dict>
+		<dict>
+			<key>CFBundleTypeName</key>
+			<string>File</string>
+			<key>CFBundleTypeRole</key>
+			<string>Viewer</string>
+			<key>LSHandlerRank</key>
+			<string>None</string>
+			<key>LSItemContentTypes</key>
+			<array>
+				<string>public.item</string>
+			</array>
+		</dict>
+	</array>
+	<key>CFBundleExecutable</key>
+	<string>Kea</string>
+	<key>CFBundleIconFile</key>
+	<string>Kea</string>
+	<key>CFBundleIdentifier</key>
+	<string>app.kea.desktop</string>
+	<key>CFBundleInfoDictionaryVersion</key>
+	<string>6.0</string>
+	<key>CFBundleName</key>
+	<string>Kea</string>
+	<key>CFBundlePackageType</key>
+	<string>APPL</string>
+	<key>CFBundleShortVersionString</key>
+	<string>0.2.0</string>
+	<key>CFBundleURLTypes</key>
+	<array>
+		<dict>
+			<key>CFBundleTypeRole</key>
+			<string>Viewer</string>
+			<key>CFBundleURLName</key>
+			<string>Web address</string>
+			<key>CFBundleURLSchemes</key>
+			<array>
+				<string>http</string>
+				<string>https</string>
+			</array>
+		</dict>
+		<dict>
+			<key>CFBundleTypeRole</key>
+			<string>Viewer</string>
+			<key>CFBundleURLName</key>
+			<string>Kea link</string>
+			<key>CFBundleURLSchemes</key>
+			<array>
+				<string>kea</string>
+			</array>
+		</dict>
+	</array>
+	<key>CFBundleVersion</key>
+	<string>1</string>
+	<key>LSApplicationCategoryType</key>
+	<string>public.app-category.productivity</string>
+	<key>LSMinimumSystemVersion</key>
+	<string>26.0</string>
+	<key>NSAppTransportSecurity</key>
+	<dict>
+		<key>NSAllowsArbitraryLoadsInWebContent</key>
+		<true/>
+		<key>NSAllowsLocalNetworking</key>
+		<true/>
+	</dict>
+	<key>NSBluetoothAlwaysUsageDescription</key>
+	<string>When you sign in with a passkey kept on your phone, Kea uses Bluetooth to check that the phone is near this Mac.</string>
+	<key>NSBonjourServices</key>
+	<array>
+		<string>_googlecast._tcp</string>
+	</array>
+	<key>NSCameraUsageDescription</key>
+	<string>A website you opened in Kea wants to use the camera.</string>
+	<key>NSHighResolutionCapable</key>
+	<true/>
+	<key>NSLocalNetworkUsageDescription</key>
+	<string>Kea looks for TVs on your network, so you can play a page’s video on them.</string>
+	<key>NSLocationUsageDescription</key>
+	<string>A website you opened in Kea wants to know where you are.</string>
+	<key>NSMicrophoneUsageDescription</key>
+	<string>A website you opened in Kea wants to use the microphone.</string>
+	<key>NSPrincipalClass</key>
+	<string>NSApplication</string>
+	<key>NSSupportsAutomaticTermination</key>
+	<false/>
+	<key>NSUserActivityTypes</key>
+	<array>
+		<string>NSUserActivityTypeBrowsingWeb</string>
+		<string>ASCredentialExchangeActivity</string>
+		<string>ASCredentialExchangeActivityType</string>
+	</array>
 </dict>
 </plist>

@@ -28,7 +28,8 @@ struct Chrome: Equatable {
     @MainActor static func current(_ app: AppModel, browser: BrowserModel) -> Chrome {
         let theme = app.theme
         let pinned = RGB(css: theme.look.colors.toolbar)
-        let tab = browser.tab
+        // Mail has no site behind it: the window keeps its own colours there.
+        let tab = browser.inMail ? nil : browser.tab
         let palette = app.settings.matchSite ? tab.flatMap { $0.isStartPage || $0.loadError != nil ? nil : $0.site } : nil
         let usual = RGB(NSColor.controlAccentColor) ?? RGB(r: 0, g: 0.478, b: 1)
         // An accent picked in Looks wins over the look's and the site's.
@@ -104,9 +105,11 @@ struct BrowserRoot: View {
         let chrome = Chrome.current(app, browser: browser)
         let left = browser.panel(browser.leftPanel)
         let right = browser.panel(browser.rightPanel)
-        let anyPanel = left != nil || right != nil
+        // The plugins you added, down the right edge. It counts as something open beside the page.
+        let rail = app.railEntries
+        let anyPanel = left != nil || right != nil || !rail.isEmpty
         // Each panel takes the width it was given, as far as the page's own minimum allows.
-        let room = windowWidth - BrowserModel.pageMinWidth
+        let room = windowWidth - BrowserModel.pageMinWidth - (rail.isEmpty ? 0 : PluginRail.width)
         let leftWanted = left.map { browser.preferredWidth($0.0.id, $0.1) } ?? 0
         let rightWanted = right.map { browser.preferredWidth($0.0.id, $0.1) } ?? 0
         let leftWidth = left.map { max(browser.minWidth($0.1), min(leftWanted, room - rightWanted)) } ?? 0
@@ -126,6 +129,10 @@ struct BrowserRoot: View {
             let lights = left == nil && !browser.isFullScreen
             let bottom = browser.bottomPanel.flatMap { id in app.host.registry.panels(.bottomPanel).first { $0.0.id == id } }
             ZStack(alignment: .top) {
+                if browser.inMail {
+                    // Mail takes the place of the toolbar and the page: its own band, its own card.
+                    MailArea(lightsOverlap: lights)
+                } else {
                 VStack(spacing: 0) {
                     if !floating {
                         ToolbarStrip(lightsOverlap: lights)
@@ -148,7 +155,7 @@ struct BrowserRoot: View {
                         }
                         .shadow(color: .black.opacity(card && theme.usesGlass ? 0.22 : 0), radius: 16, y: 6)
                         .padding(.leading, anyPanel && left == nil ? 8 : 0)
-                        .padding(.trailing, anyPanel && right == nil ? 8 : 0)
+                        .padding(.trailing, anyPanel && right == nil && rail.isEmpty ? 8 : 0)
                         .padding(.bottom, anyPanel || bottom != nil ? 8 : 0)
                     if let (item, spec) = bottom {
                         BottomPanel(pluginID: item.pluginID, spec: spec)
@@ -163,10 +170,15 @@ struct BrowserRoot: View {
                     if !(browser.tab?.isStartPage ?? true) { ScrollUnderBand(height: strip + 22) }
                     ToolbarStrip(lightsOverlap: lights)
                 }
+                }
             }
             if let (item, spec) = right {
                 SidePanel(id: item.id, pluginID: item.pluginID, spec: spec, onLeft: false,
                           width: rightWidth, maxWidth: min(BrowserModel.panelMaxWidth, room - leftWidth))
+                    .transition(.move(edge: .trailing).combined(with: .opacity))
+            }
+            if !rail.isEmpty {
+                PluginRail(entries: rail)
                     .transition(.move(edge: .trailing).combined(with: .opacity))
             }
         }
@@ -197,6 +209,12 @@ struct BrowserRoot: View {
         .onDrop(of: [.fileURL], isTargeted: nil) { FileDrop.take($0, in: browser) }
         // The page of a tab you point at in the sidebar, beside the row.
         .overlay { TabPeekLayer() }
+        // New mail while Kea is in front: a card under the Mail button.
+        .overlayPreferenceValue(MailButtonPlace.self) { place in
+            MailNoticeLayer(place: place).environment(\.colorScheme, (chrome.surface != nil ? chrome.scheme : nil) ?? theme.scheme ?? systemScheme)
+        }
+        // What a plugin on the rail is, beside its icon.
+        .overlay { RailPeekLayer().environment(\.colorScheme, (chrome.surface != nil ? chrome.scheme : nil) ?? theme.scheme ?? systemScheme) }
         // ⌘K sits over everything, the toolbar too, on a dimmed and blurred window.
         .overlay {
             if browser.commandBarOpen, app.host.registry.panels(.pageLayer).contains(where: { $0.1.content == .native("command-bar") }) {
@@ -395,6 +413,11 @@ struct BrowserRoot: View {
                 .ignoresSafeArea()
             }
         }
+        // A sheet a plugin opened.
+        .overlay {
+            PluginSheetLayer()
+                .environment(\.colorScheme, (chrome.surface != nil ? chrome.scheme : nil) ?? theme.scheme ?? systemScheme)
+        }
         // A screenshot being marked up: over the whole window.
         .overlay {
             if let shot = browser.shot {
@@ -431,6 +454,7 @@ struct BrowserRoot: View {
         .tint(chrome.button)
         .animation(theme.spring, value: browser.leftPanel)
         .animation(theme.spring, value: browser.rightPanel)
+        .animation(theme.spring, value: rail.isEmpty)
         .animation(.easeInOut(duration: 0.35), value: chrome)
         .animation(theme.spring, value: theme)
         .onChange(of: browser.tab?.title, initial: true) { _, title in browser.window?.title = title ?? AppInfo.name }
@@ -474,8 +498,15 @@ struct SidePanel: View {
             ZStack(alignment: .leading) {
                 Color.clear.background(WindowDragArea())
                 if holdsToggle {
-                    SidebarToggle(tint: (own == nil ? chrome.ink : theme.ink).opacity(0.86))
-                        .padding(.leading, underWindowButtons ? browser.windowButtonsRoom : 10)
+                    let ink = (own == nil ? chrome.ink : theme.ink).opacity(0.86)
+                    HStack(spacing: 0) {
+                        SidebarToggle(tint: ink)
+                        Spacer(minLength: 4)
+                        // Mail is not a desk: its button sits up here, at the far end of the sidebar's top.
+                        MailButton(tint: ink)
+                    }
+                    .padding(.leading, underWindowButtons ? browser.windowButtonsRoom : 10)
+                    .padding(.trailing, 12)
                 }
             }
             .frame(height: underWindowButtons || holdsToggle ? browser.stripHeight : 6)
@@ -593,6 +624,8 @@ struct PanelContent: View {
         case .native("local-servers"): LocalServersSection()
         case .native("watchers"): WatchersSection()
         case .native("video-notes"): VideoNotesPanel(panelID: panelID)
+        case .native("mail-site"): MailSitePanel()
+        case .native("mail"): MailSection()
         case .native(let name): Text("Missing part: \(name)").foregroundStyle(.secondary)
         case .tree(let node):
             ScrollView { NodeView(node: node, pluginID: pluginID).padding(12).frame(maxWidth: .infinity, alignment: .leading) }
@@ -781,6 +814,9 @@ struct PageArea: View {
                 }
                 .padding(.top, topInset)
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else if let page = tab?.pluginPage {
+                // A page a plugin drew: on the window itself, like a new tab.
+                PluginPageView(id: page, tab: tab, topInset: topInset).id(page)
             } else if tab?.isStartPage ?? true {
                 // A new tab, and a desk with no tab open: the start page. What you type there opens in a tab.
                 if let (item, spec) = app.host.registry.panels(.startPage).last {

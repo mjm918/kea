@@ -1,4 +1,5 @@
 import AppKit
+import KeaCore
 import WebKit
 import UserNotifications
 import ObjectiveC
@@ -97,8 +98,12 @@ final class WebNotifications: NSObject, UNUserNotificationCenterDelegate {
         let body = text(call("WKNotificationCopyBody", as: Copy.self)(notification))
         let origin = call("WKNotificationGetSecurityOrigin", as: Copy.self)(notification)
         let host = text(call("WKSecurityOriginCopyHost", as: Copy.self)(origin)).lowercased()
+        let scheme = text(call("WKSecurityOriginCopyProtocol", as: Copy.self)(origin))
+        // The port is read when this WebKit can tell it. Without it, a page on an odd port simply gets no banner.
+        let port = dlsym(lib, "WKSecurityOriginGetPort").map { unsafeBitCast($0, to: (@convention(c) (Ref?) -> UInt16).self)(origin) } ?? 0
         // Only a site you said yes to. WebKit checks too; this is Kea's own gate.
-        guard SitePermissions.saved(.notifications, host: host) == true, let manager = managers.values.first else { return }
+        guard SitePermissions.saved(.notifications, site: SiteOrigin.key(scheme: scheme, host: host, port: Int(port))) == true,
+              let manager = managers.values.first else { return }
         shown[id] = (manager, host)
         #if DEBUG
         DebugState.webNotes.append("\(host): \(title) | \(body)")
@@ -140,19 +145,21 @@ final class WebNotifications: NSObject, UNUserNotificationCenterDelegate {
         let set = call("WKDictionarySetItem", as: (@convention(c) (Ref?, Ref?, Ref?) -> Bool).self)
         let flag = call("WKBooleanCreate", as: (@convention(c) (Bool) -> Ref?).self)
         for answer in SitePermissions.answers where answer.kind == .notifications {
-            // Notifications only work on secure pages, and on this Mac's own pages.
-            let local = answer.host == "localhost" || answer.host == "127.0.0.1"
-            for origin in local ? ["http://\(answer.host)", "https://\(answer.host)"] : ["https://\(answer.host)"] {
-                let key = string(origin), value = flag(answer.allow)
-                _ = set(dictionary, key, value)
-                release(key)
-                release(value)
-            }
+            // Each answer is for one origin: a secure site by its name, anything else with its scheme and port.
+            let key = string(SiteOrigin.origin(of: answer.site)), value = flag(answer.allow)
+            _ = set(dictionary, key, value)
+            release(key)
+            release(value)
         }
         return dictionary
     }
 
     // MARK: The Mac's side
+
+    /// Clicks on Kea's own banners (new mail) come here too, also when no site has asked for notifications yet.
+    func takeClicks() {
+        if UNUserNotificationCenter.current().delegate == nil { UNUserNotificationCenter.current().delegate = self }
+    }
 
     /// Asks macOS once whether Kea may show notifications at all. Sites are asked one by one, by Kea.
     func askMac() {
@@ -167,6 +174,20 @@ final class WebNotifications: NSObject, UNUserNotificationCenterDelegate {
 
     nonisolated func userNotificationCenter(_ center: UNUserNotificationCenter, didReceive response: UNNotificationResponse) async {
         let info = response.notification.request.content.userInfo
+        if let mail = (info["mail"] as? NSNumber)?.int64Value {
+            let action = response.actionIdentifier
+            guard action != UNNotificationDismissActionIdentifier else { return }
+            let ids = (info["mails"] as? [NSNumber])?.map(\.int64Value) ?? [mail]
+            let typed = (response as? UNTextInputNotificationResponse)?.userText ?? ""
+            await MainActor.run { MailNotices.answered(action, ids: ids, typed: typed) }
+            return
+        }
+        if let plugin = info["plugin"] as? String {
+            guard response.actionIdentifier != UNNotificationDismissActionIdentifier else { return }
+            let handler = info["handler"] as? String ?? "", stamp = info["stamp"] as? String ?? ""
+            await MainActor.run { PluginNotices.clicked(plugin, handler: handler, stamp: stamp) }
+            return
+        }
         guard let id = (info["web"] as? NSNumber)?.uint64Value, let host = info["host"] as? String else { return }
         let dismissed = response.actionIdentifier == UNNotificationDismissActionIdentifier
         await MainActor.run { WebNotifications.shared.answered(id, host: host, clicked: !dismissed) }

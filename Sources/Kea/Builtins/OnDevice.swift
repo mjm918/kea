@@ -84,6 +84,28 @@ import Observation
         return PostOnce.cleaned(try await session.respond(to: prompt).content)
     }
 
+    /// Like `rewrite`, but shows the answer while it grows.
+    func write(_ prompt: String, instructions: String, update: @escaping @MainActor (String) -> Void) async throws -> String {
+        let session = LanguageModelSession(instructions: instructions)
+        var last = ""
+        for try await snapshot in session.streamResponse(to: prompt) {
+            last = snapshot.content
+            update(last)
+        }
+        return PostOnce.cleaned(last)
+    }
+
+    /// One answer from a fresh talk, as the model wrote it. For plugins that ask the model themselves.
+    func reply(_ prompt: String, instructions: String, update: @escaping @MainActor (String) -> Void) async throws -> String {
+        let session = LanguageModelSession(instructions: instructions)
+        var last = ""
+        for try await snapshot in session.streamResponse(to: prompt) {
+            last = snapshot.content
+            update(last)
+        }
+        return last
+    }
+
     private func stream(_ prompt: String, update: @escaping @MainActor (String) -> Void) async throws {
         guard let session else { return }
         for try await snapshot in session.streamResponse(to: prompt) {

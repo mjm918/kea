@@ -22,7 +22,7 @@ enum FileDrop {
         guard !files.isEmpty else { return }
         for (index, file) in files.prefix(most).enumerated() {
             let target = address(of: file)
-            if index == 0, let tab = browser.tab, tab.isStartPage, !tab.isLoading, browser.currentSplit == nil {
+            if index == 0, let tab = browser.tab, tab.isStartPage, tab.pluginPage == nil, !tab.isLoading, browser.currentSplit == nil {
                 tab.load(target)
             } else {
                 browser.newTab(url: target, select: index == 0)

@@ -95,6 +95,8 @@ struct AppSettings: Codable, Equatable {
     var dockSection: String?
     /// The sidebar's drawer is shut.
     var dockShut = false
+    /// The rail down the right edge, with an icon for each plugin you added.
+    var pluginRail = true
     /// What the user said about each plugin running inside pages: "allow" or "deny", with the rights it had then.
     var pageAccess: [String: String] = [:]
     /// What you said when a site asked for the camera, microphone, your location, your screen or notifications:
@@ -156,6 +158,7 @@ struct AppSettings: Codable, Equatable {
         foldedSections = try c.decodeIfPresent([String].self, forKey: .foldedSections) ?? []
         dockSection = try c.decodeIfPresent(String.self, forKey: .dockSection)
         dockShut = try c.decodeIfPresent(Bool.self, forKey: .dockShut) ?? false
+        pluginRail = try c.decodeIfPresent(Bool.self, forKey: .pluginRail) ?? true
     }
 
     static let searchEngines: [(name: String, template: String)] = [
@@ -232,6 +235,38 @@ enum Keychain {
         guard !value.isEmpty else { return true }
         var q = query(account)
         q[kSecValueData as String] = Data(value.utf8)
+        return SecItemAdd(q as CFDictionary, nil) == errSecSuccess
+    }
+
+    enum KeyAnswer {
+        case found(Data)
+        /// The Keychain answered: there is no such key.
+        case missing
+        /// The Keychain would not say (it is locked, or the read was refused). The key may well be there.
+        case failed
+    }
+
+    /// A secret key of 32 bytes. Unlike `read`, it tells "there is none" from "could not ask":
+    /// what the key locks must never be thrown away over a Keychain that is only locked for now.
+    static func readKey(_ account: String) -> KeyAnswer {
+        var q = query(account)
+        q[kSecReturnData as String] = true
+        q[kSecMatchLimit as String] = kSecMatchLimitOne
+        var out: AnyObject?
+        switch SecItemCopyMatching(q as CFDictionary, &out) {
+        case errSecSuccess:
+            guard let data = out as? Data, data.count == 32 else { return .failed }
+            return .found(data)
+        case errSecItemNotFound: return .missing
+        default: return .failed
+        }
+    }
+
+    /// Saves a new key. Never replaces one that is there.
+    static func addKey(_ account: String, _ key: Data, label: String) -> Bool {
+        var q = query(account)
+        q[kSecValueData as String] = key
+        q[kSecAttrLabel as String] = label
         return SecItemAdd(q as CFDictionary, nil) == errSecSuccess
     }
 }
@@ -341,6 +376,20 @@ final class AppModel: BrowserServices {
         try? FileManager.default.createDirectory(at: host.dataDirectory!, withIntermediateDirectories: true)
         store = PluginStore(root: supportDir, host: host)
         assistant = AssistantModel()
+        // Plugins with the "ai" right ask the same model the Assistant uses, with the same settings.
+        // The key stays here: the request leaves from Kea.
+        host.ai.source = { [unowned self] in
+            let key = apiKey()
+            let mac = onDevice.ready
+            if !key.isEmpty, !(settings.answerWith == "mac" && mac) {
+                return .claude(ClaudeConfig(apiKey: key, model: settings.model, effort: settings.effort))
+            }
+            if mac { return .mac }
+            return .none("No model can answer yet. Add a Claude key in Settings › Assistant, or turn on Apple Intelligence on this Mac.")
+        }
+        host.ai.onDevice = { [unowned self] system, prompt, update in
+            try await onDevice.reply(prompt, instructions: system, update: update)
+        }
 
         host.registry.onChange = { [weak self] slot in self?.registryChanged(slot) }
         host.onStateChange = { [weak self] in self?.pluginStateChanged() }
@@ -399,6 +448,7 @@ final class AppModel: BrowserServices {
         case .agentTool: mcp.toolsChanged()
         case .look: refreshTheme()
         case .command: onCommandsChanged?()
+        case .page: refreshPluginPages()
         default: break
         }
     }
@@ -478,9 +528,13 @@ final class AppModel: BrowserServices {
         pageScripts.reinstallEverywhere()
     }
 
-    func removePlugin(_ id: String) {
+    func removePlugin(_ id: String, by origin: PluginOrigin = .user) {
         settings.pageAccess[id] = nil
-        store.remove(id)
+        // Tabs that show its page would only say it is gone.
+        for desk in desks {
+            for tab in desk.tabs where tab.pluginPage?.hasPrefix(id + "/") == true { browser.close(tab) }
+        }
+        store.remove(id, by: origin)
     }
 
     // MARK: Claude
@@ -678,11 +732,9 @@ final class AppModel: BrowserServices {
         state.panelWidths = mainBrowser.panelWidths.isEmpty ? nil : mainBrowser.panelWidths.mapValues { Double($0.rounded()) }
         for desk in desks {
             // Web pages, and files from this Mac opened in a tab, come back next time.
-            let kept = desk.tabs.filter { tab in
-                guard let address = tab.url ?? tab.pendingURL else { return false }
-                return address.isFileURL || address.absoluteString.hasPrefix("http")
-            }
-            let urls = kept.compactMap { ($0.url ?? $0.pendingURL)?.absoluteString }
+            // A tab that shows a plugin's page too.
+            let kept = desk.tabs.filter { $0.savedAddress != nil }
+            let urls = kept.compactMap(\.savedAddress)
             let selected = kept.firstIndex { $0.id == desk.selectedID } ?? 0
             state.desks.append(.init(id: desk.id, name: desk.name, symbol: desk.symbol, tabs: urls, selected: selected,
                                      seen: kept.map { $0.lastSeen.timeIntervalSinceReferenceDate.rounded() },
@@ -728,6 +780,8 @@ final class AppModel: BrowserServices {
     }
 
     func toast(_ text: String) { browser.showToast(text) }
+
+    func notify(_ notice: PluginNotice) { PluginNotices.post(notice) }
 }
 
 enum DevSwitch: Hashable { case images, styles, javaScript }

@@ -15,6 +15,8 @@ final class BrowserModel {
             if app.browser === self { app.refreshTheme() }
         }
     }
+    /// Mail shows in place of a desk's page: the place before the first desk. Picking a desk or a tab leaves it.
+    var inMail = false
     /// The tab this window shows on each desk, by desk id. Each window picks its own.
     var picked: [String: String] = [:]
     /// The open side panel on each edge, by contribution id.
@@ -178,6 +180,7 @@ final class BrowserModel {
             leaving.capturePreview()
         }
         TabPeek.shared.hide(now: true)
+        inMail = false
         owner.selectedID = tab.id
         picked[owner.id] = tab.id
         tab.lastSeen = Date()
@@ -216,6 +219,8 @@ final class BrowserModel {
         owner.tabs.remove(at: index)
         WebInspector.close(tab)
         Casting.shared.left(tab)
+        MailSignIns.closed(tab)
+        MailTies.shared.links[tab.id] = nil
         tab.webView.stopLoading()
         tab.host.removeFromSuperview()
         // The tab next to it in the list takes over. A pinned site's tab never does: with no tab left in the list,
@@ -253,6 +258,7 @@ final class BrowserModel {
 
     func switchDesk(_ desk: Desk) {
         if ghost, !desk.isGhost { endGhost(to: desk); return }
+        inMail = false
         deskID = desk.id
         // A pinned site that is not loaded stays that way until you click its pin: coming to its desk shows
         // the tab you used last there, or the start page.
@@ -265,9 +271,25 @@ final class BrowserModel {
         app.save()
     }
 
+    /// Shows Mail in this window.
+    /// Back from Mail to the desk it was opened over.
+    func leaveMail() {
+        inMail = false
+    }
+
+    func showMail() {
+        guard MailModel.shared.enabled else { showToast("Mail is turned off. Turn it on in Settings › Plugins."); return }
+        guard !ghost else { showToast("Mail is not shown in Ghost Mode."); return }
+        TabPeek.shared.hide(now: true)
+        inMail = true
+        MailModel.shared.start()
+        MailNotices.lookedIfWatching()
+    }
+
     func switchDesk(offset: Int) {
-        guard app.desks.count > 1, let index = app.desks.firstIndex(where: { $0.id == deskID }) else { return }
+        guard let index = app.desks.firstIndex(where: { $0.id == deskID }) else { return }
         let next = index + offset
+        // From Mail, the next or the previous desk also leaves Mail.
         if app.desks.indices.contains(next) { switchDesk(app.desks[next]) }
     }
 
@@ -339,7 +361,7 @@ final class BrowserModel {
     /// The window can't shrink so far that open panels squeeze the page under its minimum.
     var minWindowWidth: CGFloat {
         let panels = openPanelIDs.compactMap { panel($0)?.1 }.map(minWidth).reduce(0, +)
-        return max(560, panels + Self.pageMinWidth)
+        return max(560, panels + Self.pageMinWidth + (app.railEntries.isEmpty ? 0 : PluginRail.width))
     }
 
     /// Called when a look moves panels, or a plugin with an open panel is switched off.

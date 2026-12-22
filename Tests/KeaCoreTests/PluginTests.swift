@@ -254,6 +254,35 @@ func tempDir() -> URL {
         #expect(store.history.count == 3)
     }
 
+    @Test func aRemovedPluginCanAlwaysBeBroughtBackAsItWas() throws {
+        let (host, store) = make()
+        try store.install(manifest: manifest, files: ["main.js": "kea.toolbar.add({ title: 'v1' });"], origin: .assistant, trial: false)
+        #expect(store.canBringBack("user.word-count"))
+        // Its files change outside Kea: the newest point no longer holds what is there now.
+        let main = try #require(host.record("user.word-count")?.directory).appendingPathComponent("main.js")
+        try "kea.toolbar.add({ title: 'v2' });".write(to: main, atomically: true, encoding: .utf8)
+
+        store.remove("user.word-count", by: .assistant)
+        #expect(host.records.isEmpty)
+        #expect(store.history.map(\.title) == ["Word Count added", "Word Count, before it was removed", "Word Count removed"])
+        #expect(store.history.map(\.by) == ["Made with the Assistant", "By the Assistant", "By the Assistant"])
+        store.goBack(to: store.history[1].id)
+        #expect(host.registry.toolbarItems().first?.1.title == "v2")
+
+        // Unchanged since the newest point: no second point is needed.
+        store.remove("user.word-count", by: .agent("Claude Code"))
+        #expect(store.history.suffix(2).map(\.title) == ["Went back to: Word Count, before it was removed", "Word Count removed"])
+        #expect(store.history.last?.by == "By Claude Code")
+    }
+
+    @Test func aPluginOnTrialCannotBeBroughtBack() throws {
+        let (_, store) = make()
+        try store.install(manifest: manifest, files: ["main.js": ""], origin: .assistant, trial: true)
+        #expect(!store.canBringBack("user.word-count"))
+        store.remove("user.word-count")
+        #expect(store.history.map(\.title) == ["Word Count removed"])
+    }
+
     @Test func badPluginsAreRefused() {
         let (host, store) = make()
         #expect(throws: PluginStore.InstallError.self) {

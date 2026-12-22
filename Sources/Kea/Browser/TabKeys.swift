@@ -119,6 +119,7 @@ extension BrowserModel {
     /// A sheet, editor or bar that wants keys of its own is open.
     var overlayOpen: Bool {
         commandBarOpen || shot != nil || looksOpen || historyOpen || importOpen || clearDataOpen || circling || inspecting || boardOpen || boardPick != nil
+            || !kea.host.registry.all(.sheet).isEmpty
     }
 
     func reopenClosedTab() {

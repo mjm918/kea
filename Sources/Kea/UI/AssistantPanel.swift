@@ -57,6 +57,8 @@ struct AssistantPanel: View {
                     }
                     .onChange(of: run.entries) { _, _ in withAnimation(theme.spring) { proxy.scrollTo("end", anchor: .bottom) } }
                 }
+                // A mail named under an answer opens in Mail; any other link goes where links always go.
+                .environment(\.openURL, OpenURLAction { url in MailAssist.open(url) ? .handled : .systemAction })
             }
 
             if app.canAsk { composer(model) }
@@ -89,16 +91,22 @@ struct AssistantPanel: View {
     }
 
     private func empty(_ model: AssistantModel) -> some View {
-        VStack(alignment: .leading, spacing: 4) {
-            Text(app.hasAPIKey ? "Ask about this page, or hand over a task." : "Ask about this page.")
-                .font(theme.font()).foregroundStyle(theme.ink2).padding(.bottom, app.hasAPIKey ? 8 : 2).padding(.horizontal, 8)
-            if !app.hasAPIKey {
-                Text("Answers come from Apple's model, on this Mac. Add a Claude key in Settings so the Assistant can also do jobs on pages.")
+        // With Mail on screen the help on offer is about mail: the conversation, the mail being written, or the lists.
+        let inMail = MailAssist.on
+        let hint: String? = inMail ? MailAssist.promise
+            : (app.hasAPIKey ? nil : "Answers come from Apple's model, on this Mac. Add a Claude key in Settings so the Assistant can also do jobs on pages.")
+        let ideas = inMail ? MailAssist.ideas : ["Sum up this page", "What are the key numbers here?", "Find the contact details on this site"]
+        return VStack(alignment: .leading, spacing: 4) {
+            Text(inMail ? MailAssist.headline : (app.hasAPIKey ? "Ask about this page, or hand over a task." : "Ask about this page."))
+                .font(theme.font()).foregroundStyle(theme.ink2).padding(.bottom, hint == nil ? 8 : 2).padding(.horizontal, 8)
+                .fixedSize(horizontal: false, vertical: true)
+            if let hint {
+                Text(hint)
                     .font(theme.font(-2)).foregroundStyle(theme.ink2.opacity(0.8))
                     .fixedSize(horizontal: false, vertical: true)
                     .padding(.horizontal, 8).padding(.bottom, 10)
             }
-            ForEach(["Sum up this page", "What are the key numbers here?", "Find the contact details on this site"], id: \.self) { idea in
+            ForEach(ideas, id: \.self) { idea in
                 Button { model.send(idea) } label: {
                     HStack(spacing: 8) {
                         Image(systemName: "arrow.up.right").font(.system(size: 10, weight: .semibold)).foregroundStyle(theme.ink2).frame(width: 14)
@@ -136,7 +144,14 @@ struct AssistantPanel: View {
                     .padding(.top, 6).padding(.trailing, 6)
                 }
             }
-            if let tab = browser.tab, tab.url != nil {
+            if MailAssist.on {
+                // What the Assistant is looking at: the conversation, the mail being written, or the list.
+                HStack(spacing: 5) {
+                    Image(systemName: "envelope.fill").font(.system(size: 9, weight: .semibold))
+                    Text(MailAssist.looksAt).lineLimit(1)
+                }
+                .font(theme.font(-2)).foregroundStyle(theme.ink2)
+            } else if let tab = browser.tab, tab.url != nil {
                 HStack(spacing: 5) {
                     Favicon(tab: tab)
                     Text(tab.title).lineLimit(1)
@@ -144,7 +159,7 @@ struct AssistantPanel: View {
                 .font(theme.font(-2)).foregroundStyle(theme.ink2)
             }
             HStack(alignment: .bottom, spacing: 6) {
-                TextField(app.hasAPIKey ? "Ask or give a task" : "Ask about this page", text: $model.draft, axis: .vertical)
+                TextField(MailAssist.on ? MailAssist.placeholder : (app.hasAPIKey ? "Ask or give a task" : "Ask about this page"), text: $model.draft, axis: .vertical)
                     .textFieldStyle(.plain)
                     .font(theme.font())
                     .lineLimit(1...6)
@@ -227,6 +242,10 @@ private struct EntryView: View {
                 .textSelection(.enabled)
                 .fixedSize(horizontal: false, vertical: true)
                 .frame(maxWidth: .infinity, alignment: .leading)
+        case .picks(_, let title, let items):
+            PickList(title: title, items: items)
+        case .ui(let id, let block):
+            ChatPartsView(entry: id, block: block)
         case .steps(_, let steps):
             VStack(alignment: .leading, spacing: 5) {
                 ForEach(steps) { step in
@@ -255,6 +274,69 @@ private struct EntryView: View {
 
     private func markdown(_ text: String) -> AttributedString {
         (try? AttributedString(markdown: text, options: .init(interpretedSyntax: .inlineOnlyPreservingWhitespace))) ?? AttributedString(text)
+    }
+}
+
+/// Things an answer is about, as rows in one box: who, what the answer says, a quieter line, a time. A click opens one.
+private struct PickList: View {
+    let title: String
+    let items: [AgentRun.Pick]
+    @Environment(\.theme) private var theme
+    @Environment(\.openURL) private var openURL
+
+    var body: some View {
+        let shape = RoundedRectangle(cornerRadius: 12, style: .continuous)
+        VStack(alignment: .leading, spacing: 6) {
+            if !title.isEmpty {
+                Text(title).font(theme.font(-2, weight: .medium)).foregroundStyle(theme.ink2).padding(.leading, 2)
+            }
+            VStack(spacing: 0) {
+                ForEach(Array(items.enumerated()), id: \.element.id) { index, item in
+                    if index > 0 { Rectangle().fill(theme.line).frame(height: 1).padding(.leading, 12) }
+                    PickRow(item: item) { if let url = URL(string: item.url) { openURL(url) } }
+                }
+            }
+            .background(theme.raised, in: shape)
+            .clipShape(shape)
+            .overlay(shape.strokeBorder(theme.line))
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+}
+
+private struct PickRow: View {
+    let item: AgentRun.Pick
+    let open: () -> Void
+    @Environment(\.theme) private var theme
+    @State private var hovering = false
+
+    var body: some View {
+        Button(action: open) {
+            VStack(alignment: .leading, spacing: 3) {
+                HStack(alignment: .firstTextBaseline, spacing: 8) {
+                    Text(item.title).font(theme.font(weight: .semibold)).foregroundStyle(theme.ink).lineLimit(1)
+                    Spacer(minLength: 0)
+                    if !item.side.isEmpty {
+                        Text(item.side).font(theme.font(-2)).foregroundStyle(theme.ink2).lineLimit(1).layoutPriority(1)
+                    }
+                }
+                if !item.note.isEmpty {
+                    Text(item.note).font(theme.font()).foregroundStyle(theme.ink).lineSpacing(2)
+                        .lineLimit(4).multilineTextAlignment(.leading).fixedSize(horizontal: false, vertical: true)
+                }
+                if !item.detail.isEmpty {
+                    Text(item.detail).font(theme.font(-1)).foregroundStyle(theme.ink2).lineLimit(1)
+                }
+            }
+            .padding(.horizontal, 12).padding(.vertical, 9)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(hovering ? theme.hover : .clear)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .onHover { hovering = $0 }
+        .accessibilityLabel([item.title, item.note, item.detail].filter { !$0.isEmpty }.joined(separator: ". "))
+        .accessibilityHint("Opens it")
     }
 }
 

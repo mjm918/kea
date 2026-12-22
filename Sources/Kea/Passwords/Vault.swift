@@ -219,7 +219,7 @@ final class Vault {
     /// where Kea can read them while the vault is locked: in the Keychain, which other apps can't read. A sign-in
     /// Kea has no passkey for then goes straight to the Mac, with no vault to unlock.
     private func notePasskeySites() {
-        let lines = Set(contents.items.filter { $0.kind == .passkey }.compactMap { item in item.sites.first.map { $0 + "\t" + item.credentialID } })
+        let lines = Set(contents.items.filter { $0.kind == .passkey }.compactMap { item in item.sites.first.map { $0 + "\t" + item.credentialID + "\t" + (item.desk ?? "") } })
         let sites = lines.sorted().joined(separator: "\n")
         guard sites != passkeySitesNoted else { return }
         if sites.isEmpty, Keychain.read("passkey-sites").isEmpty { passkeySitesNoted = sites; return }
@@ -228,11 +228,13 @@ final class Vault {
 
     /// Whether Kea may have a passkey for this site: any, or one of those the site lists. While locked, from the
     /// list kept in the Keychain (a line from an older Kea has no id, and may be any of them).
-    func mayHavePasskey(rpID: String, among ids: [String] = []) -> Bool {
-        if state == .unlocked { return passkeys(rpID: rpID).contains { ids.isEmpty || ids.contains($0.credentialID) } }
+    func mayHavePasskey(rpID: String, among ids: [String] = [], in desk: Desk?) -> Bool {
+        if state == .unlocked { return passkeys(rpID: rpID, in: desk).contains { ids.isEmpty || ids.contains($0.credentialID) } }
         return passkeySites.contains { line in
-            let parts = line.split(separator: "\t", maxSplits: 1).map(String.init)
-            return parts.first == rpID && (ids.isEmpty || parts.count < 2 || ids.contains(parts[1]))
+            // "site, id, desk". A line from an older Kea has no desk (and the oldest no id): it may be any of them.
+            let parts = line.split(separator: "\t", omittingEmptySubsequences: false).map(String.init)
+            let owner = parts.count > 2 && !parts[2].isEmpty ? parts[2] : nil
+            return parts.first == rpID && (ids.isEmpty || parts.count < 2 || ids.contains(parts[1])) && Self.usable(owner: owner, in: desk)
         }
     }
 
@@ -276,8 +278,10 @@ final class Vault {
 
     /// Whether an item is offered in a desk: items for every desk always are, items for one desk only there.
     /// An item whose desk is gone counts as for every desk, so nothing is lost with a desk.
-    static func usable(_ item: VaultItem, in desk: Desk?) -> Bool {
-        guard let owner = item.desk else { return true }
+    static func usable(_ item: VaultItem, in desk: Desk?) -> Bool { usable(owner: item.desk, in: desk) }
+
+    static func usable(owner: String?, in desk: Desk?) -> Bool {
+        guard let owner else { return true }
         if let desk, !desk.isGhost, owner == desk.id { return true }
         return !AppModel.shared.desks.contains { $0.id == owner && !$0.isGhost }
     }
@@ -293,6 +297,9 @@ final class Vault {
     func passkeys(rpID: String) -> [VaultItem] {
         items.filter { $0.kind == .passkey && $0.sites.first == rpID }.sorted { $0.username < $1.username }
     }
+
+    /// The site's passkeys this desk may use: one kept for another desk is left out, like a password is.
+    func passkeys(rpID: String, in desk: Desk?) -> [VaultItem] { passkeys(rpID: rpID).filter { Self.usable($0, in: desk) } }
 
     /// Passkeys a page on this host could ask for.
     func passkeys(forHost host: String) -> [VaultItem] {

@@ -31,6 +31,7 @@ enum SettingsWindow {
         Pane(id: "blocking", title: "Ad Blocking", symbol: "shield.fill", words: "ads trackers easylist easyprivacy blocker sites"),
         Pane(id: "sites", title: "Sites", symbol: "checklist.checked", words: "permissions camera microphone location screen sharing notifications allow websites"),
         Pane(id: "casting", title: "TVs", symbol: "tv.fill", words: "cast casting chromecast google cast tv television video screen devices pair add airplay"),
+        Pane(id: "mail", title: "Mail", symbol: "envelope.fill", words: "mail email inbox accounts gmail outlook hotmail icloud fastmail yahoo imap smtp app password signature trackers pictures codes unsubscribe undo send"),
     ]
 
     static func make() -> NSWindow {
@@ -85,6 +86,7 @@ private struct SettingsRoot: View {
                 case "blocking": BlockingPane()
                 case "sites": SitesPane()
                 case "casting": CastPane()
+                case "mail": MailPane()
                 case "privacy": PrivacyPane()
                 case "passwords": PasswordsPane()
                 default: GeneralPane()
@@ -295,6 +297,11 @@ private struct PluginsPane: View {
     var body: some View {
         let records = app.host.records
         Form {
+            Section {
+                Toggle("Show the plugin rail", isOn: Binding(get: { app.settings.pluginRail }, set: { app.settings.pluginRail = $0; app.save() }))
+            } footer: {
+                Text("One icon for each plugin you added, down the right edge of the window. Click an icon to open the plugin. ⌃⌘E shows or hides the rail.")
+            }
             Section {
                 ForEach(records.filter { $0.manifest.kind == "feature" }) { record in PluginRow(record: record) }
             } header: {

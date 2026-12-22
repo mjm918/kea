@@ -147,7 +147,7 @@ private struct PeekCard: View {
 
     private var site: String {
         switch subject {
-        case .tab(let tab): tab.displayHost.isEmpty ? (tab.url?.absoluteString ?? "") : tab.displayHost
+        case .tab(let tab): tab.pluginPage != nil ? "Plugin" : tab.displayHost.isEmpty ? (tab.url?.absoluteString ?? "") : tab.displayHost
         case .pin(let link, _, _):
             (URL(string: link.url)?.host ?? link.url).replacingOccurrences(of: "www.", with: "")
         }

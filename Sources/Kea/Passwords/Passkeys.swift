@@ -16,6 +16,8 @@ final class Passkeys {
     struct Request {
         let id: Int
         let tabID: String
+        /// The desk the tab is in. A passkey kept for one desk is offered only there.
+        let desk: Desk
         let host: String
         let rpID: String
         let origin: String
@@ -228,7 +230,7 @@ final class Passkeys {
             }
             guard stillOn(host, tab) else { reply(nil, "NotAllowedError: The page moved on."); return }
             let vault = Vault.shared
-            if vault.passkeys(rpID: rpID).contains(where: { exclude.contains($0.credentialID) }) {
+            if vault.passkeys(rpID: rpID, in: tab.desk).contains(where: { exclude.contains($0.credentialID) }) {
                 AppModel.shared.toast("You already have a passkey for this account on \(rpID)")
                 reply(nil, "InvalidStateError: This account already has a passkey in Kea."); return
             }
@@ -245,7 +247,7 @@ final class Passkeys {
             item.userHandle = Passkey.base64url(userID)
             item.privateKey = key.rawRepresentation.base64EncodedString()
             // A new passkey for the same account takes the old one's place, as the site now knows only the new one.
-            if let old = vault.passkeys(rpID: rpID).first(where: { $0.userHandle == item.userHandle }) {
+            if let old = vault.passkeys(rpID: rpID, in: tab.desk).first(where: { $0.userHandle == item.userHandle }) {
                 item.id = old.id
                 item.favourite = old.favourite
                 item.desk = old.desk
@@ -271,7 +273,7 @@ final class Passkeys {
             passOn(reply); return
         }
         let allowed = (options["allowCredentials"] as? [[String: Any]] ?? []).compactMap { $0["id"] as? String }
-        let request = Request(id: id, tabID: tab.id, host: host, rpID: rpID, origin: origin, challenge: challenge, allowed: allowed, reply: reply)
+        let request = Request(id: id, tabID: tab.id, desk: tab.desk, host: host, rpID: rpID, origin: origin, challenge: challenge, allowed: allowed, reply: reply)
 
         if conditional {
             note("get #\(id) on \(host): quiet, rp \(rpID), site lists \(allowed.count) passkeys: waits for a pick under the sign-in box")
@@ -283,10 +285,10 @@ final class Passkeys {
         let vault = Vault.shared
         vault.start()
         note("get #\(id) on \(host): rp \(rpID), site lists \(allowed.count) passkeys, \(Self.outline(options, ["userVerification", "extensions", "hints", "timeout"])); "
-             + "vault \(vault.state), Kea may have one of them: \(vault.mayHavePasskey(rpID: rpID, among: allowed))"
-             + (vault.state == .unlocked ? ", Kea has \(vault.passkeys(rpID: rpID).count) for this site, \(candidates(for: request).count) on the site's list" : "")
+             + "vault \(vault.state), Kea may have one of them: \(vault.mayHavePasskey(rpID: rpID, among: allowed, in: tab.desk))"
+             + (vault.state == .unlocked ? ", Kea has \(vault.passkeys(rpID: rpID, in: tab.desk).count) for this site, \(candidates(for: request).count) on the site's list" : "")
              + ", last click \(Int(Date().timeIntervalSince(tab.lastUserInput).rounded())) s ago")
-        let mine = vault.mayHavePasskey(rpID: rpID, among: allowed)
+        let mine = vault.mayHavePasskey(rpID: rpID, among: allowed, in: tab.desk)
         // No Kea passkey for this site (or none the site asks for). With Apple's permission the Mac's own passkeys
         // answer; without it, a phone can.
         guard mine || Self.phoneFirst else { passOn(reply); return }
@@ -328,7 +330,9 @@ final class Passkeys {
 
     /// The user picked a passkey from the menu under the sign-in box.
     func pick(_ item: VaultItem, for tab: WebTab) {
-        guard let request = waiting[tab.id], stillOn(request.host, tab) else { return }
+        // Only a passkey this request and this desk may use: never one picked from somewhere else.
+        guard let request = waiting[tab.id], stillOn(request.host, tab),
+              candidates(for: request).contains(where: { $0.id == item.id }) else { return }
         Task {
             guard await Self.verify("sign in to \(request.rpID) as \(label(item))") else { return }
             guard waiting[tab.id]?.id == request.id, stillOn(request.host, tab) else { return }
@@ -355,7 +359,7 @@ final class Passkeys {
     }
 
     private func candidates(for request: Request) -> [VaultItem] {
-        Vault.shared.passkeys(rpID: request.rpID).filter { request.allowed.isEmpty || request.allowed.contains($0.credentialID) }
+        Vault.shared.passkeys(rpID: request.rpID, in: request.desk).filter { request.allowed.isEmpty || request.allowed.contains($0.credentialID) }
     }
 
     // MARK: A passkey kept on a phone

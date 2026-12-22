@@ -27,11 +27,22 @@ struct DeskSidebar: View {
 
     var body: some View {
         VStack(spacing: 0) {
-            Pager(pages: app.desks, current: Binding(get: { browser.deskID }, set: { id in
-                if let desk = app.desks.first(where: { $0.id == id }) { browser.switchDesk(desk) }
-            }), spring: theme.spring) { desk in
-                DeskPage(desk: desk, rename: { newName = desk.name; renaming = desk }, delete: { deleting = desk })
+            // Mail is not a desk: it lies over the desk's tabs while it is open, and the Mail button in the top
+            // bar opens and shuts it. The desks keep their place underneath, and no swipe moves them meanwhile.
+            ZStack {
+                Pager(pages: app.desks, current: Binding(get: { browser.deskID }, set: { id in
+                    if let desk = app.desks.first(where: { $0.id == id }) { browser.switchDesk(desk) }
+                }), spring: theme.spring, awake: !browser.inMail) { desk in
+                    DeskPage(desk: desk, rename: { newName = desk.name; renaming = desk }, delete: { deleting = desk })
+                }
+                .opacity(browser.inMail ? 0 : 1)
+                .allowsHitTesting(!browser.inMail)
+                .accessibilityHidden(browser.inMail)
+                if browser.inMail {
+                    MailSidebarPage().transition(.opacity)
+                }
             }
+            .animation(.easeOut(duration: 0.16), value: browser.inMail)
 
             HStack(spacing: 4) {
                 // Many desks scroll sideways; Settings stays put on the right. A chevron shows there are more.
@@ -55,6 +66,7 @@ struct DeskSidebar: View {
             .padding(.bottom, 14)
             .padding(.top, 4)
             .animation(theme.spring, value: browser.deskID)
+            .animation(theme.spring, value: browser.inMail)
         }
         .overlay { PinFlightLayer() }
         .confirmationDialog("Delete the “\(deleting?.name ?? "")” desk?", isPresented: Binding(get: { deleting != nil }, set: { if !$0 { deleting = nil } })) {
@@ -95,15 +107,13 @@ private struct DeskPage: View {
                 }
                 Text(desk.name).font(theme.font(1, weight: .semibold, title: true)).foregroundStyle(theme.ink).lineLimit(1)
                 Spacer(minLength: 0)
-                // One dot per desk: where this one sits when you swipe.
-                if app.desks.count > 1 {
-                    HStack(spacing: 0) {
-                        ForEach(app.desks) { other in
-                            DeskDot(desk: other, current: other.id == desk.id)
-                        }
+                // One dot per desk. It shows where this one sits when you swipe.
+                HStack(spacing: 0) {
+                    ForEach(app.desks) { other in
+                        DeskDot(desk: other, current: other.id == desk.id)
                     }
-                    .padding(.trailing, -4)
                 }
+                .padding(.trailing, -4)
             }
             .padding(.horizontal, 19)
             .frame(height: 30)
@@ -575,7 +585,7 @@ private struct PinLoadingBar: View {
 }
 
 /// One dot per desk in the header. Clicking it goes to that desk.
-private struct DeskDot: View {
+struct DeskDot: View {
     @Environment(\.browser) private var browser
     let desk: Desk
     let current: Bool
@@ -836,6 +846,7 @@ struct TabRow: View {
                     }
                 TabTitle(tab: tab, vertical: true, font: theme.font()).foregroundStyle(theme.ink)
                 Spacer(minLength: 0)
+                TabMail(tab: tab)
                 TabCast(tab: tab)
                 TabSound(tab: tab)
                 // With a speaker in the row, the end of the row keeps its width: the speaker stays where it is
@@ -1088,12 +1099,18 @@ struct KeaBuddy: View {
             .animation(.spring(response: 0.4, dampingFraction: 0.6), value: leaning)
             .task {
                 guard !reduceMotion else { return }
-                withAnimation(.easeInOut(duration: 1.8).repeatForever(autoreverses: true)) { breathe = true }
+                // One breath now and then, not a breath that never ends: an endless animation made the window
+                // draw its glass again sixty times a second for as long as this page showed.
                 while !Task.isCancelled {
                     try? await Task.sleep(for: .milliseconds(Int.random(in: 2600...5200)))
                     blink = true
                     try? await Task.sleep(for: .milliseconds(130))
                     blink = false
+                    try? await Task.sleep(for: .milliseconds(Int.random(in: 1500...3000)))
+                    withAnimation(.easeInOut(duration: 0.7)) { breathe = true }
+                    try? await Task.sleep(for: .milliseconds(700))
+                    withAnimation(.easeInOut(duration: 0.7)) { breathe = false }
+                    try? await Task.sleep(for: .milliseconds(700))
                 }
             }
             .accessibilityHidden(true)
@@ -1292,7 +1309,7 @@ private struct DeskIconRow: View {
                 .frame(width: 28, height: 28)
                 .background {
                     // One highlight that slides to the desk you are on.
-                    if desk.id == browser.deskID {
+                    if desk.id == browser.deskID, !browser.inMail {
                         RoundedRectangle(cornerRadius: 8, style: .continuous).fill(theme.selected)
                             .matchedGeometryEffect(id: "current-desk", in: deskSwitcher)
                     }

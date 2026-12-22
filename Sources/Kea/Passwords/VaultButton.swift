@@ -113,7 +113,7 @@ private struct VaultPopoverList: View {
 
     var body: some View {
         let host = browser.tab?.url?.host?.lowercased() ?? ""
-        let here = host.isEmpty ? [] : vault.passkeys(forHost: host) + vault.logins(for: host, in: browser.desk, anyDesk: false)
+        let here = host.isEmpty ? [] : vault.passkeys(forHost: host).filter { Vault.usable($0, in: browser.desk) } + vault.logins(for: host, in: browser.desk, anyDesk: false)
         let found = matches()
         VStack(spacing: 0) {
             HStack(spacing: 6) {

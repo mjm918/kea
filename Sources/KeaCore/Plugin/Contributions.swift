@@ -13,6 +13,8 @@ public enum Slot: String, CaseIterable, Sendable {
     case command          // an entry in ⌘K
     case contextMenuItem  // an entry in the right-click menu
     case startPage        // the page a new tab shows
+    case page             // a whole page of its own, shown in a tab
+    case sheet            // a sheet over the window, for a form or a question
     case pageScript       // a script or style added to pages
     case assistantSkill   // extra know-how for the Assistant
     case agentTool        // a tool for the Assistant and outside agents
@@ -30,6 +32,8 @@ public enum Slot: String, CaseIterable, Sendable {
         case .command: return "Command in ⌘K"
         case .contextMenuItem: return "Right-click item"
         case .startPage: return "Start page"
+        case .page: return "Page of its own"
+        case .sheet: return "Sheet over the window"
         case .pageScript: return "Page script"
         case .assistantSkill: return "Assistant skill"
         case .agentTool: return "Tool for agents"
@@ -54,9 +58,24 @@ public struct ViewNode: Equatable, Sendable {
     public static let knownTypes: Set<String> = [
         "vstack", "hstack", "text", "label", "button", "list", "row", "divider", "spacer",
         "symbol", "field", "toggle", "progress", "section",
+        // Layout
+        "scroll", "grid", "card", "header", "disclosure",
+        // Things to show
+        "image", "tag", "stat", "empty", "chart", "table",
+        // Things to change
+        "textarea", "checkbox", "picker", "segmented", "slider", "stepper", "date", "menu",
+        // A talk with an agent of the plugin's own
+        "chat",
+        // Things to drag
+        "board", "sortable",
     ]
 
     public init?(json: JSONValue) {
+        // Plain words stand for a text part, so a list of children can mix the two.
+        if let text = json.stringValue {
+            type = "text"; props = ["text": .string(text)]; children = []
+            return
+        }
         guard let o = json.objectValue, let type = o["type"]?.stringValue, ViewNode.knownTypes.contains(type) else { return nil }
         self.type = type
         var props = o
@@ -69,6 +88,22 @@ public struct ViewNode: Equatable, Sendable {
     public func string(_ key: String) -> String? { props[key]?.stringValue }
     public func bool(_ key: String) -> Bool? { props[key]?.boolValue }
     public func number(_ key: String) -> Double? { props[key]?.doubleValue }
+    public func array(_ key: String) -> [JSONValue] { props[key]?.arrayValue ?? [] }
+    /// A part kept in a property, like the custom face of a board card.
+    public func node(_ key: String) -> ViewNode? { props[key].flatMap(ViewNode.init(json:)) }
+
+    /// The name a part keeps from one drawing to the next: its own `id`, or else its place in the list.
+    /// With names, a row that moves keeps what was typed in it and slides to its new place.
+    public static func keys(for nodes: [ViewNode]) -> [String] {
+        var seen = Set<String>()
+        return nodes.enumerated().map { index, node in
+            if let id = node.string("id"), !id.isEmpty, seen.insert("id:" + id).inserted { return "id:" + id }
+            return "#\(index)"
+        }
+    }
+
+    /// The part and everything inside it holds a part of this kind.
+    public func holds(_ kind: String) -> Bool { type == kind || children.contains { $0.holds(kind) } }
 }
 
 /// What fills a panel or bar: a part that ships in the app, or a tree a script plugin described.
@@ -100,11 +135,15 @@ public struct PanelSpec: Sendable {
     /// For side panels: "leading" or "trailing". The look can flip the sides.
     public var edge: String
     public var content: ViewContent
-    /// Width for side panels, height for bars.
+    /// Width for side panels and sheets, height for bars.
     public var size: Double?
+    /// For sheets: what the plugin wants called when the user closes it.
+    public var onClose: String?
 
-    public init(title: String, symbol: String? = nil, edge: String = "leading", content: ViewContent, size: Double? = nil) {
+    public init(title: String, symbol: String? = nil, edge: String = "leading", content: ViewContent, size: Double? = nil,
+                onClose: String? = nil) {
         self.title = title; self.symbol = symbol; self.edge = edge; self.content = content; self.size = size
+        self.onClose = onClose
     }
 }
 

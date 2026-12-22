@@ -26,6 +26,7 @@ enum Builtins {
         PluginManifest(id: "kea.ad-blocker", name: "Ad Blocker", summary: "Blocks ads and trackers on every site.", native: "ad-blocker"),
         PluginManifest(id: "kea.screenshot", name: "Screenshot", summary: "Take a picture of the page or the whole site, mark it up, and ask the Assistant about it.", native: "screenshot"),
         PluginManifest(id: "kea.clips", name: "Board", summary: "Keep text and pictures from pages, with your own notes, for each desk. ⌃⌘C clips what you selected; ⌃⌘B opens the Board. A picture can float above every app.", native: "clips"),
+        PluginManifest(id: "kea.mail", name: "Mail", summary: "⌃⌘M: every mail account in one place, beside your desks. Mail stays on this Mac; trackers are blocked; sign-in codes are ready in the tab that asked.", native: "mail"),
         PluginManifest(id: "kea.history", name: "History", summary: "⌘Y: every page you visited, kept on this Mac. Find one by the words that were on it.", native: "history"),
         PluginManifest(id: "kea.dev-view", name: "Dev View", summary: "⌥⌘I: Safari's Web Inspector under the page, and a Develop menu. Copy the page's errors in plain words for a coding agent; agents can read the console and requests too.", native: "dev-view"),
         PluginManifest(id: "kea.inspect", name: "Inspect", summary: "⇧⌘C: sizes, gaps, fonts and colours of anything on a page, and if a font is free. ⌥⌘R: the page as a phone, a tablet and a desktop.", native: "inspect"),
@@ -65,6 +66,7 @@ enum Builtins {
         host.registerNative("open-as-app") { OpenAsAppPlugin() }
         host.registerNative("video-notes") { VideoNotesPlugin() }
         host.registerNative("clips") { ClipsPlugin() }
+        host.registerNative("mail") { MailPlugin() }
         host.registerNative("screenshot") { ScreenshotPlugin() }
         host.registerNative("browser-tools") { BrowserToolsPlugin() }
         host.registerNative("maker-tools") { MakerToolsPlugin() }
@@ -124,6 +126,13 @@ final class NavigationPlugin: NativePlugin {
         ctx.add(.command, "reload", order: 20, .command(.init(title: "Reload Page", symbol: "arrow.clockwise", shortcut: "cmd+r") { browser.tab?.reload() }))
         ctx.add(.command, "back", order: 21, .command(.init(title: "Back", symbol: "chevron.left", shortcut: "cmd+[") { browser.tab?.goBack() }))
         ctx.add(.command, "forward", order: 22, .command(.init(title: "Forward", symbol: "chevron.right", shortcut: "cmd+]") { browser.tab?.goForward() }))
+        ctx.add(.command, "plugin-rail", order: 31, .command(.init(title: "Show or Hide the Plugin Rail", subtitle: "Your plugins, down the right edge", symbol: "puzzlepiece.extension", shortcut: "ctrl+cmd+e") {
+            browser.commandBarOpen = false
+            PluginRail.setShown(!AppModel.shared.settings.pluginRail)
+            if AppModel.shared.settings.pluginRail, PluginRailItems.entries(AppModel.shared).isEmpty {
+                AppModel.shared.toast("No plugins yet. Ask the Assistant to make one.")
+            }
+        }))
         ctx.add(.command, "looks", order: 30, .command(.init(title: "Change the Look…", subtitle: "Looks, accent colour and glass", symbol: "paintbrush") {
             browser.commandBarOpen = false
             browser.looksOpen = true

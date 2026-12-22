@@ -1,0 +1,1352 @@
+import Foundation
+import SQLite3
+
+/// Mail kept on this Mac: every account's folders and messages, with search over all of it.
+/// The server stays the truth for what exists; this is the copy that makes lists instant and mail readable offline.
+/// What only this Mac knows (snoozes, the yes-or-no on a sender, mail waiting to go out) lives here too.
+///
+/// All of it is locked: the database's pages and every mail's source are sealed with a key the app keeps in the
+/// Mac's Keychain (see `MailSeal` and `LockedFiles`). Another app that reads these files finds no mail in them.
+public final class MailStore: @unchecked Sendable {
+    private var db: OpaquePointer?
+    private let lock = NSRecursiveLock()
+    private let folder: URL
+    private let seal: MailSeal?
+    public private(set) var hasWordSearch = false
+
+    /// The database's file. Its bytes are sealed.
+    public static let fileName = "mail.locked"
+    /// How Kea kept mail at first, unlocked. Found once, moved into the locked file, and removed.
+    static let oldFileName = "mail.sqlite"
+
+    /// False when the mail kept here could not be opened: no key was given, or the key is not the one it was locked with.
+    /// Then nothing is read and nothing is written.
+    public var isOpen: Bool { db != nil }
+
+    /// True when a locked database is in `folder`.
+    public static func exists(in folder: URL) -> Bool {
+        FileManager.default.fileExists(atPath: folder.appendingPathComponent(fileName).path)
+    }
+
+    /// Whether `key` is the one the mail in `folder` was locked with. True too when no mail is kept there yet.
+    public static func keyFits(_ key: Data, in folder: URL) -> Bool {
+        guard let seal = MailSeal(key: key) else { return false }
+        return LockedFiles.fits(seal.pages, path: folder.appendingPathComponent(fileName).path)
+    }
+
+    /// Puts mail that can no longer be opened (its key is gone) out of the way, so a new store can start.
+    /// The database is kept under another name, in case its key turns up; the sealed sources are removed
+    /// (they come from the server again).
+    public static func setAside(in folder: URL) {
+        let manager = FileManager.default
+        let path = folder.appendingPathComponent(fileName).path
+        for suffix in ["", "-wal", "-shm", "-journal"] {
+            let kept = folder.appendingPathComponent("mail.unreadable" + suffix).path
+            try? manager.removeItem(atPath: kept)
+            try? manager.moveItem(atPath: path + suffix, toPath: kept)
+        }
+        try? manager.removeItem(at: folder.appendingPathComponent("raw"))
+    }
+
+    /// - Parameter key: 32 secret bytes that lock everything kept here. With none, the store stays shut.
+    public init(folder: URL, key: Data?) {
+        self.folder = folder
+        seal = key.flatMap { MailSeal(key: $0) }
+        guard let seal else { return }
+        let manager = FileManager.default
+        try? manager.createDirectory(at: folder, withIntermediateDirectories: true)
+        // Sealed or not, the files are nobody else's business.
+        try? manager.setAttributes([.posixPermissions: 0o700], ofItemAtPath: folder.path)
+        let path = folder.appendingPathComponent(Self.fileName).path
+        let old = folder.appendingPathComponent(Self.oldFileName).path
+        if manager.fileExists(atPath: old) {
+            // Its lists move into the locked file. The unlocked file goes whether that worked or not:
+            // what it held comes from the server again, and nothing unlocked stays behind.
+            if !manager.fileExists(atPath: path) { Self.lockOld(old, into: path, with: seal) }
+            for suffix in ["", "-wal", "-shm", "-journal"] { try? manager.removeItem(atPath: old + suffix) }
+        }
+        guard LockedFiles.fits(seal.pages, path: path), LockedFiles.use(seal.pages, for: path),
+              sqlite3_open_v2(path, &db, SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE | SQLITE_OPEN_FULLMUTEX, LockedFiles.name) == SQLITE_OK else {
+            sqlite3_close(db)
+            db = nil
+            return
+        }
+        // Nothing SQLite sets aside for itself goes to disk unsealed.
+        exec("PRAGMA temp_store=MEMORY")
+        exec("PRAGMA journal_mode=WAL")
+        // Every commit reaches the disk before the next one starts. The sealed files count on it: see `LockedFiles`.
+        exec("PRAGMA synchronous=FULL")
+        guard exec("SELECT count(*) FROM sqlite_master") else {
+            sqlite3_close(db)
+            db = nil
+            return
+        }
+        exec("""
+        CREATE TABLE IF NOT EXISTS mailboxes (
+            account TEXT NOT NULL, path TEXT NOT NULL, name TEXT NOT NULL, role TEXT NOT NULL DEFAULT '',
+            uidvalidity INTEGER NOT NULL DEFAULT 0, uidnext INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (account, path))
+        """)
+        exec("""
+        CREATE TABLE IF NOT EXISTS messages (
+            id INTEGER PRIMARY KEY AUTOINCREMENT, account TEXT NOT NULL, mailbox TEXT NOT NULL, role TEXT NOT NULL DEFAULT '',
+            uid INTEGER NOT NULL, message_id TEXT NOT NULL DEFAULT '', in_reply_to TEXT NOT NULL DEFAULT '', refs TEXT NOT NULL DEFAULT '',
+            thread TEXT NOT NULL, subject TEXT NOT NULL DEFAULT '', from_name TEXT NOT NULL DEFAULT '', from_addr TEXT NOT NULL DEFAULT '',
+            to_json TEXT NOT NULL DEFAULT '[]', cc_json TEXT NOT NULL DEFAULT '[]', reply_to TEXT NOT NULL DEFAULT '',
+            date REAL NOT NULL, size INTEGER NOT NULL DEFAULT 0, flags TEXT NOT NULL DEFAULT '',
+            seen INTEGER NOT NULL DEFAULT 0, flagged INTEGER NOT NULL DEFAULT 0, answered INTEGER NOT NULL DEFAULT 0, draft INTEGER NOT NULL DEFAULT 0,
+            attach INTEGER NOT NULL DEFAULT 0, snippet TEXT NOT NULL DEFAULT '', kind TEXT NOT NULL DEFAULT 'person',
+            asks INTEGER NOT NULL DEFAULT 0, mine INTEGER NOT NULL DEFAULT 0, direct INTEGER NOT NULL DEFAULT 0,
+            code TEXT NOT NULL DEFAULT '', link TEXT NOT NULL DEFAULT '', headers TEXT NOT NULL DEFAULT '{}', has_body INTEGER NOT NULL DEFAULT 0,
+            UNIQUE (account, mailbox, uid))
+        """)
+        exec("CREATE INDEX IF NOT EXISTS messages_thread ON messages (account, thread)")
+        exec("CREATE INDEX IF NOT EXISTS messages_role ON messages (role, date)")
+        exec("CREATE INDEX IF NOT EXISTS messages_mid ON messages (account, message_id)")
+        exec("CREATE INDEX IF NOT EXISTS messages_from ON messages (from_addr)")
+        exec("CREATE TABLE IF NOT EXISTS thread_ids (account TEXT NOT NULL, message_id TEXT NOT NULL, thread TEXT NOT NULL, PRIMARY KEY (account, message_id))")
+        exec("CREATE INDEX IF NOT EXISTS thread_ids_thread ON thread_ids (account, thread)")
+        exec("CREATE TABLE IF NOT EXISTS snoozes (account TEXT NOT NULL, thread TEXT NOT NULL, until REAL NOT NULL, PRIMARY KEY (account, thread))")
+        // Which mail a group of the person's own making holds, and which groups are kept out of the inbox lists.
+        exec("CREATE TABLE IF NOT EXISTS group_mail (grp TEXT NOT NULL, message INTEGER NOT NULL, PRIMARY KEY (grp, message)) WITHOUT ROWID")
+        exec("CREATE INDEX IF NOT EXISTS group_mail_message ON group_mail (message)")
+        exec("CREATE TABLE IF NOT EXISTS group_out (grp TEXT PRIMARY KEY) WITHOUT ROWID")
+        // The meaning of each mail, as made on this Mac, for questions that share no word with the answer.
+        exec("CREATE TABLE IF NOT EXISTS mail_meaning (id INTEGER PRIMARY KEY, vec BLOB NOT NULL)")
+        // Mail the Mac's model was already asked about for a group, so it is asked once.
+        exec("CREATE TABLE IF NOT EXISTS group_judged (grp TEXT NOT NULL, message INTEGER NOT NULL, PRIMARY KEY (grp, message)) WITHOUT ROWID")
+        exec("CREATE TABLE IF NOT EXISTS senders (address TEXT PRIMARY KEY, verdict TEXT NOT NULL DEFAULT '', pictures INTEGER NOT NULL DEFAULT 0)")
+        exec("""
+        CREATE TABLE IF NOT EXISTS people (address TEXT PRIMARY KEY, name TEXT NOT NULL DEFAULT '', written INTEGER NOT NULL DEFAULT 0,
+            received INTEGER NOT NULL DEFAULT 0, last REAL NOT NULL DEFAULT 0)
+        """)
+        exec("""
+        CREATE TABLE IF NOT EXISTS outbox (id TEXT PRIMARY KEY, account TEXT NOT NULL, sender TEXT NOT NULL, recipients TEXT NOT NULL,
+            subject TEXT NOT NULL DEFAULT '', raw BLOB NOT NULL, send_at REAL NOT NULL, state TEXT NOT NULL DEFAULT 'waiting',
+            error TEXT NOT NULL DEFAULT '', answering INTEGER NOT NULL DEFAULT 0, created REAL NOT NULL)
+        """)
+        exec("""
+        CREATE TABLE IF NOT EXISTS pending (id INTEGER PRIMARY KEY AUTOINCREMENT, account TEXT NOT NULL, mailbox TEXT NOT NULL, uid INTEGER NOT NULL,
+            kind TEXT NOT NULL, argument TEXT NOT NULL DEFAULT '', tries INTEGER NOT NULL DEFAULT 0)
+        """)
+        exec("""
+        CREATE TABLE IF NOT EXISTS pop_mail (account TEXT NOT NULL, uidl TEXT NOT NULL, message INTEGER NOT NULL DEFAULT 0,
+            got REAL NOT NULL DEFAULT 0, listed REAL NOT NULL DEFAULT 0, place INTEGER NOT NULL DEFAULT 0, size INTEGER NOT NULL DEFAULT 0,
+            doomed INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (account, uidl))
+        """)
+        hasWordSearch = exec("CREATE VIRTUAL TABLE IF NOT EXISTS mail_words USING fts5(subject, people, body, tokenize='unicode61 remove_diacritics 2')")
+        lockOldSources()
+    }
+
+    deinit { sqlite3_close(db) }
+
+    /// Copies an unlocked database, page by page, into a new locked one.
+    /// - Returns: false when it could not be done; then no locked file is left behind.
+    @discardableResult
+    private static func lockOld(_ old: String, into path: String, with seal: MailSeal) -> Bool {
+        let manager = FileManager.default
+        let fresh = path + ".new"
+        func clear() { for suffix in ["", "-wal", "-shm", "-journal"] { try? manager.removeItem(atPath: fresh + suffix) } }
+        clear()
+        guard LockedFiles.use(seal.pages, for: fresh) else { return false }
+        defer { LockedFiles.forget(fresh) }
+        var from: OpaquePointer?, to: OpaquePointer?
+        var done = false
+        if sqlite3_open_v2(old, &from, SQLITE_OPEN_READWRITE, nil) == SQLITE_OK,
+           sqlite3_open_v2(fresh, &to, SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE, LockedFiles.name) == SQLITE_OK,
+           let copy = sqlite3_backup_init(to, "main", from, "main") {
+            let step = sqlite3_backup_step(copy, -1)
+            done = sqlite3_backup_finish(copy) == SQLITE_OK && step == SQLITE_DONE
+        }
+        sqlite3_close(from)
+        sqlite3_close(to)
+        guard done, (try? manager.moveItem(atPath: fresh, toPath: path)) != nil else {
+            clear()
+            return false
+        }
+        clear()
+        return true
+    }
+
+    /// Mail sources saved before mail was locked are sealed one at a time, off the main thread.
+    private func lockOldSources() {
+        let root = folder.appendingPathComponent("raw")
+        guard FileManager.default.fileExists(atPath: root.path) else { return }
+        DispatchQueue.global(qos: .utility).async { [weak self] in
+            let manager = FileManager.default
+            for account in (try? manager.contentsOfDirectory(at: root, includingPropertiesForKeys: nil)) ?? [] {
+                for file in (try? manager.contentsOfDirectory(at: account, includingPropertiesForKeys: nil)) ?? [] where file.pathExtension == "eml" {
+                    guard let self else { return }
+                    guard let id = Int64(file.deletingPathExtension().lastPathComponent) else {
+                        try? manager.removeItem(at: file)
+                        continue
+                    }
+                    // Reading it seals it. A source no mail here belongs to is just removed.
+                    if self.raw(id: id) == nil { try? manager.removeItem(at: file) }
+                }
+            }
+        }
+    }
+
+    // MARK: Folders
+
+    /// Takes the server's list of folders: new ones are added, ones that are gone lose their mail here too.
+    public func saveMailboxes(account: String, _ boxes: [MailBox]) {
+        lock.lock(); defer { lock.unlock() }
+        exec("BEGIN")
+        let old = Set(queryRows("SELECT path FROM mailboxes WHERE account = ?", [account]).compactMap { $0[0] as? String })
+        for box in boxes {
+            run("""
+            INSERT INTO mailboxes (account, path, name, role) VALUES (?, ?, ?, ?)
+            ON CONFLICT (account, path) DO UPDATE SET name = excluded.name, role = excluded.role
+            """, [account, box.path, box.name, box.role])
+            run("UPDATE messages SET role = ? WHERE account = ? AND mailbox = ? AND role != ?", [box.role, account, box.path, box.role])
+        }
+        for gone in old.subtracting(boxes.map(\.path)) {
+            dropMessages(account: account, mailbox: gone)
+            run("DELETE FROM mailboxes WHERE account = ? AND path = ?", [account, gone])
+        }
+        exec("COMMIT")
+    }
+
+    public func mailboxes(account: String? = nil) -> [MailBox] {
+        lock.lock(); defer { lock.unlock() }
+        let rows = account.map { queryRows("SELECT account, path, name, role, uidvalidity, uidnext FROM mailboxes WHERE account = ? ORDER BY name", [$0]) }
+            ?? queryRows("SELECT account, path, name, role, uidvalidity, uidnext FROM mailboxes ORDER BY account, name", [])
+        return rows.map { MailBox(account: text($0[0]), path: text($0[1]), name: text($0[2]), role: text($0[3]), uidValidity: int($0[4]), uidNext: int($0[5])) }
+    }
+
+    public func mailbox(account: String, role: String) -> MailBox? {
+        mailboxes(account: account).first { $0.role == role }
+    }
+
+    public func mailbox(account: String, path: String) -> MailBox? {
+        mailboxes(account: account).first { $0.path == path }
+    }
+
+    /// Notes where the server's numbering stands. A new `uidValidity` means every number changed: the folder's
+    /// mail is dropped here and fetched again.
+    /// - Returns: true when the folder was emptied.
+    @discardableResult
+    public func setMailboxState(account: String, path: String, uidValidity: Int64, uidNext: Int64) -> Bool {
+        lock.lock(); defer { lock.unlock() }
+        let old = queryRows("SELECT uidvalidity FROM mailboxes WHERE account = ? AND path = ?", [account, path]).first.map { int($0[0]) } ?? 0
+        let changed = old != 0 && old != uidValidity
+        if changed { dropMessages(account: account, mailbox: path) }
+        run("UPDATE mailboxes SET uidvalidity = ?, uidnext = ? WHERE account = ? AND path = ?", [uidValidity, uidNext, account, path])
+        return changed
+    }
+
+    // MARK: Messages
+
+    /// Adds mail from the server's list, or updates the flags of mail already here.
+    /// - Parameter own: the user's own addresses, to tell their mail from everyone else's.
+    /// - Returns: the rows that are new.
+    @discardableResult
+    public func upsert(_ incoming: [MailIncoming], account: String, mailbox: String, own: [String]) -> [Int64] {
+        lock.lock(); defer { lock.unlock() }
+        let role = queryRows("SELECT role FROM mailboxes WHERE account = ? AND path = ?", [account, mailbox]).first.map { text($0[0]) } ?? ""
+        let mine = Set(own.map { $0.lowercased() })
+        var added: [Int64] = []
+        exec("BEGIN")
+        for mail in incoming {
+            if let row = queryRows("SELECT id FROM messages WHERE account = ? AND mailbox = ? AND uid = ?", [account, mailbox, Int64(mail.uid)]).first {
+                writeFlags(id: int(row[0]), mail.flags)
+                continue
+            }
+            let thread = threadFor(mail, account: account)
+            let from = mail.from.address.lowercased()
+            let fromMe = mine.contains(from)
+            let direct = mail.to.contains { mine.contains($0.address.lowercased()) }
+            let flags = Set(mail.flags.map { $0.lowercased() })
+            run("""
+            INSERT INTO messages (account, mailbox, role, uid, message_id, in_reply_to, refs, thread, subject, from_name, from_addr, to_json, cc_json,
+                reply_to, date, size, flags, seen, flagged, answered, draft, attach, kind, mine, direct, headers)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """, [account, mailbox, role, Int64(mail.uid), mail.messageID, mail.inReplyTo, mail.references.joined(separator: " "), thread,
+                  mail.subject, mail.from.name, from, json(mail.to), json(mail.cc), mail.replyTo, mail.date.timeIntervalSince1970, mail.size,
+                  mail.flags.joined(separator: " "), flags.contains("\\seen") ? 1 : 0, flags.contains("\\flagged") ? 1 : 0,
+                  flags.contains("\\answered") ? 1 : 0, flags.contains("\\draft") || role == "drafts" ? 1 : 0, mail.hasAttachments ? 1 : 0,
+                  mail.kind, fromMe ? 1 : 0, direct ? 1 : 0, json(mail.headers)])
+            let id = sqlite3_last_insert_rowid(db)
+            added.append(id)
+            if hasWordSearch {
+                let people = ([mail.from] + mail.to + mail.cc).map { $0.name + " " + $0.address }.joined(separator: " ")
+                run("INSERT INTO mail_words (rowid, subject, people, body) VALUES (?, ?, ?, '')", [id, mail.subject, people])
+            }
+            let when = mail.date.timeIntervalSince1970
+            if fromMe {
+                for person in mail.to + mail.cc where !person.address.isEmpty { notePerson(person, written: true, when: when) }
+            } else if !from.isEmpty {
+                notePerson(MailPerson(name: mail.from.name, address: from), written: false, when: when)
+            }
+        }
+        exec("COMMIT")
+        return added
+    }
+
+    /// The conversation a new mail belongs to: the one any mail it names is in, else a new one.
+    private func threadFor(_ mail: MailIncoming, account: String) -> String {
+        var ids = ([mail.messageID, mail.inReplyTo] + mail.references).filter { !$0.isEmpty }
+        if !mail.serverThread.isEmpty { ids.append("server:" + mail.serverThread) }
+        var found: [String] = []
+        for id in ids {
+            if let row = queryRows("SELECT thread FROM thread_ids WHERE account = ? AND message_id = ?", [account, id]).first {
+                let thread = text(row[0])
+                if !found.contains(thread) { found.append(thread) }
+            }
+        }
+        let thread = found.first ?? UUID().uuidString
+        // A mail that names two conversations joins them into one.
+        for other in found.dropFirst() {
+            run("UPDATE messages SET thread = ? WHERE account = ? AND thread = ?", [thread, account, other])
+            run("UPDATE thread_ids SET thread = ? WHERE account = ? AND thread = ?", [thread, account, other])
+            run("UPDATE OR REPLACE snoozes SET thread = ? WHERE account = ? AND thread = ?", [thread, account, other])
+        }
+        for id in ids {
+            run("INSERT OR REPLACE INTO thread_ids (account, message_id, thread) VALUES (?, ?, ?)", [account, id, thread])
+        }
+        return thread
+    }
+
+    private func notePerson(_ person: MailPerson, written: Bool, when: Double) {
+        let address = person.address.lowercased()
+        run("""
+        INSERT INTO people (address, name, written, received, last) VALUES (?, ?, ?, ?, ?)
+        ON CONFLICT (address) DO UPDATE SET
+            name = CASE WHEN excluded.name != '' AND excluded.last >= people.last THEN excluded.name ELSE people.name END,
+            written = people.written + excluded.written, received = people.received + excluded.received, last = MAX(people.last, excluded.last)
+        """, [address, person.name, written ? 1 : 0, written ? 0 : 1, when])
+    }
+
+    private func writeFlags(id: Int64, _ flags: [String]) {
+        let set = Set(flags.map { $0.lowercased() })
+        run("UPDATE messages SET flags = ?, seen = ?, flagged = ?, answered = ? WHERE id = ?",
+            [flags.joined(separator: " "), set.contains("\\seen") ? 1 : 0, set.contains("\\flagged") ? 1 : 0, set.contains("\\answered") ? 1 : 0, id])
+    }
+
+    /// Takes the server's word on flags for mail already here.
+    public func setFlags(account: String, mailbox: String, _ flags: [(uid: UInt32, flags: [String])]) {
+        lock.lock(); defer { lock.unlock() }
+        exec("BEGIN")
+        for item in flags {
+            if let row = queryRows("SELECT id FROM messages WHERE account = ? AND mailbox = ? AND uid = ?", [account, mailbox, Int64(item.uid)]).first {
+                writeFlags(id: int(row[0]), item.flags)
+            }
+        }
+        exec("COMMIT")
+    }
+
+    /// Changes one flag here at once, so the list answers the click without waiting for the server.
+    public func setFlag(_ flag: String, on: Bool, ids: [Int64]) {
+        lock.lock(); defer { lock.unlock() }
+        exec("BEGIN")
+        for id in ids {
+            guard let row = queryRows("SELECT flags FROM messages WHERE id = ?", [id]).first else { continue }
+            var flags = text(row[0]).split(separator: " ").map(String.init).filter { $0.lowercased() != flag.lowercased() }
+            if on { flags.append(flag) }
+            writeFlags(id: id, flags)
+        }
+        exec("COMMIT")
+    }
+
+    public func uids(account: String, mailbox: String) -> [UInt32] {
+        lock.lock(); defer { lock.unlock() }
+        return queryRows("SELECT uid FROM messages WHERE account = ? AND mailbox = ? ORDER BY uid", [account, mailbox]).map { UInt32(int($0[0])) }
+    }
+
+    /// Mail the server no longer has in this folder.
+    public func remove(account: String, mailbox: String, uids: [UInt32]) {
+        lock.lock(); defer { lock.unlock() }
+        exec("BEGIN")
+        for uid in uids {
+            for row in queryRows("SELECT id FROM messages WHERE account = ? AND mailbox = ? AND uid = ?", [account, mailbox, Int64(uid)]) {
+                dropMessage(id: int(row[0]), account: account)
+            }
+        }
+        exec("COMMIT")
+    }
+
+    /// Takes mail out of the lists at once (it was archived, moved or deleted here); the server hears next.
+    public func removeNow(ids: [Int64]) {
+        lock.lock(); defer { lock.unlock() }
+        exec("BEGIN")
+        for id in ids {
+            guard let row = queryRows("SELECT account FROM messages WHERE id = ?", [id]).first else { continue }
+            dropMessage(id: id, account: text(row[0]))
+        }
+        exec("COMMIT")
+    }
+
+    private func dropMessage(id: Int64, account: String) {
+        run("DELETE FROM messages WHERE id = ?", [id])
+        if hasWordSearch { run("DELETE FROM mail_words WHERE rowid = ?", [id]) }
+        // A number can be given to a new mail later: nothing of the old one may stay under it.
+        for table in ["group_mail", "group_judged"] { run("DELETE FROM \(table) WHERE message = ?", [id]) }
+        run("DELETE FROM mail_meaning WHERE id = ?", [id])
+        try? FileManager.default.removeItem(at: rawFile(id: id, account: account))
+        try? FileManager.default.removeItem(at: oldRawFile(id: id, account: account))
+    }
+
+    private func dropMessages(account: String, mailbox: String) {
+        for row in queryRows("SELECT id FROM messages WHERE account = ? AND mailbox = ?", [account, mailbox]) { dropMessage(id: int(row[0]), account: account) }
+    }
+
+    /// Forgets an account: its folders, its mail and what waited to go out.
+    public func forget(account: String) {
+        lock.lock(); defer { lock.unlock() }
+        exec("BEGIN")
+        if hasWordSearch { run("DELETE FROM mail_words WHERE rowid IN (SELECT id FROM messages WHERE account = ?)", [account]) }
+        for table in ["group_mail", "group_judged"] { run("DELETE FROM \(table) WHERE message IN (SELECT id FROM messages WHERE account = ?)", [account]) }
+        run("DELETE FROM mail_meaning WHERE id IN (SELECT id FROM messages WHERE account = ?)", [account])
+        for table in ["messages", "mailboxes", "thread_ids", "snoozes", "outbox", "pending", "pop_mail"] { run("DELETE FROM \(table) WHERE account = ?", [account]) }
+        exec("COMMIT")
+        try? FileManager.default.removeItem(at: folder.appendingPathComponent("raw").appendingPathComponent(Self.safe(account)))
+    }
+
+    // MARK: Bodies
+
+    private static func safe(_ name: String) -> String {
+        String(name.map { $0.isLetter || $0.isNumber || $0 == "-" ? $0 : "_" })
+    }
+
+    /// A mail's whole source, sealed.
+    private func rawFile(id: Int64, account: String) -> URL {
+        folder.appendingPathComponent("raw").appendingPathComponent(Self.safe(account)).appendingPathComponent("\(id).sealed")
+    }
+
+    /// Where a source was kept before mail was locked.
+    private func oldRawFile(id: Int64, account: String) -> URL {
+        folder.appendingPathComponent("raw").appendingPathComponent(Self.safe(account)).appendingPathComponent("\(id).eml")
+    }
+
+    /// What a sealed source is bound to: it opens only as this mail's.
+    private func rawName(id: Int64, account: String) -> String { "raw/\(account)/\(id)" }
+
+    /// What reading a mail's body found out about it.
+    public struct BodyFacts: Sendable {
+        public var text: String
+        public var snippet: String
+        public var kind: String?
+        public var asks: Bool
+        public var code: String
+        public var link: String
+        public var hasAttachments: Bool?
+
+        public init(text: String, snippet: String, kind: String? = nil, asks: Bool = false, code: String = "", link: String = "", hasAttachments: Bool? = nil) {
+            self.text = text
+            self.snippet = snippet
+            self.kind = kind
+            self.asks = asks
+            self.code = code
+            self.link = link
+            self.hasAttachments = hasAttachments
+        }
+    }
+
+    /// Keeps a mail's whole source on disk, and what was learned from it in the lists and the search.
+    public func saveBody(id: Int64, raw: Data, facts: BodyFacts) {
+        lock.lock(); defer { lock.unlock() }
+        guard let row = queryRows("SELECT account, subject, from_name, from_addr, to_json, cc_json FROM messages WHERE id = ?", [id]).first else { return }
+        let account = text(row[0])
+        let file = rawFile(id: id, account: account)
+        guard let sealed = seal?.seal(raw, name: rawName(id: id, account: account)) else { return }
+        try? FileManager.default.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try? sealed.write(to: file, options: .atomic)
+        try? FileManager.default.removeItem(at: oldRawFile(id: id, account: account))
+        run("UPDATE messages SET has_body = 1, snippet = ?, asks = ?, code = ?, link = ? WHERE id = ?",
+            [facts.snippet, facts.asks ? 1 : 0, facts.code, facts.link, id])
+        if let kind = facts.kind { run("UPDATE messages SET kind = ? WHERE id = ?", [kind, id]) }
+        if let attach = facts.hasAttachments { run("UPDATE messages SET attach = ? WHERE id = ?", [attach ? 1 : 0, id]) }
+        if hasWordSearch {
+            let people = ([MailPerson(name: text(row[2]), address: text(row[3]))] + people(text(row[4])) + people(text(row[5])))
+                .map { $0.name + " " + $0.address }.joined(separator: " ")
+            run("DELETE FROM mail_words WHERE rowid = ?", [id])
+            run("INSERT INTO mail_words (rowid, subject, people, body) VALUES (?, ?, ?, ?)", [id, text(row[1]), people, String(facts.text.prefix(200_000))])
+        }
+        // Its text is here now: its meaning is made again from the whole of it.
+        run("DELETE FROM mail_meaning WHERE id = ?", [id])
+    }
+
+    /// The whole source of a mail, when it was fetched.
+    public func raw(id: Int64) -> Data? {
+        lock.lock(); defer { lock.unlock() }
+        guard let seal, let row = queryRows("SELECT account FROM messages WHERE id = ?", [id]).first else { return nil }
+        let account = text(row[0])
+        let file = rawFile(id: id, account: account), name = rawName(id: id, account: account)
+        if let sealed = try? Data(contentsOf: file) { return seal.open(sealed, name: name) }
+        // Saved before mail was locked: seal it now, and remove the unlocked copy.
+        let old = oldRawFile(id: id, account: account)
+        guard let plain = try? Data(contentsOf: old) else { return nil }
+        if let sealed = seal.seal(plain, name: name), (try? sealed.write(to: file, options: .atomic)) != nil {
+            try? FileManager.default.removeItem(at: old)
+        }
+        return plain
+    }
+
+    /// Mail in a folder whose body is not here yet, newest first.
+    public func withoutBody(account: String, mailbox: String, limit: Int, smallerThan: Int) -> [MailRow] {
+        lock.lock(); defer { lock.unlock() }
+        return rows("WHERE account = ? AND mailbox = ? AND has_body = 0 AND size < ? ORDER BY date DESC LIMIT ?", [account, mailbox, smallerThan, limit])
+    }
+
+    // MARK: Lists
+
+    private static let columns = """
+        id, account, mailbox, role, uid, message_id, in_reply_to, refs, thread, subject, from_name, from_addr, to_json, cc_json, reply_to, date, size,
+        flags, seen, flagged, answered, draft, attach, snippet, kind, asks, mine, code, link, headers, has_body
+        """
+
+    private func row(_ r: [Any?]) -> MailRow {
+        MailRow(id: int(r[0]), account: text(r[1]), mailbox: text(r[2]), role: text(r[3]), uid: UInt32(int(r[4])), messageID: text(r[5]),
+                inReplyTo: text(r[6]), references: text(r[7]).split(separator: " ").map(String.init), thread: text(r[8]), subject: text(r[9]),
+                from: MailPerson(name: text(r[10]), address: text(r[11])), to: people(text(r[12])), cc: people(text(r[13])), replyTo: text(r[14]),
+                date: Date(timeIntervalSince1970: real(r[15])), size: Int(int(r[16])), flags: text(r[17]).split(separator: " ").map(String.init),
+                seen: int(r[18]) != 0, flagged: int(r[19]) != 0, answered: int(r[20]) != 0, draft: int(r[21]) != 0, hasAttachments: int(r[22]) != 0,
+                snippet: text(r[23]), kind: text(r[24]), asks: int(r[25]) != 0, mine: int(r[26]) != 0, code: text(r[27]), link: text(r[28]),
+                headers: (try? JSONDecoder().decode([String: String].self, from: Data(text(r[29]).utf8))) ?? [:], hasBody: int(r[30]) != 0)
+    }
+
+    private func rows(_ tail: String, _ args: [Any]) -> [MailRow] {
+        queryRows("SELECT \(Self.columns) FROM messages \(tail)", args).map(row)
+    }
+
+    public func message(id: Int64) -> MailRow? {
+        lock.lock(); defer { lock.unlock() }
+        return rows("WHERE id = ?", [id]).first
+    }
+
+    public func message(account: String, mailbox: String, uid: UInt32) -> MailRow? {
+        lock.lock(); defer { lock.unlock() }
+        return rows("WHERE account = ? AND mailbox = ? AND uid = ?", [account, mailbox, Int64(uid)]).first
+    }
+
+    /// Every mail of a conversation, oldest first. A mail that sits in two folders (Gmail's All Mail) shows once.
+    public func messages(thread: String, account: String, withTrash: Bool = false) -> [MailRow] {
+        lock.lock(); defer { lock.unlock() }
+        let all = rows("WHERE account = ? AND thread = ? ORDER BY date, id", [account, thread])
+        let order = ["inbox": 0, "sent": 1, "drafts": 2, "": 3, "archive": 4, "all": 5, "flagged": 6, "junk": 7, "trash": 8]
+        var best: [String: MailRow] = [:]
+        var keys: [String] = []
+        for mail in all where withTrash || (mail.role != "trash" && mail.role != "junk") {
+            let key = mail.messageID.isEmpty ? "row-\(mail.id)" : mail.messageID
+            if let had = best[key] {
+                if (order[mail.role] ?? 3) < (order[had.role] ?? 3) { best[key] = mail }
+            } else {
+                best[key] = mail
+                keys.append(key)
+            }
+        }
+        return keys.compactMap { best[$0] }
+    }
+
+    /// The copies of one mail in other folders (the same Message-ID), so an action can reach each of them.
+    public func copies(of mail: MailRow) -> [MailRow] {
+        lock.lock(); defer { lock.unlock() }
+        guard !mail.messageID.isEmpty else { return [mail] }
+        return rows("WHERE account = ? AND message_id = ?", [mail.account, mail.messageID])
+    }
+
+    private func scope(_ query: MailListQuery, now: Double) -> (sql: String, args: [Any]) {
+        let notSnoozed = "NOT EXISTS (SELECT 1 FROM snoozes s WHERE s.account = m.account AND s.thread = m.thread AND s.until > \(now))"
+        let notRefused = "m.from_addr NOT IN (SELECT address FROM senders WHERE verdict = 'no')"
+        func ofAccount(_ account: String?) -> (String, [Any]) { account.map { (" AND m.account = ?", [$0 as Any]) } ?? ("", []) }
+        // Groups you keep out of the inbox: your own, and the sorts of mail ("kind:receipt") you filed away.
+        let notKeptOut = "m.id NOT IN (SELECT gm.message FROM group_mail gm JOIN group_out o ON o.grp = gm.grp) "
+            + "AND ('kind:' || m.kind) NOT IN (SELECT grp FROM group_out)"
+        switch query {
+        case .inbox(let account):
+            let (sql, args) = ofAccount(account)
+            return ("m.role = 'inbox' AND \(notSnoozed) AND \(notRefused) AND \(notKeptOut)" + sql, args)
+        case .group(let id):
+            return ("m.role = 'inbox' AND \(notSnoozed) AND \(notRefused) AND m.id IN (SELECT message FROM group_mail WHERE grp = ?)", [id])
+        case .kind(let kind, let account):
+            let (sql, args) = ofAccount(account)
+            return ("m.role = 'inbox' AND m.kind = ? AND \(notSnoozed) AND \(notRefused)" + sql, [kind] + args)
+        case .role(let role, let account):
+            let (sql, args) = ofAccount(account)
+            // Gmail keeps archived mail in All Mail; mail still in the inbox is not "archived".
+            if role == "archive" {
+                return ("(m.role = 'archive' OR (m.role = 'all' AND m.mine = 0 AND NOT EXISTS (SELECT 1 FROM messages i WHERE i.account = m.account "
+                        + "AND i.message_id = m.message_id AND i.role = 'inbox')))" + sql, args)
+            }
+            return ("m.role = ?" + sql, [role] + args)
+        case .mailbox(let account, let path):
+            return ("m.account = ? AND m.mailbox = ?", [account, path])
+        case .needsReply:
+            return ("""
+            m.role = 'inbox' AND m.mine = 0 AND m.kind = 'person' AND m.asks = 1 AND m.answered = 0 AND m.direct = 1 AND m.date > \(now - 30 * 86400)
+            AND \(notSnoozed) AND \(notRefused)
+            AND m.date >= (SELECT MAX(x.date) FROM messages x WHERE x.account = m.account AND x.thread = m.thread AND x.role IN ('inbox', 'sent', 'archive', 'all'))
+            """, [])
+        case .waiting(let olderThan):
+            return ("""
+            m.role = 'sent' AND m.asks = 1 AND m.date < \(now - olderThan) AND m.date > \(now - 45 * 86400)
+            AND m.date >= (SELECT MAX(x.date) FROM messages x WHERE x.account = m.account AND x.thread = m.thread AND x.role IN ('inbox', 'sent', 'archive', 'all'))
+            """, [])
+        case .snoozed:
+            return ("m.role IN ('inbox', 'archive', 'all') AND EXISTS (SELECT 1 FROM snoozes s WHERE s.account = m.account AND s.thread = m.thread AND s.until > \(now))", [])
+        case .flagged:
+            return ("m.flagged = 1 AND m.role NOT IN ('trash', 'junk')", [])
+        case .screener:
+            return ("""
+            m.role = 'inbox' AND m.mine = 0 AND m.kind = 'person' AND m.date > \(now - 14 * 86400)
+            AND m.from_addr NOT IN (SELECT address FROM senders WHERE verdict != '')
+            AND m.from_addr NOT IN (SELECT address FROM people WHERE written > 0)
+            AND NOT EXISTS (SELECT 1 FROM messages o WHERE o.from_addr = m.from_addr AND o.date < m.date - 14 * 86400)
+            """, [])
+        case .screenedOut:
+            return ("m.role = 'inbox' AND m.from_addr IN (SELECT address FROM senders WHERE verdict = 'no')", [])
+        case .search(let words):
+            let (match, filters, args) = Self.search(words)
+            var sql = "m.role NOT IN ('trash', 'junk')" + filters
+            var all = args
+            if !match.isEmpty {
+                if hasWordSearch {
+                    sql += " AND m.id IN (SELECT rowid FROM mail_words WHERE mail_words MATCH ?)"
+                    all.append(match)
+                } else {
+                    sql += " AND (m.subject LIKE ? OR m.from_name LIKE ? OR m.from_addr LIKE ? OR m.snippet LIKE ?)"
+                    all += Array(repeating: "%" + words + "%" as Any, count: 4)
+                }
+            }
+            return (sql, all)
+        case .site(let site):
+            let name = site.lowercased()
+            return ("m.role NOT IN ('trash', 'junk', 'sent', 'drafts') AND (m.from_addr LIKE ? OR m.from_addr LIKE ?)", ["%@" + name, "%." + name])
+        }
+    }
+
+    /// Turns what was typed into a search: plain words must all be there (the last one may be a start of a word);
+    /// "from:ana", "to:", "subject:", "has:attachment", "is:unread", "is:flagged" narrow it down.
+    static func search(_ typed: String) -> (match: String, filters: String, args: [Any]) {
+        var terms: [String] = []
+        var filters = ""
+        var args: [Any] = []
+        func quoted(_ word: String) -> String { "\"" + word.replacingOccurrences(of: "\"", with: "\"\"") + "\"" }
+        for word in typed.split(whereSeparator: { $0 == " " || $0 == "\n" || $0 == "\t" }).map(String.init) {
+            let lower = word.lowercased()
+            if lower == "has:attachment" || lower == "has:file" { filters += " AND m.attach = 1"; continue }
+            if lower == "is:unread" { filters += " AND m.seen = 0"; continue }
+            if lower == "is:read" { filters += " AND m.seen = 1"; continue }
+            if lower == "is:flagged" || lower == "is:starred" { filters += " AND m.flagged = 1"; continue }
+            if lower.hasPrefix("from:"), word.count > 5 {
+                filters += " AND (m.from_addr LIKE ? OR m.from_name LIKE ?)"
+                args += Array(repeating: "%" + word.dropFirst(5) + "%" as Any, count: 2)
+                continue
+            }
+            if lower.hasPrefix("to:"), word.count > 3 {
+                filters += " AND (m.to_json LIKE ? OR m.cc_json LIKE ?)"
+                args += Array(repeating: "%" + word.dropFirst(3) + "%" as Any, count: 2)
+                continue
+            }
+            if lower.hasPrefix("subject:"), word.count > 8 {
+                filters += " AND m.subject LIKE ?"
+                args.append("%" + word.dropFirst(8) + "%")
+                continue
+            }
+            let clean = String(word.unicodeScalars.filter { CharacterSet.alphanumerics.contains($0) || $0 == "@" || $0 == "." || $0 == "-" || $0 == "_" })
+            if !clean.isEmpty { terms.append(clean) }
+        }
+        var match = terms.dropLast().map(quoted).joined(separator: " ")
+        if let last = terms.last { match += (match.isEmpty ? "" : " ") + quoted(last) + "*" }
+        return (match, filters, args)
+    }
+
+    /// The conversations of a list, newest first.
+    public func threads(_ query: MailListQuery, limit: Int = 200, offset: Int = 0, now: Date = Date()) -> [MailThreadRow] {
+        lock.lock(); defer { lock.unlock() }
+        let stamp = now.timeIntervalSince1970
+        let (where_, args) = scope(query, now: stamp)
+        let columns = Self.columns.split(separator: ",").map { "m." + $0.trimmingCharacters(in: .whitespacesAndNewlines) }.joined(separator: ", ")
+        let sql = """
+        SELECT \(columns), t.total, t.unread, t.flagged, t.attach,
+            (SELECT until FROM snoozes s WHERE s.account = m.account AND s.thread = m.thread)
+        FROM messages m JOIN (
+            SELECT m.account AS account, m.thread AS thread, MAX(m.date) AS latest, COUNT(*) AS total, SUM(m.seen = 0) AS unread,
+                MAX(m.flagged) AS flagged, MAX(m.attach) AS attach
+            FROM messages m WHERE \(where_) GROUP BY m.account, m.thread
+        ) t ON m.account = t.account AND m.thread = t.thread AND m.date = t.latest
+        WHERE \(where_) ORDER BY t.latest DESC, m.id DESC LIMIT ? OFFSET ?
+        """
+        var seen = Set<String>()
+        var out: [MailThreadRow] = []
+        for r in queryRows(sql, args + args + [limit, offset]) {
+            let mail = row(Array(r[0..<31]))
+            guard seen.insert(mail.account + "\u{1}" + mail.thread).inserted else { continue }
+            let until = r[35].map { real($0) } ?? 0
+            out.append(MailThreadRow(latest: mail, count: Int(int(r[31])), unread: Int(int(r[32])), flagged: int(r[33]) != 0,
+                                     hasAttachments: int(r[34]) != 0, snoozedUntil: until > stamp ? Date(timeIntervalSince1970: until) : nil))
+        }
+        return out
+    }
+
+    /// How many conversations a list holds (for the small numbers beside the lists).
+    public func count(_ query: MailListQuery, unreadOnly: Bool = false, now: Date = Date()) -> Int {
+        lock.lock(); defer { lock.unlock() }
+        let (where_, args) = scope(query, now: now.timeIntervalSince1970)
+        let sql = "SELECT COUNT(*) FROM (SELECT 1 FROM messages m WHERE \(where_)\(unreadOnly ? " AND m.seen = 0" : "") GROUP BY m.account, m.thread)"
+        return queryRows(sql, args).first.map { Int(int($0[0])) } ?? 0
+    }
+
+    /// Mail with a sign-in code or link that came in a moment ago, newest first.
+    public func recentSigns(since: Date) -> [MailRow] {
+        lock.lock(); defer { lock.unlock() }
+        return rows("WHERE role = 'inbox' AND (code != '' OR link != '') AND date > ? ORDER BY date DESC LIMIT 20", [since.timeIntervalSince1970])
+    }
+
+    /// The newest mail of all inboxes (for the sidebar's Mail section and new-mail notices).
+    public func newest(limit: Int, unreadOnly: Bool = false) -> [MailRow] {
+        lock.lock(); defer { lock.unlock() }
+        return rows("WHERE role = 'inbox' \(unreadOnly ? "AND seen = 0 " : "")AND from_addr NOT IN (SELECT address FROM senders WHERE verdict = 'no') ORDER BY date DESC LIMIT ?", [limit])
+    }
+
+    /// Mail you sent, newest first: what "write like me" learns from.
+    public func sent(account: String?, limit: Int) -> [MailRow] {
+        lock.lock(); defer { lock.unlock() }
+        if let account { return rows("WHERE role = 'sent' AND account = ? AND has_body = 1 ORDER BY date DESC LIMIT ?", [account, limit]) }
+        return rows("WHERE role = 'sent' AND has_body = 1 ORDER BY date DESC LIMIT ?", [limit])
+    }
+
+    // MARK: Questions about your mail
+
+    /// Mail whose text is here but whose meaning is not made yet, newest first: its subject and how it starts.
+    public func withoutMeaning(limit: Int) -> [(id: Int64, subject: String, text: String)] {
+        lock.lock(); defer { lock.unlock() }
+        let body = hasWordSearch ? "COALESCE((SELECT substr(w.body, 1, 900) FROM mail_words w WHERE w.rowid = m.id), m.snippet)" : "m.snippet"
+        return queryRows("""
+        SELECT m.id, m.subject, \(body) FROM messages m
+        WHERE m.has_body = 1 AND m.role NOT IN ('trash', 'junk', 'drafts') AND m.id NOT IN (SELECT id FROM mail_meaning)
+        ORDER BY m.date DESC LIMIT ?
+        """, [limit]).map { (int($0[0]), text($0[1]), text($0[2])) }
+    }
+
+    public func saveMeaning(_ vectors: [(id: Int64, vector: Data)]) {
+        guard !vectors.isEmpty else { return }
+        lock.lock(); defer { lock.unlock() }
+        exec("BEGIN")
+        for item in vectors { run("INSERT OR REPLACE INTO mail_meaning (id, vec) VALUES (?, ?)", [item.id, item.vector]) }
+        exec("COMMIT")
+    }
+
+    /// How far the reading for questions has come: mails with a meaning, and mails that can have one.
+    public func meaningProgress() -> (done: Int, all: Int) {
+        lock.lock(); defer { lock.unlock() }
+        let done = queryRows("SELECT COUNT(*) FROM mail_meaning", []).first.map { Int(int($0[0])) } ?? 0
+        let all = queryRows("SELECT COUNT(*) FROM messages WHERE has_body = 1 AND role NOT IN ('trash', 'junk', 'drafts')", []).first.map { Int(int($0[0])) } ?? 0
+        return (min(done, all), all)
+    }
+
+    /// The addresses a name in a question stands for: senders with it in their name or address, and people whose
+    /// mails carry it again and again (a company that is only named in a signature).
+    private func senders(named name: String) -> [String] {
+        let wanted = name.lowercased().filter { $0 != "%" && $0 != "_" && $0 != "\"" }.trimmingCharacters(in: .whitespaces)
+        guard wanted.count >= 2 else { return [] }
+        let parts = wanted.split(separator: " ").map(String.init)
+        var sql = "SELECT from_addr, COUNT(*) FROM messages WHERE mine = 0 AND from_addr != '' AND ("
+        var args: [Any] = []
+        if parts.count > 1 {
+            // Every part in the name ("jon park"), or the parts in a row in the address ("jon.park@").
+            let everyPart: String = parts.map { _ in "from_name LIKE ?" }.joined(separator: " AND ")
+            sql += "(\(everyPart)) OR from_addr LIKE ?"
+            for part in parts { args.append("%\(part)%") }
+            let inARow: String = parts.joined(separator: "%")
+            args.append("%\(inARow)%@%")
+        } else if wanted.count <= 3 {
+            // A short name only as a whole word, or as a part of the address between dots: "hp" is not "stephen".
+            sql += "from_name LIKE ? OR from_name LIKE ? OR from_name LIKE ? OR from_name LIKE ? OR from_addr LIKE ? OR from_addr LIKE ? OR from_addr LIKE ?"
+            args += [wanted, wanted + " %", "% " + wanted, "% " + wanted + " %", "%@" + wanted + ".%", "%." + wanted + ".%", wanted + "@%"]
+        } else {
+            sql += "from_name LIKE ? OR from_addr LIKE ?"
+            args += ["%\(wanted)%", "%\(wanted)%"]
+        }
+        sql += ") GROUP BY from_addr ORDER BY COUNT(*) DESC LIMIT 200"
+        var out = queryRows(sql, args).map { text($0[0]) }
+        // In signatures: people who are not found by name, but most of whose mails say the word.
+        if hasWordSearch, out.count < 200, wanted.unicodeScalars.allSatisfy({ CharacterSet.alphanumerics.contains($0) || $0 == " " }) {
+            let said = queryRows("""
+            SELECT m.from_addr, COUNT(*) FROM messages m WHERE m.mine = 0 AND m.from_addr != ''
+            AND m.id IN (SELECT rowid FROM mail_words WHERE mail_words MATCH ?) GROUP BY m.from_addr HAVING COUNT(*) >= 2 ORDER BY COUNT(*) DESC LIMIT 60
+            """, ["body : \"" + wanted + "\""])
+            for row in said where !out.contains(text(row[0])) {
+                let total = queryRows("SELECT COUNT(*) FROM messages WHERE mine = 0 AND has_body = 1 AND from_addr = ?", [text(row[0])]).first.map { int($0[0]) } ?? 0
+                if total > 0, Double(int(row[1])) / Double(total) >= 0.6 { out.append(text(row[0])) }
+            }
+        }
+        return out
+    }
+
+    /// The mails that best fit a question: by who wrote them and when, by its words, and by its meaning.
+    /// - Parameter meaning: the question's own meaning, when the Mac can make one.
+    public func ask(_ plan: MailAskPlan, meaning: Data? = nil, limit: Int = 40) -> MailAskFound {
+        lock.lock(); defer { lock.unlock() }
+        var found = MailAskFound()
+        var words = plan.words
+        var senders: [String] = []
+        for name in plan.who {
+            let matched = self.senders(named: name)
+            if matched.isEmpty {
+                // Nobody by that name: it is a word to look for.
+                words += name.split(separator: " ").map(String.init).filter { !words.contains($0) }
+            } else {
+                found.who.append(name)
+                senders += matched.filter { !senders.contains($0) }
+            }
+        }
+        senders = Array(senders.prefix(300))
+        found.senders = senders
+        found.words = words
+
+        var scope = "m.role NOT IN ('trash', 'junk', 'drafts')"
+        var args: [Any] = []
+        if !senders.isEmpty {
+            let marks = senders.map { _ in "?" }.joined(separator: ",")
+            if plan.mine {
+                // What you wrote to them counts too.
+                let to = senders.prefix(12)
+                let toThem: String = to.map { _ in "m.to_json LIKE ?" }.joined(separator: " OR ")
+                scope += " AND (m.from_addr IN (\(marks)) OR (m.mine = 1 AND (\(toThem))))"
+                for sender in senders { args.append(sender) }
+                for address in to { args.append("%\(address)%") }
+            } else {
+                scope += " AND m.from_addr IN (\(marks))"
+                args += senders.map { $0 as Any }
+            }
+        }
+        if let after = plan.after { scope += " AND m.date >= ?"; args.append(after.timeIntervalSince1970) }
+        if let before = plan.before { scope += " AND m.date < ?"; args.append(before.timeIntervalSince1970) }
+        found.inReach = queryRows("SELECT COUNT(*) FROM messages m WHERE \(scope)", args).first.map { Int(int($0[0])) } ?? 0
+        guard found.inReach > 0 else { return found }
+
+        // Each way of looking gives a list, the best first. A mail high on several lists wins.
+        var score: [Int64: Double] = [:]
+        func add(_ ids: [Int64], weight: Double) {
+            for (rank, id) in ids.enumerated() { score[id, default: 0] += weight / Double(60 + rank) }
+        }
+        var byWords: [Int64] = []
+        if !words.isEmpty {
+            if hasWordSearch {
+                let match = words.map { word -> String in
+                    let quoted = "\"" + word.replacingOccurrences(of: "\"", with: "") + "\""
+                    // The start of a longer word also finds "invoices" for "invoice".
+                    return word.count >= 4 && !word.contains(" ") ? quoted + "*" : quoted
+                }.joined(separator: " OR ")
+                byWords = queryRows("""
+                SELECT m.id FROM mail_words JOIN messages m ON m.id = mail_words.rowid
+                WHERE mail_words MATCH ? AND \(scope) ORDER BY bm25(mail_words, 5.0, 2.0, 1.0) LIMIT 150
+                """, [match] + args).map { int($0[0]) }
+            } else {
+                let like = words.map { _ in "(m.subject LIKE ? OR m.snippet LIKE ?)" }.joined(separator: " OR ")
+                var likeArgs: [Any] = args
+                for word in words { likeArgs.append("%\(word)%"); likeArgs.append("%\(word)%") }
+                byWords = queryRows("SELECT m.id FROM messages m WHERE \(scope) AND (\(like)) ORDER BY m.date DESC LIMIT 150", likeArgs).map { int($0[0]) }
+            }
+            add(byWords, weight: 1)
+        }
+        if let meaning {
+            var near: [(id: Int64, like: Double)] = []
+            for row in queryRows("SELECT v.id, v.vec FROM mail_meaning v JOIN messages m ON m.id = v.id WHERE \(scope)", args) {
+                guard let vector = row[1] as? Data else { continue }
+                let like = MailMeaning.likeness(meaning, vector)
+                // Far-off mail is not brought in by its meaning alone.
+                if like >= 0.3 { near.append((int(row[0]), like)) }
+            }
+            near.sort { $0.like > $1.like }
+            add(near.prefix(80).map(\.id), weight: 0.7)
+        }
+        // With a name or a time and nothing else, the newest mail in reach is what was asked for.
+        let narrowed = !senders.isEmpty || plan.after != nil || plan.before != nil
+        if narrowed || words.isEmpty {
+            let newest = queryRows("SELECT m.id FROM messages m WHERE \(scope) ORDER BY m.date DESC LIMIT 60", args).map { int($0[0]) }
+            add(newest, weight: words.isEmpty ? 1 : 0.25)
+        }
+        let best = score.sorted { ($0.value, $0.key) > ($1.value, $1.key) }.prefix(limit * 2).map(\.key)
+        var seen = Set<String>()
+        for id in best {
+            guard let mail = rows("WHERE id = ?", [id]).first else { continue }
+            // A mail that sits in two folders (Gmail's All Mail) is read once.
+            guard seen.insert(mail.messageID.isEmpty ? "row-\(mail.id)" : mail.account + mail.messageID).inserted else { continue }
+            found.mails.append(mail)
+            if found.mails.count == limit { break }
+        }
+        return found
+    }
+
+    /// The text of a mail as kept for word search, or "" when its body is not here.
+    public func words(of id: Int64, limit: Int = 200_000) -> String {
+        guard hasWordSearch else { return "" }
+        lock.lock(); defer { lock.unlock() }
+        return queryRows("SELECT substr(body, 1, ?) FROM mail_words WHERE rowid = ?", [limit, id]).first.map { text($0[0]) } ?? ""
+    }
+
+    // MARK: Groups
+
+    /// Replaces what a group holds.
+    public func setGroupMail(_ group: String, ids: [Int64]) {
+        lock.lock(); defer { lock.unlock() }
+        exec("BEGIN")
+        run("DELETE FROM group_mail WHERE grp = ?", [group])
+        for id in ids { run("INSERT OR IGNORE INTO group_mail (grp, message) VALUES (?, ?)", [group, id]) }
+        exec("COMMIT")
+    }
+
+    public func addGroupMail(_ group: String, ids: [Int64]) {
+        guard !ids.isEmpty else { return }
+        lock.lock(); defer { lock.unlock() }
+        exec("BEGIN")
+        for id in ids { run("INSERT OR IGNORE INTO group_mail (grp, message) VALUES (?, ?)", [group, id]) }
+        exec("COMMIT")
+    }
+
+    public func removeGroup(_ group: String) {
+        lock.lock(); defer { lock.unlock() }
+        run("DELETE FROM group_mail WHERE grp = ?", [group])
+        run("DELETE FROM group_out WHERE grp = ?", [group])
+        run("DELETE FROM group_judged WHERE grp = ?", [group])
+    }
+
+    /// Inbox mail of the last while that the model was not asked about yet for this group, newest first.
+    public func unjudged(group: String, since: Date, limit: Int) -> [MailRow] {
+        lock.lock(); defer { lock.unlock() }
+        return rows("""
+        WHERE role = 'inbox' AND mine = 0 AND date > ? AND id NOT IN (SELECT message FROM group_judged WHERE grp = ?)
+        AND id NOT IN (SELECT message FROM group_mail WHERE grp = ?) ORDER BY date DESC LIMIT ?
+        """, [since.timeIntervalSince1970, group, group, limit])
+    }
+
+    public func markJudged(_ group: String, ids: [Int64]) {
+        lock.lock(); defer { lock.unlock() }
+        for id in ids { run("INSERT OR IGNORE INTO group_judged (grp, message) VALUES (?, ?)", [group, id]) }
+    }
+
+    /// How many mails the model was asked about for a group.
+    public func judgedCount(_ group: String) -> Int {
+        lock.lock(); defer { lock.unlock() }
+        return queryRows("SELECT COUNT(*) FROM group_judged WHERE grp = ?", [group]).first.map { Int(int($0[0])) } ?? 0
+    }
+
+    /// The rule of a group changed: every mail is asked about again.
+    public func clearJudged(_ group: String) {
+        lock.lock(); defer { lock.unlock() }
+        run("DELETE FROM group_judged WHERE grp = ?", [group])
+    }
+
+    /// Changes whenever inbox mail comes in or gets its text, so groups know there is something to look at.
+    public func groupStamp() -> String {
+        lock.lock(); defer { lock.unlock() }
+        guard let r = queryRows("SELECT COALESCE(MAX(id), 0), COUNT(*), COALESCE(SUM(has_body), 0) FROM messages WHERE role = 'inbox'", []).first else { return "" }
+        return "\(int(r[0]))-\(int(r[1]))-\(int(r[2]))"
+    }
+
+    /// Every mail a list holds (not one row for each conversation).
+    public func mails(_ query: MailListQuery, unreadOnly: Bool = false, now: Date = Date()) -> [MailRow] {
+        lock.lock(); defer { lock.unlock() }
+        let (where_, args) = scope(query, now: now.timeIntervalSince1970)
+        let columns = Self.columns.split(separator: ",").map { "m." + $0.trimmingCharacters(in: .whitespacesAndNewlines) }.joined(separator: ", ")
+        return queryRows("SELECT \(columns) FROM messages m WHERE \(where_)\(unreadOnly ? " AND m.seen = 0" : "") ORDER BY m.date DESC", args).map(row)
+    }
+
+    /// Groups whose mail does not show in the inbox lists: ids of your own groups, and "kind:receipt" for a sort of mail.
+    public func setGroupsOut(_ groups: [String]) {
+        lock.lock(); defer { lock.unlock() }
+        exec("BEGIN")
+        exec("DELETE FROM group_out")
+        for group in groups { run("INSERT OR IGNORE INTO group_out (grp) VALUES (?)", [group]) }
+        exec("COMMIT")
+    }
+
+    /// The groups one mail is in.
+    public func groups(of message: Int64) -> [String] {
+        lock.lock(); defer { lock.unlock() }
+        return queryRows("SELECT grp FROM group_mail WHERE message = ?", [message]).map { text($0[0]) }
+    }
+
+    /// Mail that is still there for a group to hold: gone mail leaves its groups.
+    public func pruneGroupMail() {
+        lock.lock(); defer { lock.unlock() }
+        exec("DELETE FROM group_mail WHERE message NOT IN (SELECT id FROM messages)")
+        exec("DELETE FROM group_judged WHERE message NOT IN (SELECT id FROM messages)")
+    }
+
+    /// Inbox mail for a rule to look at, newest first. `after` leaves out mail that was looked at before.
+    public func inboxMail(after id: Int64 = 0, limit: Int = 100_000) -> [MailRow] {
+        lock.lock(); defer { lock.unlock() }
+        return rows("WHERE role = 'inbox' AND id > ? ORDER BY date DESC LIMIT ?", [id, limit])
+    }
+
+    /// The highest mail number there is, to notice mail that came in by any way.
+    public func newestID() -> Int64 {
+        lock.lock(); defer { lock.unlock() }
+        return queryRows("SELECT COALESCE(MAX(id), 0) FROM messages", []).first.map { int($0[0]) } ?? 0
+    }
+
+    /// Every conversation a list holds, for doing one thing to all of them.
+    public func allThreads(_ query: MailListQuery, now: Date = Date()) -> [MailThreadRow] {
+        threads(query, limit: 100_000, now: now)
+    }
+
+    // MARK: Snooze
+
+    /// Hides a conversation until a time. Nil brings it back now.
+    public func snooze(thread: String, account: String, until: Date?) {
+        lock.lock(); defer { lock.unlock() }
+        if let until {
+            run("INSERT OR REPLACE INTO snoozes (account, thread, until) VALUES (?, ?, ?)", [account, thread, until.timeIntervalSince1970])
+        } else {
+            run("DELETE FROM snoozes WHERE account = ? AND thread = ?", [account, thread])
+        }
+    }
+
+    /// Snoozes whose time has come: they are removed, and handed back so a notice can be shown.
+    public func wakeSnoozes(now: Date = Date()) -> [(account: String, thread: String)] {
+        lock.lock(); defer { lock.unlock() }
+        let due = queryRows("SELECT account, thread FROM snoozes WHERE until <= ?", [now.timeIntervalSince1970]).map { (account: text($0[0]), thread: text($0[1])) }
+        if !due.isEmpty { run("DELETE FROM snoozes WHERE until <= ?", [now.timeIntervalSince1970]) }
+        return due
+    }
+
+    /// When the next snooze ends, to set a timer for it.
+    public func nextSnooze() -> Date? {
+        lock.lock(); defer { lock.unlock() }
+        return queryRows("SELECT MIN(until) FROM snoozes", []).first.flatMap { $0[0].map { Date(timeIntervalSince1970: real($0)) } }
+    }
+
+    // MARK: Senders and people
+
+    /// "yes", "no" or "" (not asked yet).
+    public func verdict(for address: String) -> String {
+        lock.lock(); defer { lock.unlock() }
+        return queryRows("SELECT verdict FROM senders WHERE address = ?", [address.lowercased()]).first.map { text($0[0]) } ?? ""
+    }
+
+    public func setVerdict(_ verdict: String, for address: String) {
+        lock.lock(); defer { lock.unlock() }
+        run("INSERT INTO senders (address, verdict) VALUES (?, ?) ON CONFLICT (address) DO UPDATE SET verdict = excluded.verdict", [address.lowercased(), verdict])
+    }
+
+    /// Remote pictures from this sender load without asking.
+    public func picturesAllowed(for address: String) -> Bool {
+        lock.lock(); defer { lock.unlock() }
+        return queryRows("SELECT pictures FROM senders WHERE address = ?", [address.lowercased()]).first.map { int($0[0]) != 0 } ?? false
+    }
+
+    public func setPicturesAllowed(_ allowed: Bool, for address: String) {
+        lock.lock(); defer { lock.unlock() }
+        run("INSERT INTO senders (address, pictures) VALUES (?, ?) ON CONFLICT (address) DO UPDATE SET pictures = excluded.pictures", [address.lowercased(), allowed ? 1 : 0])
+    }
+
+    /// You have written to this address before.
+    public func haveWritten(to address: String) -> Bool {
+        lock.lock(); defer { lock.unlock() }
+        return queryRows("SELECT written FROM people WHERE address = ?", [address.lowercased()]).first.map { int($0[0]) > 0 } ?? false
+    }
+
+    /// Domains you write to, to spot a lookalike of one of them.
+    public func knownDomains(limit: Int = 300) -> [String] {
+        lock.lock(); defer { lock.unlock() }
+        let rows = queryRows("SELECT address FROM people WHERE written > 0 ORDER BY written DESC LIMIT ?", [limit])
+        return Array(Set(rows.compactMap { text($0[0]).split(separator: "@").last.map(String.init) })).sorted()
+    }
+
+    /// People to offer while an address is typed: those you write to most come first.
+    public func people(matching typed: String, limit: Int = 8) -> [MailPerson] {
+        lock.lock(); defer { lock.unlock() }
+        let like = "%" + typed.lowercased().replacingOccurrences(of: "%", with: "") + "%"
+        return queryRows("""
+        SELECT name, address FROM people WHERE (address LIKE ? OR LOWER(name) LIKE ?) AND address NOT LIKE '%noreply%' AND address NOT LIKE '%no-reply%'
+        ORDER BY written DESC, received DESC, last DESC LIMIT ?
+        """, [like, like, limit]).map { MailPerson(name: text($0[0]), address: text($0[1])) }
+    }
+
+    // MARK: Going out
+
+    public func queue(_ mail: MailOutgoing) {
+        lock.lock(); defer { lock.unlock() }
+        guard let statement = prepare("""
+        INSERT OR REPLACE INTO outbox (id, account, sender, recipients, subject, raw, send_at, state, error, answering, created)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        """, [mail.id, mail.account, mail.sender, json(mail.recipients), mail.subject, mail.raw, mail.sendAt.timeIntervalSince1970, mail.state,
+              mail.error, mail.answering, mail.created.timeIntervalSince1970]) else { return }
+        sqlite3_step(statement)
+        sqlite3_finalize(statement)
+    }
+
+    public func outbox(account: String? = nil) -> [MailOutgoing] {
+        lock.lock(); defer { lock.unlock() }
+        guard let statement = prepare("SELECT id, account, sender, recipients, subject, raw, send_at, state, error, answering, created FROM outbox"
+                                      + (account == nil ? "" : " WHERE account = ?") + " ORDER BY send_at", account.map { [$0] } ?? []) else { return [] }
+        defer { sqlite3_finalize(statement) }
+        var out: [MailOutgoing] = []
+        while sqlite3_step(statement) == SQLITE_ROW {
+            func string(_ column: Int32) -> String { sqlite3_column_text(statement, column).map { String(cString: $0) } ?? "" }
+            let size = Int(sqlite3_column_bytes(statement, 5))
+            let raw = sqlite3_column_blob(statement, 5).map { Data(bytes: $0, count: size) } ?? Data()
+            out.append(MailOutgoing(id: string(0), account: string(1), sender: string(2),
+                                    recipients: (try? JSONDecoder().decode([String].self, from: Data(string(3).utf8))) ?? [],
+                                    subject: string(4), raw: raw, sendAt: Date(timeIntervalSince1970: sqlite3_column_double(statement, 6)),
+                                    state: string(7), error: string(8), answering: sqlite3_column_int64(statement, 9),
+                                    created: Date(timeIntervalSince1970: sqlite3_column_double(statement, 10))))
+        }
+        return out
+    }
+
+    public func setOutgoing(id: String, state: String, error: String = "") {
+        lock.lock(); defer { lock.unlock() }
+        run("UPDATE outbox SET state = ?, error = ? WHERE id = ?", [state, error, id])
+    }
+
+    public func removeOutgoing(id: String) {
+        lock.lock(); defer { lock.unlock() }
+        run("DELETE FROM outbox WHERE id = ?", [id])
+    }
+
+    // MARK: Mail that lives on this Mac only (POP)
+
+    /// The folders of an account whose server has nothing but an inbox. They exist on this Mac alone.
+    public static let localBoxes: [(path: String, name: String, role: String)] = [
+        ("INBOX", "Inbox", "inbox"), ("Sent", "Sent", "sent"), ("Drafts", "Drafts", "drafts"),
+        ("Archive", "Archive", "archive"), ("Junk", "Junk", "junk"), ("Trash", "Trash", "trash"),
+    ]
+
+    /// Makes the folders of a POP account when they are not there yet.
+    public func makeLocalBoxes(account: String) {
+        lock.lock(); defer { lock.unlock() }
+        for box in Self.localBoxes {
+            run("INSERT OR IGNORE INTO mailboxes (account, path, name, role, uidvalidity, uidnext) VALUES (?, ?, ?, ?, 1, 1)",
+                [account, box.path, box.name, box.role])
+        }
+    }
+
+    /// The next free number in a folder that lives on this Mac, and the one after it is taken.
+    private func takeLocalUID(account: String, path: String) -> Int64 {
+        let noted = queryRows("SELECT uidnext FROM mailboxes WHERE account = ? AND path = ?", [account, path]).first.map { int($0[0]) } ?? 1
+        let used = queryRows("SELECT MAX(uid) FROM messages WHERE account = ? AND mailbox = ?", [account, path]).first.map { int($0[0]) } ?? 0
+        let next = max(noted, used + 1, 1)
+        run("UPDATE mailboxes SET uidnext = ? WHERE account = ? AND path = ?", [next + 1, account, path])
+        return next
+    }
+
+    /// Puts a whole mail into a folder that lives on this Mac: its row, its source and its words.
+    /// - Returns: the new row, or nil when the mail could not be kept (then nothing of it stays).
+    @discardableResult
+    public func addLocal(_ mail: MailIncoming, raw: Data, account: String, mailbox: String, own: [String], trusted: [String] = []) -> Int64? {
+        lock.lock(); defer { lock.unlock() }
+        guard seal != nil, mailboxes(account: account).contains(where: { $0.path == mailbox }) else { return nil }
+        var mail = mail
+        mail.uid = UInt32(clamping: takeLocalUID(account: account, path: mailbox))
+        guard let id = upsert([mail], account: account, mailbox: mailbox, own: own).first, let row = message(id: id) else { return nil }
+        saveBody(id: id, raw: raw, facts: MailDigest.facts(raw, row: row, own: own, trusted: trusted))
+        guard message(id: id)?.hasBody == true else {
+            dropMessage(id: id, account: account)
+            return nil
+        }
+        return id
+    }
+
+    /// A row for a mail whose source is not on this Mac yet: only its headers were read.
+    public func upsertLocalHeader(_ mail: MailIncoming, account: String, mailbox: String, own: [String]) -> Int64? {
+        lock.lock(); defer { lock.unlock() }
+        guard mailboxes(account: account).contains(where: { $0.path == mailbox }) else { return nil }
+        var mail = mail
+        mail.uid = UInt32(clamping: takeLocalUID(account: account, path: mailbox))
+        return upsert([mail], account: account, mailbox: mailbox, own: own).first
+    }
+
+    /// Moves mail between folders that live on this Mac. The rows stay, and with them their sources and
+    /// their place in the search.
+    public func moveLocal(ids: [Int64], to path: String) {
+        lock.lock(); defer { lock.unlock() }
+        exec("BEGIN")
+        for id in ids {
+            guard let row = queryRows("SELECT account, mailbox FROM messages WHERE id = ?", [id]).first, text(row[1]) != path else { continue }
+            let account = text(row[0])
+            guard let role = queryRows("SELECT role FROM mailboxes WHERE account = ? AND path = ?", [account, path]).first.map({ text($0[0]) }) else { continue }
+            run("UPDATE messages SET mailbox = ?, role = ?, uid = ? WHERE id = ?", [path, role, takeLocalUID(account: account, path: path), id])
+        }
+        exec("COMMIT")
+    }
+
+    /// What is known of one mail in a POP inbox.
+    public struct POPKnown: Equatable, Sendable {
+        public var uidl: String
+        /// Its row here, or 0 when it has none (not copied yet, or deleted here since).
+        public var message: Int64
+        /// When its source was copied to this Mac (seconds since 1970). 0 when it was not.
+        public var got: Double
+        /// It is to be removed from the server on the next visit.
+        public var doomed: Bool
+        public var size: Int
+        /// Its number in the inbox the last time the server listed it: a higher number came later.
+        public var place: Int
+    }
+
+    public func popKnown(account: String) -> [String: POPKnown] {
+        lock.lock(); defer { lock.unlock() }
+        var out: [String: POPKnown] = [:]
+        for row in queryRows("SELECT uidl, message, got, doomed, size, place FROM pop_mail WHERE account = ?", [account]) {
+            let uidl = text(row[0])
+            out[uidl] = POPKnown(uidl: uidl, message: int(row[1]), got: row[2] as? Double ?? Double(int(row[2])), doomed: int(row[3]) != 0,
+                                 size: Int(int(row[4])), place: Int(int(row[5])))
+        }
+        return out
+    }
+
+    /// Notes what the server lists now: new names are added, known ones get their new place.
+    public func popList(account: String, _ items: [POPItem], now: Date = Date()) {
+        lock.lock(); defer { lock.unlock() }
+        exec("BEGIN")
+        let when = now.timeIntervalSince1970
+        for item in items {
+            run("""
+            INSERT INTO pop_mail (account, uidl, listed, place, size) VALUES (?, ?, ?, ?, ?)
+            ON CONFLICT (account, uidl) DO UPDATE SET listed = excluded.listed, place = excluded.place, size = excluded.size
+            """, [account, item.uidl, when, item.number, item.size])
+        }
+        // A name the server has not listed for a month will not come back: it need not be remembered.
+        run("DELETE FROM pop_mail WHERE account = ? AND listed < ?", [account, when - 30 * 86400])
+        exec("COMMIT")
+    }
+
+    /// A mail's source is on this Mac now.
+    public func popGot(account: String, uidl: String, message: Int64, now: Date = Date()) {
+        lock.lock(); defer { lock.unlock() }
+        run("UPDATE pop_mail SET message = ?, got = ? WHERE account = ? AND uidl = ?", [message, now.timeIntervalSince1970, account, uidl])
+    }
+
+    /// A mail that is listed but only its headers are here (it is too big to take unasked).
+    public func popHeadersOnly(account: String, uidl: String, message: Int64) {
+        lock.lock(); defer { lock.unlock() }
+        run("UPDATE pop_mail SET message = ? WHERE account = ? AND uidl = ?", [message, account, uidl])
+    }
+
+    /// Mail the server lists that is not on this Mac yet, the newest first.
+    public func popWaiting(account: String, limit: Int) -> [POPKnown] {
+        lock.lock(); defer { lock.unlock() }
+        return queryRows("SELECT uidl, message, got, doomed, size, place FROM pop_mail WHERE account = ? AND got = 0 AND message = 0 ORDER BY place DESC LIMIT ?",
+                         [account, limit]).map {
+            POPKnown(uidl: text($0[0]), message: int($0[1]), got: 0, doomed: int($0[3]) != 0, size: Int(int($0[4])), place: Int(int($0[5])))
+        }
+    }
+
+    /// How many mails the server lists that are not on this Mac yet.
+    public func popWaitingCount(account: String) -> Int {
+        lock.lock(); defer { lock.unlock() }
+        return Int(queryRows("SELECT COUNT(*) FROM pop_mail WHERE account = ? AND got = 0 AND message = 0", [account]).first.map { int($0[0]) } ?? 0)
+    }
+
+    /// The server's name for a mail that is here, or nil.
+    public func popName(of message: Int64) -> String? {
+        lock.lock(); defer { lock.unlock() }
+        return queryRows("SELECT uidl FROM pop_mail WHERE message = ?", [message]).first.map { text($0[0]) }
+    }
+
+    /// Marks mail to be removed from the server on the next visit.
+    public func popDoom(messages ids: [Int64]) {
+        lock.lock(); defer { lock.unlock() }
+        for id in ids { run("UPDATE pop_mail SET doomed = 1 WHERE message = ?", [id]) }
+    }
+
+    /// The server has removed these: nothing is left to remember of them.
+    public func popRemoved(account: String, uidls: [String]) {
+        lock.lock(); defer { lock.unlock() }
+        exec("BEGIN")
+        for uidl in uidls { run("DELETE FROM pop_mail WHERE account = ? AND uidl = ?", [account, uidl]) }
+        exec("COMMIT")
+    }
+
+    /// Flags or folders are never told to a POP server: whatever waited to be told is dropped.
+    public func dropPending(account: String) {
+        lock.lock(); defer { lock.unlock() }
+        run("DELETE FROM pending WHERE account = ?", [account])
+    }
+
+    // MARK: What the server still has to hear
+
+    public func addPending(account: String, mailbox: String, uid: UInt32, kind: String, argument: String = "") {
+        lock.lock(); defer { lock.unlock() }
+        run("INSERT INTO pending (account, mailbox, uid, kind, argument) VALUES (?, ?, ?, ?, ?)", [account, mailbox, Int64(uid), kind, argument])
+    }
+
+    public func pending(account: String) -> [MailPending] {
+        lock.lock(); defer { lock.unlock() }
+        return queryRows("SELECT id, account, mailbox, uid, kind, argument, tries FROM pending WHERE account = ? ORDER BY id", [account]).map {
+            MailPending(id: int($0[0]), account: text($0[1]), mailbox: text($0[2]), uid: UInt32(int($0[3])), kind: text($0[4]), argument: text($0[5]), tries: Int(int($0[6])))
+        }
+    }
+
+    public func removePending(ids: [Int64]) {
+        lock.lock(); defer { lock.unlock() }
+        for id in ids { run("DELETE FROM pending WHERE id = ?", [id]) }
+    }
+
+    public func triedPending(ids: [Int64]) {
+        lock.lock(); defer { lock.unlock() }
+        for id in ids { run("UPDATE pending SET tries = tries + 1 WHERE id = ?", [id]) }
+    }
+
+    // MARK: SQLite
+
+    private func text(_ value: Any?) -> String { value as? String ?? "" }
+    private func int(_ value: Any?) -> Int64 { value as? Int64 ?? Int64(value as? Double ?? 0) }
+    private func real(_ value: Any?) -> Double { value as? Double ?? Double(value as? Int64 ?? 0) }
+
+    private func json<T: Encodable>(_ value: T) -> String {
+        (try? JSONEncoder().encode(value)).flatMap { String(data: $0, encoding: .utf8) } ?? "[]"
+    }
+
+    private func people(_ json: String) -> [MailPerson] {
+        (try? JSONDecoder().decode([MailPerson].self, from: Data(json.utf8))) ?? []
+    }
+
+    @discardableResult
+    private func exec(_ sql: String) -> Bool {
+        sqlite3_exec(db, sql, nil, nil, nil) == SQLITE_OK
+    }
+
+    private static let transient = unsafeBitCast(-1, to: sqlite3_destructor_type.self)
+
+    private func prepare(_ sql: String, _ args: [Any]) -> OpaquePointer? {
+        var statement: OpaquePointer?
+        guard sqlite3_prepare_v2(db, sql, -1, &statement, nil) == SQLITE_OK else { return nil }
+        for (i, arg) in args.enumerated() {
+            let index = Int32(i + 1)
+            switch arg {
+            case let v as String: sqlite3_bind_text(statement, index, v, -1, Self.transient)
+            case let v as Substring: sqlite3_bind_text(statement, index, String(v), -1, Self.transient)
+            case let v as Double: sqlite3_bind_double(statement, index, v)
+            case let v as Int64: sqlite3_bind_int64(statement, index, v)
+            case let v as Int: sqlite3_bind_int64(statement, index, Int64(v))
+            case let v as Data: _ = v.withUnsafeBytes { sqlite3_bind_blob(statement, index, $0.baseAddress, Int32(v.count), Self.transient) }
+            default: sqlite3_bind_null(statement, index)
+            }
+        }
+        return statement
+    }
+
+    private func run(_ sql: String, _ args: [Any]) {
+        guard let statement = prepare(sql, args) else { return }
+        sqlite3_step(statement)
+        sqlite3_finalize(statement)
+    }
+
+    private func queryRows(_ sql: String, _ args: [Any]) -> [[Any?]] {
+        guard let statement = prepare(sql, args) else { return [] }
+        defer { sqlite3_finalize(statement) }
+        var rows: [[Any?]] = []
+        while sqlite3_step(statement) == SQLITE_ROW {
+            var row: [Any?] = []
+            for column in 0..<sqlite3_column_count(statement) {
+                switch sqlite3_column_type(statement, column) {
+                case SQLITE_INTEGER: row.append(sqlite3_column_int64(statement, column))
+                case SQLITE_FLOAT: row.append(sqlite3_column_double(statement, column))
+                case SQLITE_TEXT: row.append(String(cString: sqlite3_column_text(statement, column)))
+                case SQLITE_BLOB:
+                    let size = Int(sqlite3_column_bytes(statement, column))
+                    row.append(sqlite3_column_blob(statement, column).map { Data(bytes: $0, count: size) } ?? Data())
+                default: row.append(nil)
+                }
+            }
+            rows.append(row)
+        }
+        return rows
+    }
+}

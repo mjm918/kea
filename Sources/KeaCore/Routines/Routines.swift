@@ -106,6 +106,8 @@ public enum KeaLink: Equatable, Sendable {
     case open(URL)
     case search(String)
     case history(String)
+    /// A page a plugin added, by its id: `kea://plugin/user.kanban/board`.
+    case plugin(String)
 
     public init?(_ url: URL) {
         guard url.scheme?.lowercased() == "kea", let host = url.host?.lowercased() else { return nil }
@@ -127,6 +129,9 @@ public enum KeaLink: Equatable, Sendable {
             self = .search(q)
         case "history":
             self = .history(query("q") ?? "")
+        case "plugin":
+            guard !rest.isEmpty, rest.count <= 200 else { return nil }
+            self = .plugin(rest)
         default:
             return nil
         }

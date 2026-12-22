@@ -56,9 +56,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         keyMonitor = NSEvent.addLocalMonitorForEvents(matching: [.keyDown, .flagsChanged]) { [weak self] event in
             guard let self, let browser = self.model.browsers.first(where: { $0.window === event.window }) else { return event }
             // ⌘Z brings back a closed tab, ⇧Tab moves between recent tabs: only when no text box has the key.
+            guard let event = MailKeys.handle(event, browser: browser) else { return nil }
             guard let event = TabKeys.handle(event, browser: browser) else { return nil }
             guard event.type == .keyDown, event.keyCode == 53 else { return event }
             if browser.commandBarOpen { browser.commandBarOpen = false; return nil }
+            // A sheet a plugin opened closes on Esc, unless a box in it is using the key (a menu, a date).
+            if let sheet = self.model.host.registry.all(.sheet).last { self.model.host.dismissSheet(sheet.id); return nil }
             if browser.findOpen { browser.findOpen = false; return nil }
             if browser.circling { browser.circling = false; return nil }
             if browser.inspecting { browser.inspectEscape(); return nil }
@@ -94,6 +97,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         Casting.shared.quit()
         Updater.shared.installOnQuit()
         Downloads.shared.stopAll()
+        // Attachments opened from Mail were copied out unlocked for the other app to read. They go when Kea goes.
+        MailActions.clearOpened()
         model.saveNow(everyTrail: true)
         model.mcp.stop()
     }
@@ -311,6 +316,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         add(tabs, to: main)
 
         add(commandsMenu, to: main)
+        // After Commands: while Mail is on screen its keys are taken first (MailKeys), so this menu never
+        // has to fight Reload for ⌘R. It is here to show the shortcuts and to be clicked.
+        add(MailKeys.menu(inMail: { [weak self] in self?.browser.inMail == true }, show: { [weak self] in
+            guard let self else { return }
+            self.showWindow()
+            if self.browser.inMail { self.browser.leaveMail() } else { self.browser.showMail() }
+        }), to: main)
         main.addItem(DevelopMenu.shared.item)
         DevelopMenu.shared.item.isHidden = !model.devViewOn
 

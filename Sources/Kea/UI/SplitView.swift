@@ -148,7 +148,9 @@ private struct SplitPane: View {
                 guard let browser, let tab, browser.tab?.id != tab.id else { return }
                 browser.select(tab)
             }
-            if tab.isStartPage {
+            if let page = tab.pluginPage {
+                PluginPageView(id: page, tab: tab).id(page)
+            } else if tab.isStartPage {
                 if let (item, spec) = app.host.registry.panels(.startPage).last {
                     PanelContent(pluginID: item.pluginID, content: spec.content)
                         .environment(\.startTab, tab.id)

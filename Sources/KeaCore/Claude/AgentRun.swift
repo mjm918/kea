@@ -56,6 +56,30 @@ public final class AgentRun {
         }
     }
 
+    /// One row to click in the chat.
+    public struct Pick: Identifiable, Equatable, Sendable {
+        public var id: String
+        /// The row's first line: who or what it is.
+        public var title: String
+        /// What the answer says about it. May be empty.
+        public var note: String
+        /// A quieter line under that: a subject, an address.
+        public var detail: String
+        /// A few words at the row's far end: a time.
+        public var side: String
+        /// Where a click goes.
+        public var url: String
+
+        public init(id: String, title: String, note: String = "", detail: String = "", side: String = "", url: String) {
+            self.id = id
+            self.title = title
+            self.note = note
+            self.detail = detail
+            self.side = side
+            self.url = url
+        }
+    }
+
     public enum Entry: Identifiable, Equatable, Sendable {
         case user(id: Int, text: String)
         /// The pictures sent with one message. A tall page comes as several parts of one picture.
@@ -63,10 +87,15 @@ public final class AgentRun {
         case assistant(id: Int, text: String)
         case steps(id: Int, steps: [Step])
         case notice(id: Int, text: String)
+        /// Things an answer is about, each one a row to click: the mails it was made from, say.
+        case picks(id: Int, title: String, items: [Pick])
+        /// Parts the Assistant drew in the chat: a form, choices, a table, a chart (see `ChatUI`).
+        case ui(id: Int, block: ChatUIBlock)
 
         public var id: Int {
             switch self {
-            case .user(let id, _), .images(let id, _), .assistant(let id, _), .steps(let id, _), .notice(let id, _): return id
+            case .user(let id, _), .images(let id, _), .assistant(let id, _), .steps(let id, _), .notice(let id, _), .picks(let id, _, _),
+                 .ui(let id, _): return id
             }
         }
     }
@@ -122,14 +151,14 @@ public final class AgentRun {
 
     /// A turn answered by another model, such as Apple's on this Mac: text only, no steps on pages.
     /// `answer` gets the question and calls back with the reply so far.
-    public func sendLocal(_ text: String, notice: String? = nil,
+    public func sendLocal(_ text: String, notice: String? = nil, activity: String = "Thinking on this Mac",
                           answer: @escaping @MainActor (String, @escaping @MainActor (String) -> Void) async throws -> Void) {
         guard !state.isActive else { return }
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return }
         entries.append(.user(id: newID(), text: trimmed))
         state = .running
-        currentActivity = "Thinking on this Mac"
+        currentActivity = activity
         let id = newID()
         task = Task { [weak self] in
             do {
@@ -305,6 +334,37 @@ public final class AgentRun {
     // MARK: Entries
 
     private func newID() -> Int { nextID += 1; return nextID }
+
+    /// Adds rows to click under an answer that is being made on this Mac. For the `answer` of `sendLocal`.
+    public func showPicks(_ items: [Pick], title: String = "") {
+        guard state == .running, !items.isEmpty else { return }
+        entries.append(.picks(id: newID(), title: title, items: items))
+    }
+
+    /// Adds one more piece of text to an answer that is being made on this Mac, after what is already shown.
+    public func addText(_ text: String) {
+        guard state == .running, !text.isEmpty else { return }
+        entries.append(.assistant(id: newID(), text: text))
+    }
+
+    /// Puts parts in the chat, after what is already there. Returns the entry's id.
+    @discardableResult
+    public func showUI(_ block: ChatUIBlock) -> Int {
+        let id = newID()
+        entries.append(.ui(id: id, block: block))
+        return id
+    }
+
+    public func uiBlock(_ id: Int) -> ChatUIBlock? {
+        for entry in entries { if case .ui(id, let block) = entry { return block } }
+        return nil
+    }
+
+    /// The user typed into the parts, or pressed one.
+    public func setUIBlock(_ id: Int, _ block: ChatUIBlock) {
+        guard let i = entries.firstIndex(where: { $0.id == id }), case .ui = entries[i] else { return }
+        entries[i] = .ui(id: id, block: block)
+    }
 
     private func setAssistantText(_ id: Int, _ text: String) {
         if let i = entries.firstIndex(where: { $0.id == id }) { entries[i] = .assistant(id: id, text: text) }

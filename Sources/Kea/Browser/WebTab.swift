@@ -144,6 +144,9 @@ final class WebTab: NSObject, Identifiable {
     var loadError: String?
     /// True while a new tab has not gone anywhere yet.
     var isStartPage = true
+    /// A plugin's own page, shown in this tab in place of a web page (see `PluginPageView`). The web view
+    /// stays empty under it, so to everything else the tab is one with no page open.
+    private(set) var pluginPage: String?
     /// Something in the page has focus (a box, or a button tabbed to): ⌘Z and ⇧Tab are the page's then.
     @ObservationIgnored var pageFocused = false
     /// The page has a video Kea may be able to save.
@@ -330,6 +333,7 @@ final class WebTab: NSObject, Identifiable {
     }
 
     private func titleChanged(_ new: String?) {
+        if pluginPage != nil { refreshPluginPage(); return }
         if let customTitle { title = customTitle }
         else if let new, !new.isEmpty { title = new } else if let host = url?.host { title = host }
         else if let url, url.isFileURL { title = url.lastPathComponent } else if isStartPage { title = "New Tab" }
@@ -344,6 +348,8 @@ final class WebTab: NSObject, Identifiable {
     }
 
     func load(_ url: URL, plainFallback: URL? = nil) {
+        if let page = Self.pluginPage(in: url) { showPluginPage(page); return }
+        pluginPage = nil
         isStartPage = false
         loadError = nil
         fileShown = nil
@@ -357,11 +363,68 @@ final class WebTab: NSObject, Identifiable {
         webView.load(URLRequest(url: url))
     }
 
+    // MARK: A plugin's page
+
+    static let pluginPagePrefix = "kea://plugin/"
+
+    /// The page a `kea://plugin/<plugin>/<page>` address names.
+    static func pluginPage(in url: URL) -> String? {
+        let text = url.absoluteString
+        guard text.hasPrefix(pluginPagePrefix) else { return nil }
+        let id = text.dropFirst(pluginPagePrefix.count).removingPercentEncoding ?? ""
+        return id.isEmpty || id.count > 200 ? nil : id
+    }
+
+    /// What this tab is saved as, to come back next time.
+    var savedAddress: String? {
+        if let pluginPage {
+            return Self.pluginPagePrefix + (pluginPage.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? pluginPage)
+        }
+        guard let address = url ?? pendingURL, address.isFileURL || address.absoluteString.hasPrefix("http") else { return nil }
+        return address.absoluteString
+    }
+
+    /// Shows a plugin's page in this tab. The tab must be an empty one: a page is never thrown away for it.
+    func showPluginPage(_ id: String) {
+        pluginPage = id
+        pendingURL = nil
+        fileShown = nil
+        loadError = nil
+        stopped = false
+        favicon = nil
+        refreshPluginPage()
+    }
+
+    /// The plugin gave its page another name, or was switched on or off.
+    func refreshPluginPage() {
+        guard let pluginPage else { return }
+        let app = AppModel.shared
+        let name = app.host.registry.panels(.page).first { $0.0.id == pluginPage }?.1.title
+            ?? app.host.record(String(pluginPage.split(separator: "/").first ?? ""))?.manifest.name ?? "Plugin"
+        let shown = customTitle ?? name
+        guard shown != title else { return }
+        title = shown
+        browser?.tabChanged(self)
+    }
+
+    /// The plugin no longer has the page this tab shows, but has another: the tab moves to that one.
+    func followPluginPage() -> Bool {
+        guard let pluginPage else { return false }
+        let pages = AppModel.shared.host.registry.panels(.page)
+        guard !pages.contains(where: { $0.0.id == pluginPage }) else { return false }
+        let plugin = String(pluginPage.split(separator: "/").first ?? "")
+        guard let other = pages.first(where: { $0.0.pluginID == plugin }) else { return false }
+        self.pluginPage = other.0.id
+        refreshPluginPage()
+        return true
+    }
+
     /// The file from this Mac the tab shows, in whatever way it shows it.
     var localFile: URL? { fileShown ?? url.flatMap { $0.isFileURL ? $0 : nil } }
 
     /// Shows a file with Quick Look in the page area. The web view keeps the page it had.
     func showFile(_ file: URL) {
+        pluginPage = nil
         fileShown = file
         isStartPage = false
         loadError = nil
@@ -406,6 +469,7 @@ final class WebTab: NSObject, Identifiable {
 
     /// Brings back a saved tab without loading it yet.
     func restore(_ url: URL) {
+        if let page = Self.pluginPage(in: url) { showPluginPage(page); return }
         pendingURL = url
         isStartPage = false
         title = url.host.map { $0.hasPrefix("www.") ? String($0.dropFirst(4)) : $0 } ?? (url.isFileURL ? url.lastPathComponent : "Saved tab")
@@ -430,6 +494,7 @@ final class WebTab: NSObject, Identifiable {
         if let trail {
             webView.interactionState = trail
             if webView.backForwardList.currentItem?.url.absoluteString == url.absoluteString {
+                pluginPage = nil
                 isStartPage = false
                 loadError = nil
                 comingBack = url
@@ -798,6 +863,7 @@ extension WebTab: WKNavigationDelegate, WKUIDelegate, WKDownloadDelegate {
         loadError = nil
         stopped = false
         fileShown = nil
+        pluginPage = nil
         url = webView.url
         isStartPage = false
         // A file has no title of its own: its tab takes the file's name.
@@ -879,6 +945,9 @@ extension WebTab: WKNavigationDelegate, WKUIDelegate, WKDownloadDelegate {
 
     private func policy(for action: WKNavigationAction) async -> WKNavigationActionPolicy {
         guard let url = action.request.url else { return .cancel }
+        // A mail account's sign-in page hands its answer to an address on this Mac. Kea takes it off the
+        // tab here and never loads it.
+        if action.targetFrame?.isMainFrame == true, MailSignIns.catches(url, in: self) { return .cancel }
         // Leaving a PDF with unsaved changes in the editor asks first.
         if action.targetFrame?.isMainFrame == true, let pdf, pdf.hasChanges, url != pdf.source {
             guard await pdf.confirmLeaving() else { return .cancel }
@@ -917,6 +986,12 @@ extension WebTab: WKNavigationDelegate, WKUIDelegate, WKDownloadDelegate {
         // mailto:, tel: and app links go to the app that handles them, but only after a real click, and
         // most ask first. kea:// links run routines and switch desks: web pages may not use them.
         if action.navigationType == .linkActivated, scheme != "kea" {
+            // A mail link you clicked opens Kea's own Mail, when it has an account. Nothing is sent by it.
+            if scheme == "mailto", MailModel.shared.enabled, !MailModel.shared.accounts.isEmpty, !desk.isGhost {
+                browser?.showMail()
+                MailActions.write(mailto: url, from: MailModel.shared.accounts.first { $0.deskID == desk.id }?.id)
+                return .cancel
+            }
             let origin = action.sourceFrame.securityOrigin
             ExternalLinks.open(url, from: self, origin: ExternalLinks.Origin(scheme: origin.protocol, host: origin.host, port: origin.port),
                                mainFrame: action.sourceFrame.isMainFrame)
