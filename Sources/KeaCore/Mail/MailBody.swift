@@ -181,7 +181,8 @@ public struct MailBody: Equatable, Sendable {
             body.isPlain = true
         }
 
-        if !mail.mine {
+        // Mail in Sent and Drafts is your own. Everything else is checked, also when it says it is from you.
+        if !mail.mine || !(mail.role == "sent" || mail.role == "drafts") {
             let check = MailSenderCheck.check(facts, trustedServers: trusted, knownDomains: knownDomains)
             body.check = check.verdict
             if case .failed(let why) = check.verdict {

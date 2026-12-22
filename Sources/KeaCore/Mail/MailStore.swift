@@ -134,6 +134,7 @@ public final class MailStore: @unchecked Sendable {
             doomed INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (account, uidl))
         """)
         hasWordSearch = exec("CREATE VIRTUAL TABLE IF NOT EXISTS mail_words USING fts5(subject, people, body, tokenize='unicode61 remove_diacritics 2')")
+        trustOnlySentMail()
         lockOldSources()
     }
 
@@ -255,7 +256,9 @@ public final class MailStore: @unchecked Sendable {
             }
             let thread = threadFor(mail, account: account)
             let from = mail.from.address.lowercased()
-            let fromMe = mine.contains(from)
+            // Anyone can write your address on a mail they send you. So mail that came in (inbox, junk, trash) is
+            // never yours, whatever its From line says: it is shown with its sender and checked like any other.
+            let fromMe = mine.contains(from) && !Self.cameIn.contains(role)
             let direct = mail.to.contains { mine.contains($0.address.lowercased()) }
             let flags = Set(mail.flags.map { $0.lowercased() })
             run("""
@@ -275,8 +278,12 @@ public final class MailStore: @unchecked Sendable {
             }
             let when = mail.date.timeIntervalSince1970
             if fromMe {
-                for person in mail.to + mail.cc where !person.address.isEmpty { notePerson(person, written: true, when: when) }
-            } else if !from.isEmpty {
+                // "People you have written to" get a louder notice and skip the screener. Only mail in Sent proves
+                // that you wrote: a forged copy in another folder must not make a stranger a friend.
+                if role == "sent" {
+                    for person in mail.to + mail.cc where !person.address.isEmpty { notePerson(person, written: true, when: when) }
+                }
+            } else if !from.isEmpty, !mine.contains(from) {
                 notePerson(MailPerson(name: mail.from.name, address: from), written: false, when: when)
             }
         }
@@ -306,6 +313,28 @@ public final class MailStore: @unchecked Sendable {
             run("INSERT OR REPLACE INTO thread_ids (account, message_id, thread) VALUES (?, ?, ?)", [account, id, thread])
         }
         return thread
+    }
+
+    /// Folders that hold mail other people sent you.
+    static let cameIn: Set<String> = ["inbox", "junk", "trash"]
+
+    /// Mail saved before 0.2.0 took the From line's word for it. Once: mail that came in stops counting as yours,
+    /// and who you have written to is counted again from Sent alone.
+    private func trustOnlySentMail() {
+        let version = queryRows("PRAGMA user_version", []).first.map { int($0[0]) } ?? 0
+        guard version < 1 else { return }
+        exec("BEGIN")
+        exec("UPDATE messages SET mine = 0 WHERE mine = 1 AND role IN ('inbox', 'junk', 'trash')")
+        exec("UPDATE people SET written = 0")
+        var written: [String: Int] = [:]
+        for row in queryRows("SELECT to_json, cc_json FROM messages WHERE role = 'sent' AND mine = 1", []) {
+            for person in people(text(row[0])) + people(text(row[1])) where !person.address.isEmpty { written[person.address.lowercased(), default: 0] += 1 }
+        }
+        for (address, count) in written {
+            run("INSERT INTO people (address, written) VALUES (?, ?) ON CONFLICT (address) DO UPDATE SET written = excluded.written", [address, count])
+        }
+        exec("PRAGMA user_version = 1")
+        exec("COMMIT")
     }
 
     private func notePerson(_ person: MailPerson, written: Bool, when: Double) {

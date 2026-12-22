@@ -35,6 +35,9 @@ final class MailSmartState {
         var plan: MailAskPlan?
         /// The questions before this one and their answers, oldest first.
         var earlier: [(question: String, answer: String)] = []
+        /// Every account whose mail went into this answer or the ones before it. A follow-up carries the earlier
+        /// answer along, so Claude may read it only when each of these accounts allows Claude.
+        var accounts: Set<String> = []
     }
 
     /// By conversation and its newest mail, so a new mail makes a new summary.
@@ -247,7 +250,19 @@ enum MailSmart {
             if !rough.isEmpty, rough != before { prompt += "\nWhat my mail has to say:\n\(rough)\n" }
             prompt += "\nMy mail so far:\n\(before)\n\nChange my mail like this: \(twist)\nKeep everything else it says. Write the whole changed mail now."
         }
-        guard let maker = maker(accounts: [composer.account], length: prompt.count) else {
+        // The mail being answered is in the prompt. It may have come to another account than the one that answers.
+        var reads: Set<String> = [composer.account]
+        if !composer.quote.isEmpty {
+            if !composer.quoteAccount.isEmpty {
+                reads.insert(composer.quoteAccount)
+            } else if let origin = mail.store.message(id: composer.answering)?.account {
+                reads.insert(origin)
+            } else {
+                // A draft that was opened again no longer says where its quote came from: every account must agree.
+                reads.formUnion(mail.accounts.map(\.id))
+            }
+        }
+        guard let maker = maker(accounts: reads, length: prompt.count) else {
             if !quiet { app.toast(whyNot) }
             return whyNot
         }
@@ -320,6 +335,11 @@ enum MailSmart {
         /// What was looked at, in a line, for under the answer.
         var looked = ""
         var plan: MailAskPlan?
+        /// Accounts whose mail is in the prompt by another way than `sources`: the answer a follow-up builds on.
+        var alsoFrom: Set<String> = []
+
+        /// Every account whose mail the model gets to read. Who may do the job is decided on all of them.
+        var accounts: Set<String> { Set(sources.map(\.account)).union(alsoFrom) }
     }
 
     enum Shape {
@@ -351,6 +371,9 @@ enum MailSmart {
         let found = mail.store.ask(plan, meaning: MailMeaning.vector(for: question), limit: 40)
         var job = Job(title: "From Your Mail", question: question)
         job.plan = plan
+        // The earlier answer goes along in the prompt. It was made from mail of these accounts.
+        let carried = earlier.map { $0.text.isEmpty ? [] : $0.accounts } ?? []
+        job.alsoFrom = carried
         let who = found.who.map { "“\($0)”" }.joined(separator: " or ")
         guard !found.mails.isEmpty else {
             var why = "No mail was found for that."
@@ -365,7 +388,7 @@ enum MailSmart {
             return job
         }
         // Claude may read mail only of accounts you turned it on for. Then it reads all that was found.
-        let claudeOK = app.hasAPIKey && Set(found.mails.map(\.account)).allSatisfy { mail.account($0)?.claude == true }
+        let claudeOK = app.hasAPIKey && Set(found.mails.map(\.account)).union(carried).allSatisfy { mail.account($0)?.claude == true }
         let wide = claudeOK && (found.mails.count > macReads || !app.onDevice.ready)
         let sources = wide ? found.mails : Array(found.mails.prefix(macReads))
         job.sources = sources
@@ -476,13 +499,14 @@ enum MailSmart {
     static func catchUp() { show(catchUpJob()) }
 
     private static func show(_ job: Job, earlier: [(question: String, answer: String)] = []) {
-        state.answer = .init(title: job.title, question: job.question, sources: job.sources, looked: job.looked, plan: job.plan, earlier: earlier)
+        state.answer = .init(title: job.title, question: job.question, sources: job.sources, looked: job.looked, plan: job.plan, earlier: earlier,
+                             accounts: job.accounts)
         if let fixed = job.fixed {
             state.answer?.busy = false
             if job.failed { state.answer?.problem = fixed } else { state.answer?.text = fixed }
             return
         }
-        finish(job.prompt, accounts: Set(job.sources.map(\.account)), instructions: job.instructions)
+        finish(job.prompt, accounts: job.accounts, instructions: job.instructions)
     }
 
     private static func finish(_ prompt: String, accounts: Set<String>, instructions: String) {

@@ -115,6 +115,7 @@ enum MailActions {
         composer.showCc = !composer.cc.isEmpty
         composer.title = all && !composer.cc.isEmpty ? "Reply to All" : "Reply"
         composer.answering = message.id
+        composer.quoteAccount = message.account
         return composer
     }
 
@@ -128,6 +129,7 @@ enum MailActions {
         let composer = MailComposer(account: account.id, subject: draft.subject)
         composer.quote = draft.text.trimmingCharacters(in: .whitespacesAndNewlines)
         composer.files = draft.attachments.map { MailDraftFile(name: $0.name, type: $0.type, data: $0.data, note: "From the mail") }
+        composer.quoteAccount = message.account
         composer.title = "Forward"
         mail.compose(composer)
     }

@@ -235,6 +235,32 @@ final class MailGroupTests: XCTestCase {
         XCTAssertEqual(store.unjudged(group: "g1", since: Date(timeIntervalSince1970: 1_900_000_000), limit: 10).count, 0, "old mail is left alone")
     }
 
+    // MARK: Mail that says it is from you
+
+    func testAForgedMailFromYourOwnAddressIsNotYours() {
+        let store = MailStore(folder: folder, key: MailSeal.newKey())
+        store.saveMailboxes(account: "work", [MailBox(account: "work", path: "INBOX", name: "Inbox", role: "inbox"),
+                                              MailBox(account: "work", path: "Sent", name: "Sent", role: "sent"),
+                                              MailBox(account: "work", path: "All", name: "All Mail", role: "all")])
+        // A stranger sends a mail that names you as its sender and themselves as the one written to.
+        let forged = MailIncoming(uid: 1, messageID: "<f1@x.example>", subject: "Hello", from: MailPerson(name: "Ana", address: me),
+                                  to: [MailPerson(address: "stranger@bad.example")], date: Date(timeIntervalSince1970: 1_800_000_000), size: 10, kind: "person")
+        let inbox = store.upsert([forged], account: "work", mailbox: "INBOX", own: [me])
+        XCTAssertEqual(store.message(id: inbox[0])?.mine, false, "mail that came in is never yours")
+        XCTAssertFalse(store.haveWritten(to: "stranger@bad.example"), "a forged mail does not make a stranger someone you wrote to")
+        // The same mail as Gmail also files it under All Mail.
+        var copy = forged
+        copy.uid = 2
+        _ = store.upsert([copy], account: "work", mailbox: "All", own: [me])
+        XCTAssertFalse(store.haveWritten(to: "stranger@bad.example"), "only Sent proves that you wrote")
+        // A mail you really sent.
+        let sent = MailIncoming(uid: 3, messageID: "<s1@x.example>", subject: "Hi Jon", from: MailPerson(name: "Ana", address: me),
+                                to: [MailPerson(address: "jon@harbor.example")], date: Date(timeIntervalSince1970: 1_800_000_100), size: 10, kind: "person")
+        let ids = store.upsert([sent], account: "work", mailbox: "Sent", own: [me])
+        XCTAssertEqual(store.message(id: ids[0])?.mine, true)
+        XCTAssertTrue(store.haveWritten(to: "jon@harbor.example"))
+    }
+
     func testTheStampMovesWhenMailComesIn() {
         let (store, _) = filled()
         let before = store.groupStamp()

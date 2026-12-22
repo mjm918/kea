@@ -34,6 +34,8 @@ final class MailComposer: Identifiable {
     var answering: Int64 = 0
     /// The mail being answered or passed on, quoted under your own words when it goes out.
     var quote = ""
+    /// The account the quoted mail came to. It may be another one than the account this mail goes out from.
+    var quoteAccount = ""
     /// When the draft was last kept on this Mac.
     var savedAt: Date?
     /// The note "Write for Me" was made from, while its text is in the body.

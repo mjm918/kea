@@ -219,7 +219,7 @@ enum MailAssist {
     /// nobody should have to match numbers in brackets to a list of links.
     private static func answering(_ job: MailSmart.Job) -> Plan {
         if let text = job.fixed { return fixed(text) }
-        guard let maker = maker(accounts: Set(job.sources.map(\.account)), length: job.prompt.count) else { return fixed(MailSmart.whyNot) }
+        guard let maker = maker(accounts: job.accounts, length: job.prompt.count) else { return fixed(MailSmart.whyNot) }
         return Plan(notice: notice(maker), activity: maker == .mac ? "Reading your mail on this Mac" : "Asking Claude") { run, update in
             let made = try await MailSmart.run(job.prompt, instructions: job.instructions + MailSmart.guardLine, maker: maker)
             let lines = MailAnswerLines.parse(made, count: job.sources.count)
