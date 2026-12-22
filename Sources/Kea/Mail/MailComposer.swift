@@ -35,6 +35,7 @@ final class MailComposer: Identifiable {
     /// The mail being answered or passed on, quoted under your own words when it goes out.
     var quote = ""
     /// The account the quoted mail came to. It may be another one than the account this mail goes out from.
+    /// Empty when no mail is quoted, "?" when that is not known. Saved with the draft.
     var quoteAccount = ""
     /// When the draft was last kept on this Mac.
     var savedAt: Date?
@@ -71,6 +72,8 @@ final class MailComposer: Identifiable {
         inReplyTo = parts.inReplyTo
         references = parts.references
         answering = out.answering
+        // A saved draft has its quoted mail inside `text`. This still says whose mail that is.
+        quoteAccount = out.origin
         if out.state == "draft" { savedAt = out.created }
     }
 
@@ -89,7 +92,7 @@ final class MailComposer: Identifiable {
         let made = MailDraftCodec.write(from: from.person, to: to, cc: cc, bcc: bcc, subject: subject, text: body, files: files,
                                         inReplyTo: inReplyTo, references: references)
         return MailOutgoing(id: id, account: account, sender: from.address, recipients: made.recipients, subject: subject, raw: made.data,
-                            sendAt: sendAt, state: state, answering: answering)
+                            sendAt: sendAt, state: state, answering: answering, origin: quoteAccount)
     }
 
     /// Keeps what is written on this Mac a moment after you stop typing, so closing Kea loses nothing.

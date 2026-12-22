@@ -251,7 +251,8 @@ final class MailGroupTests: XCTestCase {
         // The same mail as Gmail also files it under All Mail.
         var copy = forged
         copy.uid = 2
-        _ = store.upsert([copy], account: "work", mailbox: "All", own: [me])
+        let all = store.upsert([copy], account: "work", mailbox: "All", own: [me])
+        XCTAssertEqual(store.message(id: all[0])?.mine, false, "only Sent and Drafts hold mail of yours")
         XCTAssertFalse(store.haveWritten(to: "stranger@bad.example"), "only Sent proves that you wrote")
         // A mail you really sent.
         let sent = MailIncoming(uid: 3, messageID: "<s1@x.example>", subject: "Hi Jon", from: MailPerson(name: "Ana", address: me),
@@ -259,6 +260,70 @@ final class MailGroupTests: XCTestCase {
         let ids = store.upsert([sent], account: "work", mailbox: "Sent", own: [me])
         XCTAssertEqual(store.message(id: ids[0])?.mine, true)
         XCTAssertTrue(store.haveWritten(to: "jon@harbor.example"))
+    }
+
+    private func boxes(sent role: String = "sent") -> [MailBox] {
+        [MailBox(account: "work", path: "INBOX", name: "Inbox", role: "inbox"), MailBox(account: "work", path: "Sent", name: "Sent", role: role),
+         MailBox(account: "work", path: "Archive", name: "Archive", role: "archive")]
+    }
+
+    private func sentMail(uid: UInt32 = 3, to: String = "jon@harbor.example") -> MailIncoming {
+        MailIncoming(uid: uid, messageID: "<s\(uid)@x.example>", subject: "Hi", from: MailPerson(name: "Ana", address: me),
+                     to: [MailPerson(address: to)], date: Date(timeIntervalSince1970: 1_800_000_100), size: 10, kind: "person")
+    }
+
+    func testAMailMovedOutOfSentIsNoLongerYoursAndMovingNeverMakesOneYours() {
+        let store = MailStore(folder: folder, key: MailSeal.newKey())
+        store.saveMailboxes(account: "work", boxes())
+        let sent = store.upsert([sentMail()], account: "work", mailbox: "Sent", own: [me])[0]
+        let forged = store.upsert([sentMail(uid: 9, to: "stranger@bad.example")], account: "work", mailbox: "INBOX", own: [me])[0]
+        store.moveLocal(ids: [forged], to: "Sent")
+        XCTAssertEqual(store.message(id: forged)?.mine, false, "a mail that came in does not become yours by being moved to Sent")
+        store.moveLocal(ids: [sent], to: "Archive")
+        XCTAssertEqual(store.message(id: sent)?.mine, false)
+    }
+
+    func testAFolderThatStopsBeingSentHoldsNoMailOfYours() {
+        let store = MailStore(folder: folder, key: MailSeal.newKey())
+        store.saveMailboxes(account: "work", boxes())
+        let sent = store.upsert([sentMail()], account: "work", mailbox: "Sent", own: [me])[0]
+        XCTAssertEqual(store.message(id: sent)?.mine, true)
+        store.saveMailboxes(account: "work", boxes(sent: ""))
+        XCTAssertEqual(store.message(id: sent)?.mine, false)
+    }
+
+    func testMailSavedByAnOlderKeaIsPutRightOnce() {
+        let key = MailSeal.newKey()
+        var store: MailStore? = MailStore(folder: folder, key: key)
+        store?.saveMailboxes(account: "work", boxes())
+        let sent = store!.upsert([sentMail()], account: "work", mailbox: "Sent", own: [me])[0]
+        let forged = store!.upsert([sentMail(uid: 9, to: "stranger@bad.example")], account: "work", mailbox: "INBOX", own: [me])[0]
+        store?.queue(MailOutgoing(id: "d1", account: "work", sender: me, recipients: ["jon@harbor.example"], subject: "Re", raw: Data("x".utf8),
+                                  sendAt: Date(), state: "draft", origin: "work"))
+        store?.asAnOlderKeaLeftIt(own: [me])
+        XCTAssertEqual(store?.message(id: forged)?.mine, true)
+        XCTAssertEqual(store?.haveWritten(to: "stranger@bad.example"), true)
+        store = nil
+        // Opening the saved mail again is what a newer Kea does on its first start.
+        let again = MailStore(folder: folder, key: key)
+        XCTAssertEqual(again.message(id: forged)?.mine, false)
+        XCTAssertFalse(again.haveWritten(to: "stranger@bad.example"))
+        XCTAssertEqual(again.message(id: sent)?.mine, true)
+        XCTAssertTrue(again.haveWritten(to: "jon@harbor.example"))
+        // An old draft does not say whose mail it quotes, and says so.
+        XCTAssertEqual(again.outbox().first?.origin, "?")
+        XCTAssertEqual(again.outbox().first?.subject, "Re")
+    }
+
+    func testADraftRemembersWhoseMailItQuotes() {
+        let store = MailStore(folder: folder, key: MailSeal.newKey())
+        store.queue(MailOutgoing(id: "d1", account: "work", sender: me, recipients: ["jon@harbor.example"], subject: "Fwd", raw: Data("x".utf8),
+                                 sendAt: Date(), state: "draft", origin: "home"))
+        store.queue(MailOutgoing(id: "d2", account: "work", sender: me, recipients: ["jon@harbor.example"], subject: "New", raw: Data("x".utf8),
+                                 sendAt: Date(), state: "draft"))
+        let saved = store.outbox()
+        XCTAssertEqual(saved.first { $0.id == "d1" }?.origin, "home")
+        XCTAssertEqual(saved.first { $0.id == "d2" }?.origin, "", "a new mail quotes nobody's mail")
     }
 
     func testTheStampMovesWhenMailComesIn() {

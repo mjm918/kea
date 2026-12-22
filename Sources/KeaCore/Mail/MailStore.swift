@@ -122,8 +122,10 @@ public final class MailStore: @unchecked Sendable {
         exec("""
         CREATE TABLE IF NOT EXISTS outbox (id TEXT PRIMARY KEY, account TEXT NOT NULL, sender TEXT NOT NULL, recipients TEXT NOT NULL,
             subject TEXT NOT NULL DEFAULT '', raw BLOB NOT NULL, send_at REAL NOT NULL, state TEXT NOT NULL DEFAULT 'waiting',
-            error TEXT NOT NULL DEFAULT '', answering INTEGER NOT NULL DEFAULT 0, created REAL NOT NULL)
+            error TEXT NOT NULL DEFAULT '', answering INTEGER NOT NULL DEFAULT 0, created REAL NOT NULL, origin TEXT NOT NULL DEFAULT '?')
         """)
+        // Rows written before this column was there say "?": where their quoted mail came from is not known.
+        addColumn("origin", to: "outbox", "TEXT NOT NULL DEFAULT '?'")
         exec("""
         CREATE TABLE IF NOT EXISTS pending (id INTEGER PRIMARY KEY AUTOINCREMENT, account TEXT NOT NULL, mailbox TEXT NOT NULL, uid INTEGER NOT NULL,
             kind TEXT NOT NULL, argument TEXT NOT NULL DEFAULT '', tries INTEGER NOT NULL DEFAULT 0)
@@ -201,6 +203,10 @@ public final class MailStore: @unchecked Sendable {
             ON CONFLICT (account, path) DO UPDATE SET name = excluded.name, role = excluded.role
             """, [account, box.path, box.name, box.role])
             run("UPDATE messages SET role = ? WHERE account = ? AND mailbox = ? AND role != ?", [box.role, account, box.path, box.role])
+            // A folder that is no longer Sent or Drafts holds no mail of yours.
+            if !Self.ownFolders.contains(box.role) {
+                run("UPDATE messages SET mine = 0 WHERE account = ? AND mailbox = ? AND mine = 1", [account, box.path])
+            }
         }
         for gone in old.subtracting(boxes.map(\.path)) {
             dropMessages(account: account, mailbox: gone)
@@ -256,9 +262,9 @@ public final class MailStore: @unchecked Sendable {
             }
             let thread = threadFor(mail, account: account)
             let from = mail.from.address.lowercased()
-            // Anyone can write your address on a mail they send you. So mail that came in (inbox, junk, trash) is
-            // never yours, whatever its From line says: it is shown with its sender and checked like any other.
-            let fromMe = mine.contains(from) && !Self.cameIn.contains(role)
+            // Anyone can write your address on a mail they send you. So a mail is yours only in Sent and Drafts,
+            // where nobody else can put mail. Everywhere else it is shown with its sender and checked like any other.
+            let fromMe = mine.contains(from) && Self.ownFolders.contains(role)
             let direct = mail.to.contains { mine.contains($0.address.lowercased()) }
             let flags = Set(mail.flags.map { $0.lowercased() })
             run("""
@@ -279,7 +285,7 @@ public final class MailStore: @unchecked Sendable {
             let when = mail.date.timeIntervalSince1970
             if fromMe {
                 // "People you have written to" get a louder notice and skip the screener. Only mail in Sent proves
-                // that you wrote: a forged copy in another folder must not make a stranger a friend.
+                // that you wrote.
                 if role == "sent" {
                     for person in mail.to + mail.cc where !person.address.isEmpty { notePerson(person, written: true, when: when) }
                 }
@@ -315,16 +321,22 @@ public final class MailStore: @unchecked Sendable {
         return thread
     }
 
-    /// Folders that hold mail other people sent you.
-    static let cameIn: Set<String> = ["inbox", "junk", "trash"]
+    /// The only folders whose mail can be yours: nobody but you (and Kea for you) files mail there.
+    static let ownFolders: Set<String> = ["sent", "drafts"]
 
-    /// Mail saved before 0.2.0 took the From line's word for it. Once: mail that came in stops counting as yours,
-    /// and who you have written to is counted again from Sent alone.
+    /// Adds a column to a table made by an older Kea.
+    private func addColumn(_ column: String, to table: String, _ kind: String) {
+        let has = queryRows("PRAGMA table_info(\(table))", []).contains { text($0[1]) == column }
+        if !has { exec("ALTER TABLE \(table) ADD COLUMN \(column) \(kind)") }
+    }
+
+    /// Mail saved before 0.2.0 took the From line's word for it. Once: mail outside Sent and Drafts stops counting
+    /// as yours, and who you have written to is counted again from Sent alone.
     private func trustOnlySentMail() {
         let version = queryRows("PRAGMA user_version", []).first.map { int($0[0]) } ?? 0
         guard version < 1 else { return }
         exec("BEGIN")
-        exec("UPDATE messages SET mine = 0 WHERE mine = 1 AND role IN ('inbox', 'junk', 'trash')")
+        exec("UPDATE messages SET mine = 0 WHERE mine = 1 AND role NOT IN ('sent', 'drafts')")
         exec("UPDATE people SET written = 0")
         var written: [String: Int] = [:]
         for row in queryRows("SELECT to_json, cc_json FROM messages WHERE role = 'sent' AND mine = 1", []) {
@@ -335,6 +347,19 @@ public final class MailStore: @unchecked Sendable {
         }
         exec("PRAGMA user_version = 1")
         exec("COMMIT")
+    }
+
+    /// For tests of the step above: marks saved mail the way an older Kea did, which believed every From line.
+    func asAnOlderKeaLeftIt(own: [String]) {
+        lock.lock(); defer { lock.unlock() }
+        for address in own {
+            for row in queryRows("SELECT to_json FROM messages WHERE from_addr = ? AND mine = 0", [address.lowercased()]) {
+                for person in people(text(row[0])) { notePerson(person, written: true, when: 0) }
+            }
+            run("UPDATE messages SET mine = 1 WHERE from_addr = ?", [address.lowercased()])
+        }
+        exec("ALTER TABLE outbox DROP COLUMN origin")
+        exec("PRAGMA user_version = 0")
     }
 
     private func notePerson(_ person: MailPerson, written: Bool, when: Double) {
@@ -595,8 +620,9 @@ public final class MailStore: @unchecked Sendable {
             let (sql, args) = ofAccount(account)
             // Gmail keeps archived mail in All Mail; mail still in the inbox is not "archived".
             if role == "archive" {
-                return ("(m.role = 'archive' OR (m.role = 'all' AND m.mine = 0 AND NOT EXISTS (SELECT 1 FROM messages i WHERE i.account = m.account "
-                        + "AND i.message_id = m.message_id AND i.role = 'inbox')))" + sql, args)
+                // Nor is mail you sent or are still writing. (This only picks what a list shows. It trusts nothing.)
+                return ("(m.role = 'archive' OR (m.role = 'all' AND NOT EXISTS (SELECT 1 FROM messages i WHERE i.account = m.account "
+                        + "AND i.message_id = m.message_id AND i.role IN ('inbox', 'sent', 'drafts'))))" + sql, args)
             }
             return ("m.role = ?" + sql, [role] + args)
         case .mailbox(let account, let path):
@@ -1091,17 +1117,17 @@ public final class MailStore: @unchecked Sendable {
     public func queue(_ mail: MailOutgoing) {
         lock.lock(); defer { lock.unlock() }
         guard let statement = prepare("""
-        INSERT OR REPLACE INTO outbox (id, account, sender, recipients, subject, raw, send_at, state, error, answering, created)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        INSERT OR REPLACE INTO outbox (id, account, sender, recipients, subject, raw, send_at, state, error, answering, created, origin)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         """, [mail.id, mail.account, mail.sender, json(mail.recipients), mail.subject, mail.raw, mail.sendAt.timeIntervalSince1970, mail.state,
-              mail.error, mail.answering, mail.created.timeIntervalSince1970]) else { return }
+              mail.error, mail.answering, mail.created.timeIntervalSince1970, mail.origin]) else { return }
         sqlite3_step(statement)
         sqlite3_finalize(statement)
     }
 
     public func outbox(account: String? = nil) -> [MailOutgoing] {
         lock.lock(); defer { lock.unlock() }
-        guard let statement = prepare("SELECT id, account, sender, recipients, subject, raw, send_at, state, error, answering, created FROM outbox"
+        guard let statement = prepare("SELECT id, account, sender, recipients, subject, raw, send_at, state, error, answering, created, origin FROM outbox"
                                       + (account == nil ? "" : " WHERE account = ?") + " ORDER BY send_at", account.map { [$0] } ?? []) else { return [] }
         defer { sqlite3_finalize(statement) }
         var out: [MailOutgoing] = []
@@ -1113,7 +1139,7 @@ public final class MailStore: @unchecked Sendable {
                                     recipients: (try? JSONDecoder().decode([String].self, from: Data(string(3).utf8))) ?? [],
                                     subject: string(4), raw: raw, sendAt: Date(timeIntervalSince1970: sqlite3_column_double(statement, 6)),
                                     state: string(7), error: string(8), answering: sqlite3_column_int64(statement, 9),
-                                    created: Date(timeIntervalSince1970: sqlite3_column_double(statement, 10))))
+                                    created: Date(timeIntervalSince1970: sqlite3_column_double(statement, 10)), origin: string(11)))
         }
         return out
     }
@@ -1189,7 +1215,10 @@ public final class MailStore: @unchecked Sendable {
             guard let row = queryRows("SELECT account, mailbox FROM messages WHERE id = ?", [id]).first, text(row[1]) != path else { continue }
             let account = text(row[0])
             guard let role = queryRows("SELECT role FROM mailboxes WHERE account = ? AND path = ?", [account, path]).first.map({ text($0[0]) }) else { continue }
-            run("UPDATE messages SET mailbox = ?, role = ?, uid = ? WHERE id = ?", [path, role, takeLocalUID(account: account, path: path), id])
+            // Moving a mail never makes it yours, and out of Sent and Drafts it stops being yours.
+            let keepsMine = Self.ownFolders.contains(role) ? 1 : 0
+            run("UPDATE messages SET mailbox = ?, role = ?, uid = ?, mine = mine * ? WHERE id = ?",
+                [path, role, takeLocalUID(account: account, path: path), keepsMine, id])
         }
         exec("COMMIT")
     }

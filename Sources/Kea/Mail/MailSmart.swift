@@ -210,6 +210,29 @@ enum MailSmart {
     // MARK: Writing for you
 
     /// The composer's text without the signature: the notes to write from.
+    /// Every account whose mail may be in what a model gets to read of this mail: the one that sends it, the one the
+    /// quoted mail came to, and the one of the mail being answered. When that cannot be known, all of them.
+    static func readers(of composer: MailComposer) -> Set<String> {
+        var reads: Set<String> = [composer.account]
+        var known = true
+        if composer.quoteAccount == "?" {
+            known = false
+        } else if !composer.quoteAccount.isEmpty {
+            reads.insert(composer.quoteAccount)
+        }
+        if composer.answering != 0 {
+            if let origin = mail.store.message(id: composer.answering)?.account {
+                reads.insert(origin)
+            } else if composer.quoteAccount.isEmpty {
+                known = false
+            }
+        } else if !composer.quote.isEmpty, composer.quoteAccount.isEmpty {
+            known = false
+        }
+        if !known { reads.formUnion(mail.accounts.map(\.id)) }
+        return reads
+    }
+
     private static func notes(_ composer: MailComposer) -> String {
         let signature = composer.from?.signature ?? ""
         var text = composer.text
@@ -251,17 +274,8 @@ enum MailSmart {
             prompt += "\nMy mail so far:\n\(before)\n\nChange my mail like this: \(twist)\nKeep everything else it says. Write the whole changed mail now."
         }
         // The mail being answered is in the prompt. It may have come to another account than the one that answers.
-        var reads: Set<String> = [composer.account]
-        if !composer.quote.isEmpty {
-            if !composer.quoteAccount.isEmpty {
-                reads.insert(composer.quoteAccount)
-            } else if let origin = mail.store.message(id: composer.answering)?.account {
-                reads.insert(origin)
-            } else {
-                // A draft that was opened again no longer says where its quote came from: every account must agree.
-                reads.formUnion(mail.accounts.map(\.id))
-            }
-        }
+        // Whether the quote still shows apart does not matter: in a draft that was opened again it is inside the text.
+        let reads = readers(of: composer)
         guard let maker = maker(accounts: reads, length: prompt.count) else {
             if !quiet { app.toast(whyNot) }
             return whyNot

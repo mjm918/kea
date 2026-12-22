@@ -370,9 +370,12 @@ public struct MailOutgoing: Identifiable, Equatable, Sendable {
     /// The mail this one answers (its row), to mark it answered once sent. 0 for none.
     public var answering: Int64
     public var created: Date
+    /// The account the mail quoted in this one came to. Empty when it quotes none, "?" when that is not known.
+    /// A draft keeps it, so that opened again it still says whose mail is in its text.
+    public var origin: String
 
     public init(id: String = UUID().uuidString, account: String, sender: String, recipients: [String], subject: String, raw: Data,
-                sendAt: Date, state: String = "waiting", error: String = "", answering: Int64 = 0, created: Date = Date()) {
+                sendAt: Date, state: String = "waiting", error: String = "", answering: Int64 = 0, created: Date = Date(), origin: String = "") {
         self.id = id
         self.account = account
         self.sender = sender
@@ -384,6 +387,7 @@ public struct MailOutgoing: Identifiable, Equatable, Sendable {
         self.error = error
         self.answering = answering
         self.created = created
+        self.origin = origin
     }
 }
 
