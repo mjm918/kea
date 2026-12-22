@@ -137,6 +137,9 @@ final class MailPlugin: NativePlugin {
             composer = MailComposer(account: from, to: people, subject: String((input["subject"]?.stringValue ?? "").prefix(300)), text: body)
         }
         composer.title = "Draft by \(caller.displayName)"
+        // An agent or a plugin wrote this text, and it may have read mail of any account to do so. Whose mail is in
+        // it cannot be known, so Write for Me lets Claude read it only when every account allows Claude.
+        composer.quoteAccount = "?"
         composer.keepDraft()
         AppModel.shared.browser.showMail()
         mail.compose(composer)
