@@ -13,6 +13,8 @@ public final class MailStore: @unchecked Sendable {
     private let folder: URL
     private let seal: MailSeal?
     public private(set) var hasWordSearch = false
+    /// The second word index is there: words are also found in their other forms.
+    public private(set) var hasStemSearch = false
     /// Some conversations are held back for Undo right now.
     private var holding = false
 
@@ -121,6 +123,9 @@ public final class MailStore: @unchecked Sendable {
         // (the person's rule for that sender).
         addColumn("kind_by", to: "messages", "TEXT NOT NULL DEFAULT ''")
         exec("CREATE TABLE IF NOT EXISTS sender_kinds (address TEXT PRIMARY KEY, kind TEXT NOT NULL) WITHOUT ROWID")
+        // A model read the mail: with which reading (0 is never), and its few words on why it sorted it so.
+        addColumn("judged", to: "messages", "INTEGER NOT NULL DEFAULT 0")
+        addColumn("why", to: "messages", "TEXT NOT NULL DEFAULT ''")
         // Conversations filed a moment ago, while Undo can still bring them back. A Kea that quit in that moment
         // never moved them: they show again.
         exec("CREATE TABLE IF NOT EXISTS held (account TEXT NOT NULL, thread TEXT NOT NULL, PRIMARY KEY (account, thread)) WITHOUT ROWID")
@@ -152,7 +157,22 @@ public final class MailStore: @unchecked Sendable {
             got REAL NOT NULL DEFAULT 0, listed REAL NOT NULL DEFAULT 0, place INTEGER NOT NULL DEFAULT 0, size INTEGER NOT NULL DEFAULT 0,
             doomed INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (account, uidl))
         """)
+        // JMAP names a mail with a word of its own. Here each one gets a number, the same in every folder it sits in.
+        exec("""
+        CREATE TABLE IF NOT EXISTS jmap_mail (account TEXT NOT NULL, email TEXT NOT NULL, uid INTEGER NOT NULL, blob TEXT NOT NULL DEFAULT '',
+            PRIMARY KEY (account, email)) WITHOUT ROWID
+        """)
+        exec("CREATE UNIQUE INDEX IF NOT EXISTS jmap_mail_uid ON jmap_mail (account, uid)")
+        // Where a JMAP server's list of changes was read up to.
+        exec("CREATE TABLE IF NOT EXISTS jmap_state (account TEXT NOT NULL, kind TEXT NOT NULL, state TEXT NOT NULL, PRIMARY KEY (account, kind)) WITHOUT ROWID")
         hasWordSearch = exec("CREATE VIRTUAL TABLE IF NOT EXISTS mail_words USING fts5(subject, people, body, tokenize='unicode61 remove_diacritics 2')")
+        // The same words a second time, each cut down to its stem by the search index itself, so a word is found in
+        // any of its forms: "payslips" finds "Payslip". Kea keeps no list of words or endings for this. Only the
+        // index is kept here, not the text again; it is filled from mail_words (see `fillStems`).
+        hasStemSearch = hasWordSearch && exec("""
+        CREATE VIRTUAL TABLE IF NOT EXISTS mail_stems USING fts5(subject, people, body, content='', contentless_delete=1,
+            tokenize='porter unicode61 remove_diacritics 2')
+        """)
         trustOnlySentMail()
         lockOldSources()
     }
@@ -299,7 +319,7 @@ public final class MailStore: @unchecked Sendable {
             if !fromMe, let kind = always[from] { run("UPDATE messages SET kind = ?, kind_by = 'sender' WHERE id = ?", [kind, id]) }
             if hasWordSearch {
                 let people = ([mail.from] + mail.to + mail.cc).map { $0.name + " " + $0.address }.joined(separator: " ")
-                run("INSERT INTO mail_words (rowid, subject, people, body) VALUES (?, ?, ?, '')", [id, mail.subject, people])
+                saveWords(id: id, subject: mail.subject, people: people, body: "")
             }
             let when = mail.date.timeIntervalSince1970
             if fromMe {
@@ -425,17 +445,116 @@ public final class MailStore: @unchecked Sendable {
 
     // MARK: Who sorted a mail
 
-    /// Inbox mail the rules only guessed about and nobody looked at since, newest first.
-    public func unsorted(since: Date, limit: Int) -> [MailRow] {
-        lock.lock(); defer { lock.unlock() }
-        return rows("WHERE role = 'inbox' AND mine = 0 AND has_body = 1 AND kind_by = '' AND date > ? ORDER BY date DESC LIMIT ?", [since.timeIntervalSince1970, limit])
+    private func among(_ accounts: [String]) -> (String, [Any]) {
+        (" AND account IN (" + accounts.map { _ in "?" }.joined(separator: ",") + ")", accounts)
     }
 
-    /// How much inbox mail still waits for a second look.
-    public func unsortedCount(since: Date) -> Int {
+    /// Inbox mail of these accounts that no model has read yet, or only an older reading did, newest first.
+    /// Sign-in mail is never among it: only the rules say what that is.
+    ///
+    /// Mail that shows in Needs Reply by an old guess comes first: that list is the one you act on, so it is
+    /// put right before anything else. `shownOnly` gives just that mail.
+    public func toRead(since: Date, version: Int, accounts: [String], limit: Int, shownOnly: Bool = false) -> [MailRow] {
         lock.lock(); defer { lock.unlock() }
-        return queryRows("SELECT COUNT(*) FROM messages WHERE role = 'inbox' AND mine = 0 AND has_body = 1 AND kind_by = '' AND date > ?",
-                         [since.timeIntervalSince1970]).first.map { Int(int($0[0])) } ?? 0
+        guard !accounts.isEmpty else { return [] }
+        let (sql, args) = among(accounts)
+        let shown = "(kind = 'person' AND asks = 1 AND answered = 0)"
+        return rows("WHERE role = 'inbox' AND mine = 0 AND has_body = 1 AND judged < ? AND kind != 'code' AND date > ?" + sql
+                    + (shownOnly ? " AND " + shown : "") + " ORDER BY " + shown + " DESC, date DESC LIMIT ?",
+                    [version, since.timeIntervalSince1970] + args + [limit])
+    }
+
+    /// How much inbox mail still waits for a model to read it.
+    public func toReadCount(since: Date, version: Int, accounts: [String], shownOnly: Bool = false) -> Int {
+        lock.lock(); defer { lock.unlock() }
+        guard !accounts.isEmpty else { return 0 }
+        let (sql, args) = among(accounts)
+        return queryRows("SELECT COUNT(*) FROM messages WHERE role = 'inbox' AND mine = 0 AND has_body = 1 AND judged < ? AND kind != 'code' AND date > ?" + sql
+                         + (shownOnly ? " AND kind = 'person' AND asks = 1 AND answered = 0" : ""),
+                         [version, since.timeIntervalSince1970] + args).first.map { Int(int($0[0])) } ?? 0
+    }
+
+    /// A mail was looked at and no model's word came of it: it goes back to what the rules say, also where an
+    /// earlier reading by a model said something else. What you decided, and sign-in mail, stay as they are.
+    /// The rules' "it asks you something" counts only for mail sent straight to you. True when the mail moved.
+    @discardableResult
+    public func setRulesRead(_ id: Int64, kind: String, sure: Bool, asks: Bool, version: Int) -> Bool {
+        lock.lock(); defer { lock.unlock() }
+        guard MailKind(rawValue: kind) != nil,
+              let before = queryRows("SELECT kind, asks, kind_by, direct FROM messages WHERE id = ?", [id]).first else { return false }
+        let fixed = ["you", "sender"].contains(text(before[2])) || text(before[0]) == "code" || kind == "code"
+        if !fixed { run("UPDATE messages SET kind = ?, kind_by = ?, why = '' WHERE id = ?", [kind, sure ? "rule" : "", id]) }
+        let final = fixed ? text(before[0]) : kind
+        let asksNow = final == "person" && asks && int(before[3]) != 0
+        run("UPDATE messages SET asks = ?, judged = ? WHERE id = ?", [asksNow ? 1 : 0, version, id])
+        return final != text(before[0]) || asksNow != (int(before[1]) != 0)
+    }
+
+    /// Keeps what a model said about a mail: its kind, whether a human waits for your answer, and why.
+    /// The kind stays as it is where you decided it (by hand, or by your rule for the sender) and for sign-in
+    /// mail. True when the mail moved to another list.
+    @discardableResult
+    public func setRead(_ id: Int64, kind: String, asks: Bool, why: String, version: Int) -> Bool {
+        lock.lock(); defer { lock.unlock() }
+        guard MailKind(rawValue: kind) != nil, kind != "code",
+              let before = queryRows("SELECT kind, asks, kind_by FROM messages WHERE id = ?", [id]).first else { return false }
+        let fixed = ["you", "sender"].contains(text(before[2])) || text(before[0]) == "code"
+        if !fixed { run("UPDATE messages SET kind = ?, kind_by = 'model', why = ?, code = '', link = '' WHERE id = ?", [kind, why, id]) }
+        let final = fixed ? text(before[0]) : kind
+        let asksNow = final == "person" && asks
+        run("UPDATE messages SET asks = ?, judged = ? WHERE id = ?", [asksNow ? 1 : 0, version, id])
+        return final != text(before[0]) || asksNow != (int(before[1]) != 0)
+    }
+
+    /// Notes that mail was looked at and nothing changes: sign-in mail, or an answer that named no kind.
+    public func markRead(_ ids: [Int64], version: Int) {
+        lock.lock(); defer { lock.unlock() }
+        // No model said whether it needs an answer, so the rules' word stays, and that counts only for mail sent
+        // straight to you. (Mail you sent keeps its own word: whether you wait.)
+        for id in ids { run("UPDATE messages SET judged = ?, asks = CASE WHEN mine = 0 AND direct = 0 THEN 0 ELSE asks END WHERE id = ?", [version, id]) }
+    }
+
+    /// Who decided a mail's kind, the model's words on why, and whether a model read it at all.
+    public func sortNote(_ id: Int64) -> (by: String, why: String, read: Bool) {
+        lock.lock(); defer { lock.unlock() }
+        guard let row = queryRows("SELECT kind_by, why, judged FROM messages WHERE id = ?", [id]).first else { return ("", "", false) }
+        return (text(row[0]), text(row[1]), int(row[2]) > 0)
+    }
+
+    /// Mail you put in a group by hand, newest first. What a model learns your taste from.
+    public func handSorted(limit: Int) -> [MailRow] {
+        lock.lock(); defer { lock.unlock() }
+        return rows("WHERE kind_by = 'you' AND mine = 0 ORDER BY date DESC LIMIT ?", [limit])
+    }
+
+    /// The groups you put a sender's mail in by hand, most first. (Not what a model said: it would only hear itself.)
+    public func handCounts(from address: String, accounts: [String]? = nil) -> [(kind: String, count: Int)] {
+        lock.lock(); defer { lock.unlock() }
+        if let accounts, accounts.isEmpty { return [] }
+        let only = accounts.map { " AND account IN (" + $0.map { _ in "?" }.joined(separator: ",") + ")" } ?? ""
+        return queryRows("SELECT kind, COUNT(*) FROM messages WHERE from_addr = ? AND mine = 0 AND kind_by = 'you'\(only) GROUP BY kind ORDER BY COUNT(*) DESC",
+                         [address.lowercased()] + (accounts ?? [])).map { (text($0[0]), Int(int($0[1]))) }
+    }
+
+    /// Mail you sent that no model has read yet, newest first: it says whether you wait for an answer.
+    public func sentToRead(since: Date, version: Int, accounts: [String], limit: Int) -> [MailRow] {
+        lock.lock(); defer { lock.unlock() }
+        guard !accounts.isEmpty else { return [] }
+        let (sql, args) = among(accounts)
+        return rows("WHERE role = 'sent' AND has_body = 1 AND judged < ? AND date > ?" + sql + " ORDER BY date DESC LIMIT ?",
+                    [version, since.timeIntervalSince1970] + args + [limit])
+    }
+
+    /// Keeps what a model said about a mail you sent: whether you wait for an answer to it, and for what.
+    public func setSentRead(_ id: Int64, waits: Bool, why: String, version: Int) {
+        lock.lock(); defer { lock.unlock() }
+        run("UPDATE messages SET asks = ?, why = ?, judged = ? WHERE id = ? AND role = 'sent'", [waits ? 1 : 0, why, version, id])
+    }
+
+    /// Every mail since then is read by a model once more. What you sorted by hand keeps its group.
+    public func readAgain(since: Date) {
+        lock.lock(); defer { lock.unlock() }
+        run("UPDATE messages SET judged = 0 WHERE role IN ('inbox', 'sent') AND date > ?", [since.timeIntervalSince1970])
     }
 
     /// Sets the kind of mail and notes who decided: "rule", "model", "you" or "sender". Mail that stops being
@@ -444,7 +563,9 @@ public final class MailStore: @unchecked Sendable {
         lock.lock(); defer { lock.unlock() }
         guard MailKind(rawValue: kind) != nil else { return }
         for id in ids {
-            run("UPDATE messages SET kind = ?, kind_by = ? WHERE id = ?", [kind, by, id])
+            // A model's reason was for the group it chose. Mail moved to People is read again: only there does
+            // "needs your answer" count, and a model that took it for a machine's mail never said.
+            run("UPDATE messages SET kind = ?, kind_by = ?, why = '', judged = CASE WHEN ? = 'person' AND kind != 'person' THEN 0 ELSE judged END WHERE id = ?", [kind, by, kind, id])
             if kind != "code" { run("UPDATE messages SET code = '', link = '' WHERE id = ?", [id]) }
         }
     }
@@ -474,10 +595,11 @@ public final class MailStore: @unchecked Sendable {
         guard !address.isEmpty else { return }
         guard let kind, MailKind(rawValue: kind) != nil else {
             run("DELETE FROM sender_kinds WHERE address = ?", [address])
-            run("UPDATE messages SET kind_by = '' WHERE from_addr = ? AND kind_by = 'sender'", [address])
+            run("UPDATE messages SET kind_by = '', judged = 0 WHERE from_addr = ? AND kind_by = 'sender'", [address])
             return
         }
         run("INSERT INTO sender_kinds (address, kind) VALUES (?, ?) ON CONFLICT (address) DO UPDATE SET kind = excluded.kind", [address, kind])
+        run("UPDATE messages SET why = '', judged = CASE WHEN ? = 'person' AND kind != 'person' THEN 0 ELSE judged END WHERE from_addr = ? AND mine = 0", [kind, address])
         run("UPDATE messages SET kind = ?, kind_by = 'sender' WHERE from_addr = ? AND mine = 0", [kind, address])
         if kind != "code" { run("UPDATE messages SET code = '', link = '' WHERE from_addr = ? AND mine = 0", [address]) }
     }
@@ -573,7 +695,7 @@ public final class MailStore: @unchecked Sendable {
 
     private func dropMessage(id: Int64, account: String) {
         run("DELETE FROM messages WHERE id = ?", [id])
-        if hasWordSearch { run("DELETE FROM mail_words WHERE rowid = ?", [id]) }
+        dropWords(id: id)
         // A number can be given to a new mail later: nothing of the old one may stay under it.
         for table in ["group_mail", "group_judged"] { run("DELETE FROM \(table) WHERE message = ?", [id]) }
         run("DELETE FROM mail_meaning WHERE id = ?", [id])
@@ -590,9 +712,10 @@ public final class MailStore: @unchecked Sendable {
         lock.lock(); defer { lock.unlock() }
         exec("BEGIN")
         if hasWordSearch { run("DELETE FROM mail_words WHERE rowid IN (SELECT id FROM messages WHERE account = ?)", [account]) }
+        if hasStemSearch { run("DELETE FROM mail_stems WHERE rowid IN (SELECT id FROM messages WHERE account = ?)", [account]) }
         for table in ["group_mail", "group_judged"] { run("DELETE FROM \(table) WHERE message IN (SELECT id FROM messages WHERE account = ?)", [account]) }
         run("DELETE FROM mail_meaning WHERE id IN (SELECT id FROM messages WHERE account = ?)", [account])
-        for table in ["messages", "mailboxes", "thread_ids", "snoozes", "outbox", "pending", "pop_mail", "followups"] { run("DELETE FROM \(table) WHERE account = ?", [account]) }
+        for table in ["messages", "mailboxes", "thread_ids", "snoozes", "outbox", "pending", "pop_mail", "followups", "jmap_mail", "jmap_state"] { run("DELETE FROM \(table) WHERE account = ?", [account]) }
         exec("COMMIT")
         try? FileManager.default.removeItem(at: folder.appendingPathComponent("raw").appendingPathComponent(Self.safe(account)))
     }
@@ -651,7 +774,8 @@ public final class MailStore: @unchecked Sendable {
         try? FileManager.default.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
         try? sealed.write(to: file, options: .atomic)
         try? FileManager.default.removeItem(at: oldRawFile(id: id, account: account))
-        run("UPDATE messages SET has_body = 1, snippet = ?, asks = ?, code = ?, link = ? WHERE id = ?",
+        // Once a model has said whether the mail waits for an answer, the rules do not say it again.
+        run("UPDATE messages SET has_body = 1, snippet = ?, asks = CASE WHEN judged > 0 THEN asks ELSE ? END, code = ?, link = ? WHERE id = ?",
             [facts.snippet, facts.asks ? 1 : 0, facts.code, facts.link, id])
         // The rules do not undo what the person, their rule for a sender, or a model decided.
         if let kind = facts.kind {
@@ -663,8 +787,7 @@ public final class MailStore: @unchecked Sendable {
         if hasWordSearch {
             let people = ([MailPerson(name: text(row[2]), address: text(row[3]))] + people(text(row[4])) + people(text(row[5])))
                 .map { $0.name + " " + $0.address }.joined(separator: " ")
-            run("DELETE FROM mail_words WHERE rowid = ?", [id])
-            run("INSERT INTO mail_words (rowid, subject, people, body) VALUES (?, ?, ?, ?)", [id, text(row[1]), people, String(facts.text.prefix(200_000))])
+            saveWords(id: id, subject: text(row[1]), people: people, body: String(facts.text.prefix(200_000)))
         }
         // Its text is here now: its meaning is made again from the whole of it.
         run("DELETE FROM mail_meaning WHERE id = ?", [id])
@@ -786,7 +909,7 @@ public final class MailStore: @unchecked Sendable {
             return ("m.account = ? AND m.mailbox = ?", [account, path])
         case .needsReply:
             return ("""
-            m.role = 'inbox' AND m.mine = 0 AND m.kind = 'person' AND m.asks = 1 AND m.answered = 0 AND m.direct = 1 AND m.date > \(now - 30 * 86400)
+            m.role = 'inbox' AND m.mine = 0 AND m.kind = 'person' AND m.asks = 1 AND m.answered = 0 AND (m.direct = 1 OR m.judged > 0) AND m.date > \(now - 30 * 86400)
             AND \(notSnoozed) AND \(notRefused)
             AND m.date >= (SELECT MAX(x.date) FROM messages x WHERE x.account = m.account AND x.thread = m.thread AND x.role IN ('inbox', 'sent', 'archive', 'all'))
             """, [])
@@ -808,45 +931,34 @@ public final class MailStore: @unchecked Sendable {
             """, [])
         case .screenedOut:
             return ("m.role = 'inbox' AND m.from_addr IN (SELECT address FROM senders WHERE verdict = 'no')", [])
-        case .search(let words):
-            let (match, filters, args) = Self.search(words)
-            var sql = "m.role NOT IN ('trash', 'junk')" + filters
-            var all = args
-            if !match.isEmpty {
+        case .search(let typed):
+            let asked = Self.search(typed)
+            var sql = "m.role NOT IN ('trash', 'junk')" + asked.filters
+            var all = asked.args
+            if !asked.words.isEmpty {
                 if hasWordSearch {
-                    sql += " AND m.id IN (SELECT rowid FROM mail_words WHERE mail_words MATCH ?)"
-                    all.append(match)
+                    // Every word must be there. The last one may still be being typed, so it may be the start of a word.
+                    let whole = asked.words.dropLast().map(Self.quoted)
+                    let last = asked.words.last.map { Self.quoted($0) + "*" } ?? ""
+                    let (part, args) = wordMatch((whole + [last]).joined(separator: " AND "))
+                    sql += part
+                    all += args
                 } else {
-                    sql += " AND (m.subject LIKE ? OR m.from_name LIKE ? OR m.from_addr LIKE ? OR m.snippet LIKE ?)"
-                    all += Array(repeating: "%" + words + "%" as Any, count: 4)
+                    for word in asked.words {
+                        sql += " AND (m.subject LIKE ? OR m.from_name LIKE ? OR m.from_addr LIKE ? OR m.snippet LIKE ?)"
+                        all += Array(repeating: "%" + word + "%" as Any, count: 4)
+                    }
                 }
             }
             return (sql, all)
         case .find(let plan):
-            var sql = "m.role NOT IN ('trash', 'junk')"
-            var all: [Any] = []
-            for name in plan.who {
-                sql += " AND (m.from_addr LIKE ? OR m.from_name LIKE ?)"
-                all += Array(repeating: "%" + name + "%" as Any, count: 2)
-            }
-            for name in plan.to {
-                sql += " AND (m.to_json LIKE ? OR m.cc_json LIKE ?)"
-                all += Array(repeating: "%" + name + "%" as Any, count: 2)
-            }
-            if plan.mine { sql += " AND m.mine = 1" }
-            if let after = plan.after { sql += " AND m.date >= ?"; all.append(after.timeIntervalSince1970) }
-            if let before = plan.before { sql += " AND m.date < ?"; all.append(before.timeIntervalSince1970) }
-            if plan.unread { sql += " AND m.seen = 0" }
-            if plan.files { sql += " AND m.attach = 1" }
-            if plan.flagged { sql += " AND m.flagged = 1" }
-            if !plan.kind.isEmpty { sql += " AND m.kind = ?"; all.append(plan.kind) }
-            let words = plan.words.map { String($0.unicodeScalars.filter { CharacterSet.alphanumerics.contains($0) || $0 == "@" || $0 == "." || $0 == "-" || $0 == "_" }) }
-                .filter { !$0.isEmpty }
+            var (sql, all) = findScope(plan)
+            let words = plan.words.map(Self.clean).filter { !$0.isEmpty }
             if !words.isEmpty {
                 if hasWordSearch {
-                    // Each word may be the start of a longer one: "invoice" finds "invoices" too.
-                    sql += " AND m.id IN (SELECT rowid FROM mail_words WHERE mail_words MATCH ?)"
-                    all.append(words.map { "\"" + $0.replacingOccurrences(of: "\"", with: "\"\"") + "\"*" }.joined(separator: " "))
+                    let (part, args) = wordMatch(words.map(Self.quoted).joined(separator: " AND "))
+                    sql += part
+                    all += args
                 } else {
                     for word in words {
                         sql += " AND (m.subject LIKE ? OR m.snippet LIKE ?)"
@@ -855,46 +967,171 @@ public final class MailStore: @unchecked Sendable {
                 }
             }
             return (sql, all)
+        case .findClose(let plan):
+            // Mail that says it another way: one of the plan's other words or phrases, inside the same sender, time and marks.
+            let phrases: [String] = plan.also.map { phrase in
+                let words = phrase.split(separator: " ").map { Self.clean(String($0)) }.filter { !$0.isEmpty }
+                return words.count > 1 ? "(" + words.map(Self.quoted).joined(separator: " AND ") + ")" : words.map(Self.quoted).joined()
+            }.filter { !$0.isEmpty }
+            guard hasWordSearch, !phrases.isEmpty else { return ("0", []) }
+            var (sql, all) = findScope(plan)
+            let (part, args) = wordMatch(phrases.joined(separator: " OR "))
+            sql += part
+            all += args
+            return (sql, all)
         case .site(let site):
             let name = site.lowercased()
             return ("m.role NOT IN ('trash', 'junk', 'sent', 'drafts') AND (m.from_addr LIKE ? OR m.from_addr LIKE ?)", ["%@" + name, "%." + name])
         }
     }
 
-    /// Turns what was typed into a search: plain words must all be there (the last one may be a start of a word);
-    /// "from:ana", "to:", "subject:", "has:attachment", "is:unread", "is:flagged" narrow it down.
-    static func search(_ typed: String) -> (match: String, filters: String, args: [Any]) {
-        var terms: [String] = []
+    /// What a plan asks for besides its words: who, when, and the marks.
+    private func findScope(_ plan: MailFindPlan) -> (String, [Any]) {
+        var sql = "m.role NOT IN ('trash', 'junk')"
+        var all: [Any] = []
+        for name in plan.who {
+            sql += " AND (m.from_addr LIKE ? OR m.from_name LIKE ?)"
+            all += Array(repeating: "%" + name + "%" as Any, count: 2)
+        }
+        for name in plan.to {
+            sql += " AND (m.to_json LIKE ? OR m.cc_json LIKE ?)"
+            all += Array(repeating: "%" + name + "%" as Any, count: 2)
+        }
+        if plan.mine { sql += " AND m.mine = 1" }
+        if let after = plan.after { sql += " AND m.date >= ?"; all.append(after.timeIntervalSince1970) }
+        if let before = plan.before { sql += " AND m.date < ?"; all.append(before.timeIntervalSince1970) }
+        if plan.unread { sql += " AND m.seen = 0" }
+        if plan.files { sql += " AND m.attach = 1" }
+        if plan.flagged { sql += " AND m.flagged = 1" }
+        if !plan.kind.isEmpty { sql += " AND m.kind = ?"; all.append(plan.kind) }
+        return (sql, all)
+    }
+
+    /// The piece of a list's rule that asks the word search. A word is looked for as it is written, and in its other
+    /// forms where the second index knows them.
+    private func wordMatch(_ match: String) -> (String, [Any]) {
+        if hasStemSearch {
+            return (" AND m.id IN (SELECT rowid FROM mail_words WHERE mail_words MATCH ? UNION SELECT rowid FROM mail_stems WHERE mail_stems MATCH ?)", [match, match])
+        }
+        return (" AND m.id IN (SELECT rowid FROM mail_words WHERE mail_words MATCH ?)", [match])
+    }
+
+    static func quoted(_ word: String) -> String { "\"" + word.replacingOccurrences(of: "\"", with: "\"\"") + "\"" }
+
+    /// A word as the word search can take it: letters, digits, and what holds an address or a number together.
+    static func clean(_ word: String) -> String {
+        String(word.unicodeScalars.filter { CharacterSet.alphanumerics.contains($0) || $0 == "@" || $0 == "." || $0 == "-" || $0 == "_" })
+    }
+
+    /// Takes what was typed apart: the words, and the search's own short forms. "from:ana", "to:", "subject:",
+    /// "has:attachment", "is:unread", "is:flagged" narrow a search down; they are a way of writing, not words Kea knows.
+    static func search(_ typed: String) -> (words: [String], filters: String, args: [Any], marks: [String]) {
+        var words: [String] = []
         var filters = ""
         var args: [Any] = []
-        func quoted(_ word: String) -> String { "\"" + word.replacingOccurrences(of: "\"", with: "\"\"") + "\"" }
+        var marks: [String] = []
         for word in typed.split(whereSeparator: { $0 == " " || $0 == "\n" || $0 == "\t" }).map(String.init) {
             let lower = word.lowercased()
-            if lower == "has:attachment" || lower == "has:file" { filters += " AND m.attach = 1"; continue }
-            if lower == "is:unread" { filters += " AND m.seen = 0"; continue }
-            if lower == "is:read" { filters += " AND m.seen = 1"; continue }
-            if lower == "is:flagged" || lower == "is:starred" { filters += " AND m.flagged = 1"; continue }
-            if lower.hasPrefix("from:"), word.count > 5 {
+            let before = filters
+            if lower == "has:attachment" || lower == "has:file" { filters += " AND m.attach = 1" }
+            else if lower == "is:unread" { filters += " AND m.seen = 0" }
+            else if lower == "is:read" { filters += " AND m.seen = 1" }
+            else if lower == "is:flagged" || lower == "is:starred" { filters += " AND m.flagged = 1" }
+            else if lower.hasPrefix("from:"), word.count > 5 {
                 filters += " AND (m.from_addr LIKE ? OR m.from_name LIKE ?)"
                 args += Array(repeating: "%" + word.dropFirst(5) + "%" as Any, count: 2)
-                continue
-            }
-            if lower.hasPrefix("to:"), word.count > 3 {
+            } else if lower.hasPrefix("to:"), word.count > 3 {
                 filters += " AND (m.to_json LIKE ? OR m.cc_json LIKE ?)"
                 args += Array(repeating: "%" + word.dropFirst(3) + "%" as Any, count: 2)
-                continue
-            }
-            if lower.hasPrefix("subject:"), word.count > 8 {
+            } else if lower.hasPrefix("subject:"), word.count > 8 {
                 filters += " AND m.subject LIKE ?"
                 args.append("%" + word.dropFirst(8) + "%")
-                continue
             }
-            let clean = String(word.unicodeScalars.filter { CharacterSet.alphanumerics.contains($0) || $0 == "@" || $0 == "." || $0 == "-" || $0 == "_" })
-            if !clean.isEmpty { terms.append(clean) }
+            if filters != before { marks.append(word); continue }
+            let clean = Self.clean(word)
+            if !clean.isEmpty { words.append(clean) }
         }
-        var match = terms.dropLast().map(quoted).joined(separator: " ")
-        if let last = terms.last { match += (match.isEmpty ? "" : " ") + quoted(last) + "*" }
-        return (match, filters, args)
+        return (words, filters, args, marks)
+    }
+
+    /// The plain words of what was typed, without the search's own short forms.
+    public static func searchWords(_ typed: String) -> [String] { search(typed).words }
+
+    /// True when the typed text uses the search's own short forms ("from:", "is:unread"). Such a search says what
+    /// it wants exactly, and no model reads it.
+    public static func usesShortForms(_ typed: String) -> Bool { !search(typed).marks.isEmpty }
+
+    /// When no mail holds every typed word: the same search with fewer words. Words no mail holds go first (they can
+    /// never be found), then the commonest word in this mailbox, one at a time, until some mail fits. So the rare
+    /// words, which say what is wanted, are the ones that stay; which words are common is counted in the person's own
+    /// mail, not kept in a list. Nil when there is nothing to leave out, or nothing fits even then.
+    public func relaxed(_ typed: String) -> (search: String, left: [String])? {
+        lock.lock(); defer { lock.unlock() }
+        let asked = Self.search(typed)
+        guard hasWordSearch, asked.words.count >= 2 else { return nil }
+        func holders(_ word: String) -> Int {
+            let (part, args) = wordMatch(Self.quoted(word))
+            return queryRows("SELECT COUNT(*) FROM messages m WHERE m.role NOT IN ('trash', 'junk')" + part, args).first.map { Int(int($0[0])) } ?? 0
+        }
+        var kept = asked.words.map { (word: $0, holders: holders($0)) }
+        var left = kept.filter { $0.holders == 0 }.map(\.word)
+        kept.removeAll { $0.holders == 0 }
+        func attempt() -> String { (kept.map(\.word) + asked.marks).joined(separator: " ") }
+        func fits() -> Bool {
+            let (rule, args) = scope(.search(attempt()), now: Date().timeIntervalSince1970)
+            return !queryRows("SELECT 1 FROM messages m WHERE \(rule) LIMIT 1", args).isEmpty
+        }
+        // Mail with every word is there: nothing is to be left out.
+        if left.isEmpty, fits() { return nil }
+        while !kept.isEmpty {
+            if !left.isEmpty, fits() { return (attempt(), left) }
+            guard kept.count > 1, let commonest = kept.indices.max(by: { kept[$0].holders < kept[$1].holders }) else { break }
+            left.append(kept.remove(at: commonest).word)
+        }
+        return nil
+    }
+
+    // MARK: Words in any form
+
+    private func saveWords(id: Int64, subject: String, people: String, body: String) {
+        guard hasWordSearch else { return }
+        run("DELETE FROM mail_words WHERE rowid = ?", [id])
+        run("INSERT INTO mail_words (rowid, subject, people, body) VALUES (?, ?, ?, ?)", [id, subject, people, body])
+        guard hasStemSearch else { return }
+        run("DELETE FROM mail_stems WHERE rowid = ?", [id])
+        run("INSERT INTO mail_stems (rowid, subject, people, body) VALUES (?, ?, ?, ?)", [id, subject, people, body])
+    }
+
+    private func dropWords(id: Int64) {
+        if hasWordSearch { run("DELETE FROM mail_words WHERE rowid = ?", [id]) }
+        if hasStemSearch { run("DELETE FROM mail_stems WHERE rowid = ?", [id]) }
+    }
+
+    /// For tests: the second index as it is on a Mac whose mail was saved before it was there.
+    func emptyStemsForTests() {
+        lock.lock(); defer { lock.unlock() }
+        run("DELETE FROM mail_stems WHERE rowid IN (SELECT rowid FROM mail_words)", [])
+    }
+
+    /// For tests: one mail goes, as when it is deleted for good.
+    func dropForTests(id: Int64) {
+        lock.lock(); defer { lock.unlock() }
+        guard let row = queryRows("SELECT account FROM messages WHERE id = ?", [id]).first else { return }
+        dropMessage(id: id, account: text(row[0]))
+    }
+
+    /// Reads mail that is not in the second index yet into it, a handful at a time: mail saved before that index was
+    /// there. Call it again until it says false. Between calls other work gets its turn.
+    /// - Returns: true when there may be more to read.
+    @discardableResult
+    public func fillStems(limit: Int = 200) -> Bool {
+        lock.lock(); defer { lock.unlock() }
+        guard hasStemSearch else { return false }
+        run("""
+        INSERT INTO mail_stems (rowid, subject, people, body)
+        SELECT rowid, subject, people, body FROM mail_words WHERE rowid NOT IN (SELECT rowid FROM mail_stems) LIMIT ?
+        """, [limit])
+        return sqlite3_changes(db) > 0
     }
 
     /// The conversations of a list, newest first.
@@ -997,6 +1234,32 @@ public final class MailStore: @unchecked Sendable {
 
     /// The addresses a name in a question stands for: senders with it in their name or address, and people whose
     /// mails carry it again and again (a company that is only named in a signature).
+    /// Of a model's other ways to say something, those that tell mail apart in this mailbox: some mail has it, and
+    /// not more than a fifth of all mail. A word most mail has ("mail", "regards") says nothing about one of them.
+    public func telling(_ phrases: [String]) -> [String] {
+        let most = max(10, count(.find(MailFindPlan())) / 5)
+        return phrases.filter { phrase in
+            let has = count(.findClose(MailFindPlan(also: [phrase])))
+            return has > 0 && has <= most
+        }
+    }
+
+    /// A word this mailbox knows as somebody's name more than as a word: it stands in who mail is from or to, and
+    /// at least half as often there as in what the mail says. "lucia" is one, "mail" and "may" are not, though a
+    /// sender is called Mail Delivery and another May.
+    public func isName(_ word: String) -> Bool {
+        let wanted = String(word.lowercased().unicodeScalars.filter { CharacterSet.alphanumerics.contains($0) })
+        guard wanted.count >= 3, wanted == word.lowercased() else { return false }
+        lock.lock(); defer { lock.unlock() }
+        guard hasWordSearch else { return false }
+        func count(_ columns: String) -> Int {
+            queryRows("SELECT COUNT(*) FROM mail_words WHERE mail_words MATCH ?", [columns + " : \"" + wanted + "\""]).first.map { Int(int($0[0])) } ?? 0
+        }
+        let asName = count("people")
+        guard asName > 0, !senders(named: wanted).isEmpty else { return false }
+        return asName * 2 >= count("{subject body}")
+    }
+
     private func senders(named name: String) -> [String] {
         let wanted = name.lowercased().filter { $0 != "%" && $0 != "_" && $0 != "\"" }.trimmingCharacters(in: .whitespaces)
         guard wanted.count >= 2 else { return [] }
@@ -1615,6 +1878,89 @@ public final class MailStore: @unchecked Sendable {
         exec("BEGIN")
         for uidl in uidls { run("DELETE FROM pop_mail WHERE account = ? AND uidl = ?", [account, uidl]) }
         exec("COMMIT")
+    }
+
+    // MARK: Mail from a JMAP server
+
+    /// The numbers of these mails, by the server's name for them. A mail seen for the first time gets the next free number.
+    /// - Parameter mails: the server's name for each mail, and for its source (the blob). In the order the numbers should rise.
+    public func jmapNumbers(account: String, _ mails: [(email: String, blob: String)]) -> [String: UInt32] {
+        lock.lock(); defer { lock.unlock() }
+        var out: [String: UInt32] = [:]
+        exec("BEGIN")
+        var next = (queryRows("SELECT MAX(uid) FROM jmap_mail WHERE account = ?", [account]).first.map { int($0[0]) } ?? 0) + 1
+        for mail in mails where out[mail.email] == nil {
+            if let row = queryRows("SELECT uid, blob FROM jmap_mail WHERE account = ? AND email = ?", [account, mail.email]).first {
+                out[mail.email] = UInt32(clamping: int(row[0]))
+                if !mail.blob.isEmpty, text(row[1]) != mail.blob { run("UPDATE jmap_mail SET blob = ? WHERE account = ? AND email = ?", [mail.blob, account, mail.email]) }
+                continue
+            }
+            guard next < Int64(UInt32.max) else { break }
+            run("INSERT INTO jmap_mail (account, email, uid, blob) VALUES (?, ?, ?, ?)", [account, mail.email, next, mail.blob])
+            out[mail.email] = UInt32(next)
+            next += 1
+        }
+        exec("COMMIT")
+        return out
+    }
+
+    /// The server's name for the mail with this number, and for its source.
+    public func jmapMail(account: String, uid: UInt32) -> (email: String, blob: String)? {
+        lock.lock(); defer { lock.unlock() }
+        return queryRows("SELECT email, blob FROM jmap_mail WHERE account = ? AND uid = ?", [account, Int64(uid)]).first.map { (text($0[0]), text($0[1])) }
+    }
+
+    /// The folders a mail sits in here.
+    public func jmapPlaces(account: String, uid: UInt32) -> [String] {
+        lock.lock(); defer { lock.unlock() }
+        return queryRows("SELECT mailbox FROM messages WHERE account = ? AND uid = ?", [account, Int64(uid)]).map { text($0[0]) }
+    }
+
+    /// The mail of one folder that is here: the server's name for each, to its number.
+    public func jmapKnown(account: String, mailbox: String) -> [String: UInt32] {
+        lock.lock(); defer { lock.unlock() }
+        var out: [String: UInt32] = [:]
+        for row in queryRows("""
+            SELECT j.email, j.uid FROM messages m JOIN jmap_mail j ON j.account = m.account AND j.uid = m.uid
+            WHERE m.account = ? AND m.mailbox = ?
+            """, [account, mailbox]) {
+            out[text(row[0])] = UInt32(clamping: int(row[1]))
+        }
+        return out
+    }
+
+    /// Mail the server no longer has at all: gone from every folder here, and its number with it.
+    public func jmapForget(account: String, emails: [String]) {
+        lock.lock(); defer { lock.unlock() }
+        exec("BEGIN")
+        for email in emails {
+            guard let uid = queryRows("SELECT uid FROM jmap_mail WHERE account = ? AND email = ?", [account, email]).first.map({ int($0[0]) }) else { continue }
+            for row in queryRows("SELECT id FROM messages WHERE account = ? AND uid = ?", [account, uid]) { dropMessage(id: int(row[0]), account: account) }
+            run("DELETE FROM jmap_mail WHERE account = ? AND email = ?", [account, email])
+        }
+        exec("COMMIT")
+    }
+
+    /// Where the server's list of changes was read up to, or nil when it was never read.
+    public func jmapState(account: String, kind: String) -> String? {
+        lock.lock(); defer { lock.unlock() }
+        return queryRows("SELECT state FROM jmap_state WHERE account = ? AND kind = ?", [account, kind]).first.map { text($0[0]) }
+    }
+
+    public func setJMAPState(account: String, kind: String, _ state: String?) {
+        lock.lock(); defer { lock.unlock() }
+        guard let state else {
+            run("DELETE FROM jmap_state WHERE account = ? AND kind = ?", [account, kind])
+            return
+        }
+        run("INSERT OR REPLACE INTO jmap_state (account, kind, state) VALUES (?, ?, ?)", [account, kind, state])
+    }
+
+    /// When the oldest mail of a folder that is here came.
+    public func oldestDate(account: String, mailbox: String) -> Date? {
+        lock.lock(); defer { lock.unlock() }
+        guard let row = queryRows("SELECT MIN(date), COUNT(*) FROM messages WHERE account = ? AND mailbox = ?", [account, mailbox]).first, int(row[1]) > 0 else { return nil }
+        return Date(timeIntervalSince1970: real(row[0]))
     }
 
     /// Flags or folders are never told to a POP server: whatever waited to be told is dropped.

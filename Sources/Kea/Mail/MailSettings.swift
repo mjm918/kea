@@ -59,7 +59,17 @@ struct MailPane: View {
                     Text("Off").tag(false)
                 } label: {
                     Text("Summaries, sorting and quick replies")
-                    Text(app.onDevice.ready ? "Made by the Mac’s own model. Mail text does not leave this Mac." : "Needs Apple Intelligence, which is off on this Mac. Sorting still works without it.")
+                    Text(app.onDevice.ready ? "Made by the Mac’s own model. Mail text does not leave this Mac, unless you say so for an account."
+                         : "Needs Apple Intelligence, which is off on this Mac. Until then Kea sorts by simple rules.")
+                }
+                LabeledContent {
+                    Button("Sort Again") { mail.sortAgain() }
+                        .disabled(!mail.prefs.smartOnMac)
+                        .help("A model reads the mail of the last 60 days once more. What you sorted by hand stays where it is.")
+                } label: {
+                    Text("Sorting")
+                    Text(mail.sortLeft > 0 ? "A model is reading your mail: \(mail.sortLeft) to go. The newest is read first."
+                         : mail.sortHeld > 0 ? mail.sortWho + " Older mail is read when the Mac is on power." : mail.sortWho)
                 }
                 LabeledContent {
                     Text(mail.lockProblem == nil ? "Locked" : "Not open").foregroundStyle(.secondary)
@@ -252,11 +262,17 @@ struct MailPane: View {
                  : "Add a provider under Settings › AI first. A model on this Mac needs no leave.")
         }
         .disabled(!AIHub.shared.hasOutside)
+        Toggle(isOn: bound.sortOutside) {
+            Text("Let it sort this account’s mail too")
+            Text("Each new mail of this account then goes to the model picked for sorting in Settings › AI. It says what the mail is and if it needs your answer. Off: only a model on this Mac sorts it.")
+        }
+        .disabled(!AIHub.shared.hasOutside || !bound.wrappedValue.claude)
+        .onChange(of: bound.wrappedValue.sortOutside) { _, _ in mail.sortSoon() }
         if account.provider == "other" {
             LabeledContent {
                 Button("Servers and Password…") { fix(account) }.controlSize(.small)
             } label: {
-                Text(account.isPOP ? "POP and sending servers" : "IMAP and sending servers")
+                Text(account.isJMAP ? "JMAP server" : (account.isPOP ? "POP and sending servers" : "IMAP and sending servers"))
                 if account.notPrivate {
                     Text("Not private: a server of this account has no encryption, so your password and mail travel in the open.")
                 }

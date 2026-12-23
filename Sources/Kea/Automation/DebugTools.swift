@@ -1236,7 +1236,8 @@ enum DebugTools {
             let lines = run.entries.map { entry -> String in
                 switch entry {
                 case .user(_, let text): "YOU: " + text
-                case .assistant(_, let text): "KEA: " + text
+                case .quote(_, let quote): "QUOTE (\(quote.whole ? "whole" : "part") of \(quote.fromAssistant ? "answer" : "own") #\(quote.source)): " + quote.text
+                case .assistant(let id, let text): "KEA #\(id): " + text
                 case .notice(_, let text): "NOTE: " + text
                 case .steps(_, let steps): "STEPS: \(steps.count)"
                 case .images: "PICTURES"
@@ -1250,6 +1251,83 @@ enum DebugTools {
             ideas=\(MailAssist.on ? MailAssist.ideas : [])
             \(lines.joined(separator: "\n"))
             """)
+        case "chat_text":
+            // The chat's messages as they sit on screen, and what is highlighted. "pick|part of a message|words to highlight"
+            // highlights as a drag would (no words: the whole message). "ask", "copy", "clear": what the bar by the
+            // highlight and Esc do. "reply|part of a message" and "copyall|part of a message": the buttons under a message.
+            // "unquote" takes the quote off the box. "menu|part of a message": the titles of its right-click menu.
+            guard let window = app.browser.window, let root = window.contentView else { return .error("No window") }
+            func texts(_ view: NSView) -> [ChatTextView] { (view as? ChatTextView).map { [$0] } ?? view.subviews.flatMap(texts) }
+            let views = texts(root)
+            let parts = value.split(separator: "|", omittingEmptySubsequences: false).map(String.init)
+            func part(_ i: Int) -> String { parts.count > i ? parts[i] : "" }
+            func find(_ words: String) -> ChatTextView? { views.first { $0.string.contains(words) } }
+            let picked = ChatSelection.shared
+            var note = ""
+            switch part(0) {
+            case "pick":
+                guard let view = find(part(1)) else { return .error("No message with those words on screen") }
+                note = "picked=\(view.pick(part(2))) "
+            case "ask":
+                guard let entry = picked.entry, let view = views.first(where: { $0.entry == entry }) else { return .error("Nothing is highlighted") }
+                view.actions.ask(picked.text)
+            case "copy", "copyall":
+                // The Mac's clipboard is the user's: what is on it is put back after the check, and never shown here.
+                let board = NSPasteboard.general
+                let kept: [[NSPasteboard.PasteboardType: Data]] = (board.pasteboardItems ?? []).map { item in
+                    Dictionary(uniqueKeysWithValues: item.types.compactMap { type in item.data(forType: type).map { (type, $0) } })
+                }
+                var wanted = picked.text
+                if part(0) == "copyall" {
+                    guard let view = find(part(1)) else { return .error("No such message") }
+                    view.actions.copyAll()
+                    wanted = "the whole message"
+                    note = "clipboardHasMessage=\((board.string(forType: .string) ?? "").contains(part(1))) "
+                } else {
+                    ChatActs.copy(picked.text)
+                    note = "clipboardHasHighlight=\(board.string(forType: .string) == wanted) "
+                }
+                board.clearContents()
+                board.writeObjects(kept.map { types in
+                    let item = NSPasteboardItem()
+                    for (type, data) in types { item.setData(data, forType: type) }
+                    return item
+                })
+            case "clear": picked.clear()
+            case "reply": if let view = find(part(1)) { view.actions.reply() } else { return .error("No such message") }
+            case "unquote": app.assistant.quote = nil
+            case "hit":
+                // Which view the Mac would hand a press at "x,y" (from the window's top left) to.
+                let at = part(1).split(separator: ",").compactMap { Double($0) }
+                guard at.count == 2, let frame = root.superview else { return .error("hit|x,y") }
+                let point = NSPoint(x: at[0], y: window.contentLayoutRect.maxY - at[1])
+                let found = frame.hitTest(frame.convert(point, from: nil))
+                return ToolOutput("hit=\(found.map { String(describing: type(of: $0)) } ?? "nothing")")
+            case "menu":
+                guard let view = find(part(1)), let event = NSEvent.mouseEvent(with: .rightMouseDown, location: .zero, modifierFlags: [], timestamp: 0,
+                                                                                windowNumber: window.windowNumber, context: nil, eventNumber: 0, clickCount: 1, pressure: 1) else {
+                    return .error("No such message")
+                }
+                return ToolOutput("menu=\(view.menu(for: event)?.items.map { $0.isSeparatorItem ? "—" : $0.title } ?? [])")
+            default: break
+            }
+            try? await Task.sleep(for: .milliseconds(250))
+            // Where things are, counted from the window's top left, as "click_at" and "drag_at" count.
+            func place(_ view: NSView, _ rect: NSRect) -> String {
+                let inWindow = view.convert(rect, to: nil)
+                return "\(Int(inWindow.minX)),\(Int(window.contentLayoutRect.maxY - inWindow.maxY)) \(Int(inWindow.width))x\(Int(inWindow.height))"
+            }
+            var lines = views.map { view in
+                "#\(view.entry) at \(place(view, view.bounds)) picked=\(view.selectedRange().length) “\(view.string.prefix(40).replacingOccurrences(of: "\n", with: "⏎"))”"
+            }
+            if let entry = picked.entry, let view = views.first(where: { $0.entry == entry }) {
+                lines.append("highlight in #\(entry): “\(picked.text.prefix(80))” first=\(place(view, picked.first)) last=\(place(view, picked.last)) bar=\(picked.above ? "over" : "under") settled=\(picked.settled) room=\(Int(picked.room.lowerBound))…\(Int(picked.room.upperBound))")
+            } else {
+                lines.append("highlight: none")
+            }
+            let quote = app.assistant.quote
+            lines.append("quote=\(quote.map { "\($0.whole ? "whole" : "part") of \($0.fromAssistant ? "answer" : "own") #\($0.source): “\($0.text.prefix(80))”" } ?? "-") draft=“\(app.assistant.draft)” toast=\(app.browser.toast ?? "-")")
+            return ToolOutput(note + lines.joined(separator: "\n"))
         case "watch":  // as if the user right-clicked the first match of a selector and chose Watch
             if let tab = app.browser.tab {
                 _ = await tab.webView.run("window.__keaContext = { el: document.querySelector(sel), time: Date.now() };", ["sel": value])
@@ -1472,6 +1550,16 @@ enum DebugTools {
                 app.save()
                 note = "assistant=\(hub.assistantName) pick=\(hub.assistantPick) ready=\(app.assistantReady) "
             case "remove": if let kind { hub.remove(kind) }
+            case "pretend":
+                // "pretend|custom|address|model": a provider saved without being reached, at an address that leads
+                // nowhere. For checking what Kea keeps from a model outside this Mac, with nothing able to leave.
+                if let kind {
+                    var saved = AISavedProvider(kind: kind)
+                    saved.address = part(2)
+                    saved.model = part(3)
+                    app.settings.aiProviders.removeAll { $0.kind == kind }
+                    app.settings.aiProviders.append(saved)
+                }
             case "open": DebugState.aiOpen = kind
             case "claude_key": Keychain.write("anthropic-api-key", part(1)); app.refreshAPIKeyState()
             default: break
@@ -1785,7 +1873,7 @@ enum DebugTools {
         // Empties Trash or Junk without the question, which would wait for a click nobody makes.
         case "empty": mail.empty(.role(part(1)), asking: false)
         case "mark_all": mail.markAllRead(part(1) == "inbox" ? .inbox(nil) : .role(part(1)))
-        case "edit_account": if let first = mail.accounts.first { mail.editing = first.id; (NSApp.delegate as? AppDelegate)?.showSettings(pane: "mail") }
+        case "edit_account": if let first = mail.accounts.first { mail.editing = first.id; (NSApp.delegate as? AppDelegate)?.showSettingsBehind(pane: "mail") }
         case "codes": return ToolOutput(MailBrowserTies.codes(for: part(1)).map(MailBrowserTies.codeTitle).joined(separator: " | "))
         case "ask": MailSmart.askMail(part(1))
         case "ask_more": MailSmart.askMail(part(1), after: MailSmartState.shared.answer)
@@ -1813,7 +1901,9 @@ enum DebugTools {
                 guard kv.count == 2 else { continue }
                 let bits = kv[1].split(separator: ":", omittingEmptySubsequences: false).map(String.init)
                 switch kv[0] {
-                case "server": adding.server = kv[1] == "pop" ? .pop : .imap
+                case "server": adding.server = MailServerType(rawValue: kv[1]) ?? .imap
+                case "url": adding.jmapURL = kv[1]
+                case "token": adding.jmapToken = kv[1] == "1"
                 case "address": adding.address = kv[1]
                 case "name": adding.displayName = kv[1]
                 case "password": adding.password = kv[1]
@@ -1900,18 +1990,85 @@ enum DebugTools {
             }
         case "undo_done": mail.undoDone()
         case "settle_done": mail.settleDone()
-        case "find_model": mail.findWithModel()
+        case "find_model": mail.readWithModel()
+        case "find_answer":
+            // "find_answer|<json>": what a model would say about the next searches. "find_answer|real" asks the real one again.
+            DebugState.mailFindAnswer = part(1) == "real" ? nil : parts.dropFirst().joined(separator: "|")
+            mail.findReads.removeAll()
+        case "find_also":
+            // "find_also|<json>": what a model would name as other ways to say it. "find_also|real" asks the real one again.
+            DebugState.mailAlsoAnswer = part(1) == "real" ? nil : parts.dropFirst().joined(separator: "|")
+            mail.findReads.removeAll()
+        case "find_read":
+            // "find_read|words": what the model answers for a search, letter for letter, and what Kea takes from it.
+            guard let pick = AIHub.shared.pick(job: .sort, length: part(1).count, outsideAllowed: false), !pick.outside else { return .error("No model on this Mac") }
+            let began = Date()
+            var answer = "(not asked: one word)"
+            var plan: MailFindPlan?
+            if part(1).split(separator: " ").count >= 2 {
+                answer = await MailModel.ask(pick, part(1)) ?? "(no answer)"
+                plan = MailFind.plan(fromModel: answer, typed: part(1), kindTitles: MailModel.kindTitles, isName: mail.store.isName)
+            }
+            let read = Date()
+            let topic = MailFind.alsoTopic(plan, typed: part(1), isName: mail.store.isName)
+            var alsoAnswer = "(not asked)"
+            var also: [String] = []
+            if let topic {
+                alsoAnswer = await MailModel.ask(pick, topic, also: true) ?? "(no answer)"
+                also = MailFind.also(fromModel: alsoAnswer, topic: topic)
+            }
+            let telling = mail.store.telling(also)
+            return ToolOutput("took=\(String(format: "%.1f", read.timeIntervalSince(began)))s+\(String(format: "%.1f", Date().timeIntervalSince(read)))s\nanswer=\(answer)\nplan=\(plan.map { MailModel.said($0) } ?? "nothing")\ntopic=\(topic ?? "-") alsoAnswer=\(alsoAnswer)\nalso=\(also) telling=\(telling)")
         case "picked":
             let found = mail.found.map { "said=\($0.said) count=\($0.count) note=\($0.note) byModel=\($0.byModel) busy=\($0.busy)" } ?? "-"
             return ToolOutput("picked=\(mail.selectedRows.map(\.latest.subject)) acting=\(mail.actingRows.count) done=\(mail.done?.words ?? "-") left=\(mail.doneSecondsLeft) held=\(mail.store.heldCount) place=\(mail.place.title) list=\(mail.threads.map(\.latest.subject))\nfound: \(found)")
         case "sort_log":
-            let by = mail.store.inboxMail(limit: 60).map { "\($0.subject.prefix(34)) = \($0.kind) by '\(mail.store.kindBy($0.id))'" }.joined(separator: "\n")
-            note = "running=\(mail.sorting != nil) waiting=\(mail.store.unsortedCount(since: .distantPast))\n" + DebugState.mailSortLog.suffix(40).joined(separator: "\n") + "\n--\n" + by + "\n"
-        case "sort_again":  // every mail a model sorted is looked at once more
-            let ids = mail.store.inboxMail(limit: 400).filter { mail.store.kindBy($0.id) == "model" }
-            for row in ids { mail.store.setKind(row.kind, by: "", ids: [row.id]) }
+            let by = mail.store.inboxMail(limit: 60).map { "\($0.subject.prefix(34)) = \($0.kind) by '\(mail.store.kindBy($0.id))' asks=\($0.asks ? 1 : 0) why=“\(mail.store.sortNote($0.id).why)”" }.joined(separator: "\n")
+            let all = mail.accounts.map(\.id)
+            let who = mail.accounts.map { "\($0.name)→\(mail.sorter(for: $0.id).map { $0.outside ? $0.kind.rawValue + ":" + $0.model : ($0.isApple ? "mac" : "local:" + $0.model) } ?? "nobody")" }.joined(separator: " ")
+            note = "running=\(mail.sorting != nil) left=\(mail.sortLeft) waiting=\(mail.store.toReadCount(since: .distantPast, version: MailSortCheck.version, accounts: all)) who=[\(who)] says=“\(mail.sortWho)”\n"
+                + DebugState.mailSortLog.suffix(60).joined(separator: "\n") + "\n--\n" + by + "\n"
+        case "sort_again":  // every mail is read by a model once more
             DebugState.mailSortLog = []
-            mail.sortSoon()
+            mail.sortAgain()
+        case "arrive":  // "arrive|Name <address>|subject|text or /path/to/its/text|extra header line|To line": a new mail lands in the first account's inbox, as if its server sent it
+            if let account = mail.accounts.first {
+                let own = mail.ownAddresses
+                let extra = part(4).isEmpty ? "" : part(4) + "\r\n"
+                let to = part(5).isEmpty ? account.address : part(5)
+                let text = part(3).hasPrefix("/") ? ((try? String(contentsOfFile: part(3), encoding: .utf8)) ?? "").replacingOccurrences(of: "\r\n", with: "\n").replacingOccurrences(of: "\n", with: "\r\n") : part(3)
+                let raw = Data("From: \(part(1))\r\nTo: \(to)\r\nSubject: \(part(2))\r\nMessage-ID: <\(UUID().uuidString)@arrive.example>\r\n\(extra)Content-Type: text/plain; charset=utf-8\r\n\r\n\(text)\r\n".utf8)
+                let inbox = mail.store.mailboxes(account: account.id).first { $0.role == "inbox" }?.path ?? "INBOX"
+                if let id = mail.store.addLocal(MailDigest.incoming(source: raw, own: own), raw: raw, account: account.id, mailbox: inbox, own: own) {
+                    mail.newMail([id], account: account.id)
+                    note = "id=\(id) rules=\(mail.store.message(id: id)?.kind ?? "") "
+                }
+            }
+        case "sent":  // "sent|To line|subject|text": a mail of yours lands in the first account's Sent folder, as if another mail program sent it
+            if let account = mail.accounts.first, let box = mail.store.mailboxes(account: account.id).first(where: { $0.role == "sent" })?.path {
+                let own = mail.ownAddresses
+                let raw = Data("From: \(account.address)\r\nTo: \(part(1))\r\nSubject: \(part(2))\r\nMessage-ID: <\(UUID().uuidString)@sent.example>\r\nContent-Type: text/plain; charset=utf-8\r\n\r\n\(part(3))\r\n".utf8)
+                if let id = mail.store.addLocal(MailDigest.incoming(source: raw, own: own), raw: raw, account: account.id, mailbox: box, own: own) {
+                    mail.reload()
+                    note = "id=\(id) "
+                }
+            }
+        case "sent_log":  // what is known about each mail in Sent: whether you wait, and who said so
+            note = mail.accounts.flatMap { mail.store.sentToRead(since: .distantPast, version: Int.max, accounts: [$0.id], limit: 60) }
+                .map { "\($0.subject.prefix(44)) | to=\(($0.to.first?.address ?? "").prefix(34)) | waits=\($0.asks) read=\(mail.store.sortNote($0.id).read) why=“\(mail.store.sortNote($0.id).why)”" }.joined(separator: "\n") + "\n"
+        case "sort_prompt": note = DebugState.mailSortPrompt + "\n"
+        case "sort_rules":  // "sort_rules|/path/to/file" tries other words for the model; "sort_rules|" goes back
+            DebugState.mailSortRules = part(1).isEmpty ? nil : (try? String(contentsOfFile: part(1), encoding: .utf8))
+            note = "rules=\(DebugState.mailSortRules?.count ?? 0) letters "
+        case "sort_texts":  // the start of each inbox mail's own words, to judge the sorting by
+            note = mail.store.inboxMail(limit: 60).map { "\($0.subject.prefix(40)) | to=\($0.to.map(\.address).joined(separator: ",").prefix(40)) | \(MailSmart.words(of: $0, limit: 260).replacingOccurrences(of: "\n", with: " "))" }.joined(separator: "\n") + "\n"
+        case "sort_outside":  // "sort_outside|1": the first account lets a model outside this Mac sort its mail
+            if var first = mail.accounts.first { first.sortOutside = part(1) == "1"; mail.update(first) }
+        case "sort_note":  // "sort_note|subject": the line the reader shows for that mail
+            if let row = mail.store.inboxMail(limit: 400).first(where: { $0.subject.localizedCaseInsensitiveContains(part(1)) }) {
+                let said = mail.store.sortNote(row.id)
+                note = "line=“\(MailSortLine.words(group: MailPlace.kind(row.kind).title, kind: row.kind, by: said.by, why: said.why, read: said.read, asks: row.asks))” "
+            }
         case "sort_as":  // "sort_as|subject|kind"
             if let row = mail.threads.first(where: { $0.latest.subject.localizedCaseInsensitiveContains(part(1)) }) { mail.sort([row], as: part(2)) }
         case "sort_sender":  // "sort_sender|subject|kind" ("" ends the rule)
@@ -2156,12 +2313,20 @@ final class CannedModel: LineTransport, @unchecked Sendable {
     static var mailRowButtons = false
     /// What "the model" answers when a group's words are read. Empty for no answer; nil asks the real model.
     static var mailGroupAnswer: String?
+    /// A stand-in for the model that reads searches. Nil: the real one.
+    static var mailFindAnswer: String?
+    /// A stand-in for the model that names other ways to say a search. Nil: the real one.
+    static var mailAlsoAnswer: String?
     /// What the Mac's model said about each mail it sorted, for looking at in a test run.
     static var mailJudgeLog: [String] = []
     /// Tests answer "yes" to Mail's "are you sure" questions, which would stop a test in its tracks.
     static var mailSkipAsk = false
     /// What the second look at the sorting found, mail by mail.
     static var mailSortLog: [String] = []
+    /// The last thing a model was asked when sorting a mail.
+    static var mailSortPrompt = ""
+    /// Other words for the model that sorts mail, to try them without a new build.
+    static var mailSortRules: String?
     /// Notifications plugins asked for, as "plugin | title | body | tag click".
     static var pluginNotes: [String] = []
     #if DEBUG

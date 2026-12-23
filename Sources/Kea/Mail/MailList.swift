@@ -31,10 +31,13 @@ struct MailList: View {
             return out
         }
         let now = Date()
-        for row in mail.threads {
+        // In a search, mail that says it another way comes after the mail with the words themselves.
+        let close = mail.place == .search ? mail.closeIDs : []
+        for row in mail.threads where !close.contains(row.id) {
             let day = MailFormat.group(row.latest.date, now: now)
             add(day, day, nil, row)
         }
+        for row in mail.threads where close.contains(row.id) { add("close", "Close in Meaning", nil, row) }
         return out
     }
 
@@ -169,7 +172,7 @@ struct MailList: View {
         case .snoozed: ("Nothing is snoozed", "Snooze a conversation and it leaves the inbox until the time you pick.")
         case .screener: ("No new senders", "The first mail from someone new waits here for a yes or no.")
         case .screenedOut: ("Nobody is screened out", "")
-        case .search: ("Nothing found", "Try fewer words, or say it plainly: “invoices from northwind last month”. Press Return and Kea reads it again.")
+        case .search: ("Nothing found", "Try other words, or say it plainly: “invoices from northwind last month”. End with a question mark to get an answer from your mail.")
         default: ("No mail here", "")
         }
         return VStack(spacing: 6) {

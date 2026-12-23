@@ -22,36 +22,94 @@ final class MailSortTests: XCTestCase {
         XCTAssertEqual(MailSort.kind(of: facts).kind, .person)
     }
 
-    func testReceipt() {
-        let facts = Sample.mail(from: "Fernhill Store <receipts@shop.fernhill.example>", subject: "Your receipt from Fernhill Store #2291-0042",
-                                text: "Thanks for your purchase.\n\nDesk lamp   $39.00\nShipping    $6.00\nTotal       $45.00\n\nPaid with card ending 4242.")
-        XCTAssertEqual(MailSort.kind(of: facts), MailSorted(kind: .receipt, reason: "receipt words with an amount"))
+    // MARK: What a mail is about is not the rules' to say
+
+    func testAReceiptATripAndAnOfferAreNotToldApartByTheirWords() {
+        // Kea keeps no words for money papers, trips or sales. Until a model has read them, these are sorted by
+        // their headers alone: no sign of a machine, so they wait with the mail from people, marked as a guess.
+        let receipt = Sample.mail(from: "Fernhill Store <receipts@shop.fernhill.example>", subject: "Your receipt from Fernhill Store #2291-0042",
+                                  text: "Thanks for your purchase.\n\nDesk lamp   $39.00\nShipping    $6.00\nTotal       $45.00\n\nPaid with card ending 4242.")
+        XCTAssertEqual(MailSort.kind(of: receipt), MailSorted(kind: .person, reason: "no bulk signs", sure: false))
+        let invoice = Sample.mail(from: "Riverbend Studio <hello@riverbend.example>", subject: "Invoice INV-2026-0042",
+                                  text: "Hi Sam, please find the invoice for December.\nAmount due: €1.299,00 by 15 January.")
+        XCTAssertEqual(MailSort.kind(of: invoice), MailSorted(kind: .person, reason: "no bulk signs", sure: false))
+        let trip = Sample.mail(from: "Hala Air <bookings@halaair.example>", subject: "Your booking confirmation – K7XQ2P",
+                               text: "Flight HA 482\nHonolulu (HNL) to Los Angeles (LAX)\nDeparture 21 Dec 2026 14:35\nTotal paid: $412.60\nOnline check-in opens 24 hours before.")
+        XCTAssertEqual(MailSort.kind(of: trip).kind, .person)
+        XCTAssertFalse(MailSort.kind(of: trip).sure)
+        // With a list server's mark they are list mail, whatever they say.
+        let sale = Sample.mail(from: "Fernhill Store <deals@shop.fernhill.example>", subject: "Winter sale: 40% off everything",
+                               text: "Shop now and save. Free shipping this week only.",
+                               headers: [("List-Unsubscribe", "<https://shop.fernhill.example/u/abc>"), ("Precedence", "bulk")])
+        XCTAssertEqual(MailSort.kind(of: sale), MailSorted(kind: .newsletter, reason: "has List-Unsubscribe", sure: false))
+        let listed = Sample.mail(from: "Fernhill Store <receipts@shop.fernhill.example>", subject: "Your receipt", text: "Total $45.00",
+                                 headers: [("List-Id", "<receipts.shop.fernhill.example>")])
+        XCTAssertEqual(MailSort.kind(of: listed), MailSorted(kind: .newsletter, reason: "has List-Id", sure: false))
     }
 
-    func testInvoiceFromASmallShopWithoutBulkHeaders() {
-        let facts = Sample.mail(from: "Riverbend Studio <hello@riverbend.example>", subject: "Invoice INV-2026-0042",
-                                text: "Hi Sam, please find the invoice for December.\nAmount due: €1.299,00 by 15 January.")
-        XCTAssertEqual(MailSort.kind(of: facts).kind, .receipt)
+    // MARK: A machine's hand
+
+    func testOnlyTheHeadersSayThatAMachineSentIt() {
+        for (from, headers, why) in [
+            ("YouTrack <youtrack@harbor.example>", [("List-Id", "<issues.harbor.example>")], "it came through a mailing list"),
+            ("Fernhill <hello@fernhill.example>", [("List-Unsubscribe", "<https://fernhill.example/u>")], "it came through a mailing list"),
+            ("Fernhill <hello@fernhill.example>", [("Precedence", "bulk")], "it is bulk mail"),
+            ("Fernhill <hello@fernhill.example>", [("Auto-Submitted", "auto-generated")], "its headers say it was sent automatically"),
+            ("Fernhill <no_reply@fernhill.example>", [], "its sender address is one nobody reads"),
+            ("Mail Delivery <MAILER-DAEMON@fernhill.example>", [], "its sender address is one nobody reads"),
+        ] {
+            XCTAssertEqual(MailSort.machineHand(Sample.mail(from: from, subject: "Hello", text: "Hello.", headers: headers)), why, from)
+        }
+        // A service that writes from a plain address, with a service's name and a form letter's words: nothing in
+        // the headers says so, and Kea reads no words for it. A model that reads the mail tells.
+        let statement = Sample.mail(from: "Harbor Bank Statements <hb@harborbank.example>", subject: "Savings Account Statement",
+                                    text: "Dear Valued Customer,\n\nAttached is your Savings Account Statement for November. Please do not reply to this email.")
+        XCTAssertNil(MailSort.machineHand(statement))
+        XCTAssertNil(MailSort.machineHand(Sample.mail(from: "Jon Park via AppTrial <team@apptrial.example>", subject: "Jon Park has invited you to test Tally", text: "Will you join?")))
+        XCTAssertNil(MailSort.machineHand(Sample.mail(from: "Fernhill <billing@fernhill.example>", subject: "Hello", text: "Hello.")))
+        // Mail you wrote is never a machine's, whatever its headers.
+        XCTAssertNil(MailSort.machineHand(Sample.mail(from: "Sam <\(Sample.me)>", to: ["dana@fernhill.example"], subject: "Hi", text: "Hi", headers: [("List-Id", "<x.example>")])))
     }
 
-    func testTravel() {
-        let facts = Sample.mail(from: "Hala Air <bookings@halaair.example>", subject: "Your booking confirmation – K7XQ2P",
-                                text: "Flight HA 482\nHonolulu (HNL) to Los Angeles (LAX)\nDeparture 21 Dec 2026 14:35\nTotal paid: $412.60\nOnline check-in opens 24 hours before.")
-        XCTAssertEqual(MailSort.kind(of: facts), MailSorted(kind: .travel, reason: "flight or booking words"))
+    func testAPersonIsNotTakenForAMachine() {
+        let person = Sample.mail(from: "Dana Reyes <dana@fernhill.example>", subject: "Lunch on Friday?", text: "Hi Sam,\n\nAre you free for lunch on Friday?\n\nDana")
+        XCTAssertNil(MailSort.machineHand(person))
+        // A person who writes to a whole group, with a greeting a form letter would not use.
+        let group = Sample.mail(from: "Mira Osei <mira@harbor.example>", to: ["vendors@harbor.example"], subject: "December data",
+                                text: "Dear All Vendors and Developers,\n\nPlease send the December data again and tell me by email when it is done.")
+        XCTAssertNil(MailSort.machineHand(group))
+        XCTAssertEqual(MailSort.kind(of: group).kind, .person)
+        // A colleague passes on a bank's letter: the form letter's words are the bank's, not theirs.
+        let forward = Sample.mail(from: "Chen Wei <chen@fernhill.example>", subject: "Fwd: Savings Account Statement",
+                                  text: "FYI\n\n---------- Forwarded message ---------\nFrom: Harbor Bank\n\nDear Valued Customer, attached is your statement. Please do not reply to this email.")
+        XCTAssertNil(MailSort.machineHand(forward))
+        XCTAssertEqual(MailSort.kind(of: forward).kind, .person)
+        // A person at a small shop, and a person whose name only sounds like a service's word.
+        XCTAssertNil(MailSort.machineHand(Sample.mail(from: "Tom Baker <sales@riverside.example>", subject: "Your quote", text: "Hi, here is the quote you asked for.")))
+        XCTAssertNil(MailSort.machineHand(Sample.mail(from: "Bill Alertson <bill@riverside.example>", subject: "Hello", text: "Dear customer of mine, hello!")))
     }
 
-    func testNewsletter() {
+    func testMailYouSendToAMachineIsNotWaitedOn() {
+        func sent(_ to: [String]) -> Bool { MailSort.sentToMachine(to: to.map { MailPerson(address: $0) }) }
+        // What a mail service sends for you when you press "Unsubscribe", and other addresses nobody reads.
+        XCTAssertTrue(sent(["1axczk6f3k9q2w8e@unsub.tidewire.example"]))
+        XCTAssertTrue(sent(["no-reply@fernhill.example"]))
+        XCTAssertTrue(sent(["bounce+ab12@tidewire.example", "unsubscribe@tidewire.example"]))
+        XCTAssertTrue(sent(["a7f3k9q2w8e1z5x0c4v6@lists.example"]))
+        // People, also with digits in their address, and a person among machines.
+        XCTAssertFalse(sent(["dana@fernhill.example"]))
+        XCTAssertFalse(sent(["ana.reyes84@fernhill.example"]))
+        XCTAssertFalse(sent(["julesonthego2024@fernhill.example"]))
+        XCTAssertFalse(sent(["no-reply@fernhill.example", "dana@fernhill.example"]))
+        XCTAssertFalse(sent([]))
+        XCTAssertTrue(MailSortCheck.sentRules.contains("goes to a machine"), "what the mail says is the model's to read")
+    }
+
+    func testListMail() {
         let facts = Sample.mail(from: "The Fernhill Weekly <hello@news.fernhill.example>", subject: "The Fernhill Weekly: five quiet ideas",
                                 text: "This week we look at five ideas for a calmer desk.",
                                 headers: [("List-Unsubscribe", "<https://news.fernhill.example/u/abc>"), ("List-Id", "<weekly.news.fernhill.example>")])
-        XCTAssertEqual(MailSort.kind(of: facts), MailSorted(kind: .newsletter, reason: "has List-Unsubscribe"))
-    }
-
-    func testPromotion() {
-        let facts = Sample.mail(from: "Fernhill Store <deals@shop.fernhill.example>", subject: "Winter sale: 40% off everything",
-                                text: "Shop now and save. Free shipping this week only.",
-                                headers: [("List-Unsubscribe", "<https://shop.fernhill.example/u/abc>"), ("Precedence", "bulk")])
-        XCTAssertEqual(MailSort.kind(of: facts), MailSorted(kind: .promotion, reason: "has List-Unsubscribe, sale words"))
+        XCTAssertEqual(MailSort.kind(of: facts), MailSorted(kind: .newsletter, reason: "has List-Unsubscribe", sure: false))
     }
 
     func testCodeMailBeatsEverythingElse() {
@@ -173,17 +231,17 @@ final class MailSortTests: XCTestCase {
         XCTAssertEqual(MailSort.kind(of: facts), MailSorted(kind: .notification, reason: "sender is no-reply", sure: false))
     }
 
-    func testNotificationWithListHeaders() {
-        let facts = Sample.mail(from: "Dana Reyes <notifications@codehost.example>", subject: "[harbor/app] Fix the login page (#42)",
+    func testListMailFromAnAddressNobodyReadsIsAReport() {
+        let facts = Sample.mail(from: "Dana Reyes <noreply@codehost.example>", subject: "[harbor/app] Fix the login page (#42)",
                                 text: "Dana Reyes opened a pull request.",
                                 headers: [("List-Id", "harbor/app <app.harbor.codehost.example>"), ("Precedence", "list")])
-        XCTAssertEqual(MailSort.kind(of: facts).kind, .notification)
+        XCTAssertEqual(MailSort.kind(of: facts), MailSorted(kind: .notification, reason: "has List-Id, sender is noreply", sure: false))
     }
 
     func testAutoReply() {
         let facts = Sample.mail(from: "Dana Reyes <dana@fernhill.example>", subject: "Automatic reply: Lunch on Friday?",
                                 text: "I am away until 4 January.", headers: [("Auto-Submitted", "auto-replied")])
-        XCTAssertEqual(MailSort.kind(of: facts), MailSorted(kind: .notification, reason: "Auto-Submitted: auto-replied"))
+        XCTAssertEqual(MailSort.kind(of: facts), MailSorted(kind: .notification, reason: "Auto-Submitted: auto-replied", sure: false))
     }
 
     func testAutoSubmittedNoIsNotAutomatic() {
@@ -195,13 +253,6 @@ final class MailSortTests: XCTestCase {
         let facts = Sample.mail(from: "Fernhill Team <team@fernhill.example>", subject: "Changes to our terms", text: "We updated our terms.",
                                 headers: [("PRECEDENCE", "Bulk")])
         XCTAssertEqual(MailSort.kind(of: facts), MailSorted(kind: .newsletter, reason: "Precedence: bulk", sure: false))
-    }
-
-    func testSaleMailWithPricesIsNotAReceipt() {
-        let facts = Sample.mail(from: "Fernhill Store <store@shop.fernhill.example>", subject: "Flash sale: lamps from $19",
-                                text: "Your order could arrive by Friday. Lamps from $19.00. Shop now!",
-                                headers: [("List-Unsubscribe", "<https://shop.fernhill.example/u/abc>")])
-        XCTAssertEqual(MailSort.kind(of: facts).kind, .promotion)
     }
 
     // MARK: Needs reply
@@ -249,9 +300,14 @@ final class MailSortTests: XCTestCase {
         XCTAssertFalse(MailSort.needsReply(thread: [facts]))
     }
 
-    func testRequestWithoutQuestionMark() {
+    func testARequestWithoutAQuestionMarkIsForAModelToSee() {
+        // Kea keeps no list of ways to ask. The rules see a question mark; a model that reads the mail sees the rest.
         let facts = Sample.mail(from: "Dana Reyes <dana@fernhill.example>", subject: "Contract", text: "Please confirm the dates when you can.")
-        XCTAssertTrue(MailSort.needsReply(thread: [facts]))
+        XCTAssertFalse(MailSort.needsReply(thread: [facts]))
+        let subject = Sample.mail(from: "Dana Reyes <dana@fernhill.example>", subject: "Lunch on Friday?", text: "My treat.")
+        XCTAssertTrue(MailSort.needsReply(thread: [subject]), "a question in the subject of a first mail counts")
+        let old = Sample.mail(from: "Dana Reyes <dana@fernhill.example>", subject: "Lunch on Friday?", text: "My treat.", headers: [("In-Reply-To", "<a1@harborlight.example>")])
+        XCTAssertFalse(MailSort.needsReply(thread: [old]), "on an answer it is the old question")
     }
 
     func testEmptyThread() {

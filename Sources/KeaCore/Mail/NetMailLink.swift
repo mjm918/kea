@@ -51,10 +51,12 @@ public final class NetMailLink: MailLink, @unchecked Sendable {
     ///   - readTimeout: how long each later `read()` waits. Change it later with `readTimeout`.
     ///   - acceptAnyCertificateForTests: for tests only. Takes any certificate, and only when the
     ///     host is this Mac; for any other host the call is refused.
+    ///   - speaksFirst: false for a web server (JMAP), which waits for the client to ask. Then nothing is
+    ///     waited for here, and a server that is not there shows up as an error from the first write or read.
     public static func open(
         host: String, port: Int, security: NetSecurity,
         connectTimeout: TimeInterval = 30, readTimeout: TimeInterval = 60, writeTimeout: TimeInterval = 60,
-        acceptAnyCertificateForTests: Bool = false
+        acceptAnyCertificateForTests: Bool = false, speaksFirst: Bool = true
     ) async throws -> NetMailLink {
         let name = bare(host)
         guard !name.isEmpty, name.unicodeScalars.allSatisfy({ $0.value > 0x20 && $0.value != 0x7F }) else {
@@ -81,6 +83,7 @@ public final class NetMailLink: MailLink, @unchecked Sendable {
         let link = NetMailLink(host: name, port: port, security: security, session: session, task: task, gate: gate,
                                readLimit: readTimeout, writeLimit: writeTimeout)
         task.resume()
+        guard speaksFirst else { return link }
         do {
             let first = try await link.pull(timeout: connectTimeout)
             link.lock.withLock { link.early = first }

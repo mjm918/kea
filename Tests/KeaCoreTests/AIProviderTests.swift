@@ -36,6 +36,37 @@ final class AIProviderTests: XCTestCase {
                        AIPick(provider: "local", kind: .local, model: "tiny", outside: false))
     }
 
+    func testSortingGoesOutsideOnlyWhenAskedForAndAllowed() {
+        func sorter(_ choice: AIChoice = .automatic, mac: Bool = true, ready: [AIReady], outside: Bool, prefer: Bool) -> AIPick? {
+            AIPlanner.pick(job: .sort, choice: choice, length: 1200, macReady: mac, macRoom: 6500, ready: ready, outsideAllowed: outside, preferOutside: prefer)
+        }
+        // The account lets an outside model sort its mail: Automatic takes that one, with its small model.
+        XCTAssertEqual(sorter(ready: [claude, local], outside: true, prefer: true),
+                       AIPick(provider: "claude", kind: .claude, model: "claude-haiku-5-5", outside: true))
+        // Wanting it is not enough: without the account's leave the mail stays on this Mac.
+        XCTAssertEqual(sorter(ready: [claude, local], outside: false, prefer: true), .apple)
+        XCTAssertEqual(sorter(mac: false, ready: [claude, local], outside: false, prefer: true)?.provider, "local")
+        XCTAssertNil(sorter(mac: false, ready: [claude], outside: false, prefer: true))
+        // No outside provider is set up: the Mac's model sorts.
+        XCTAssertEqual(sorter(ready: [local], outside: true, prefer: true), .apple)
+        XCTAssertEqual(sorter(ready: [], outside: true, prefer: true), .apple)
+        // A model chosen for sorting in Settings is the one, either way.
+        XCTAssertEqual(sorter(.apple, ready: [claude], outside: true, prefer: true), .apple)
+        XCTAssertEqual(sorter(.model(provider: "custom", model: "big-one"), ready: [claude, far], outside: true, prefer: true)?.provider, "custom")
+        // Not asked for: short mail stays with the Mac's model, as before.
+        XCTAssertEqual(sorter(ready: [claude, local], outside: true, prefer: false), .apple)
+    }
+
+    func testAnAccountSavedBeforeDoesNotLetOutsideModelsSortItsMail() throws {
+        let old = Data(#"{"id":"a1","name":"Work","address":"you@yourcompany.com","imapHost":"mail.yourcompany.com","smtpHost":"mail.yourcompany.com","claude":true}"#.utf8)
+        let account = try JSONDecoder().decode(MailAccount.self, from: old)
+        XCTAssertTrue(account.claude)
+        XCTAssertFalse(account.sortOutside, "reading every new mail needs a yes of its own")
+        var changed = account
+        changed.sortOutside = true
+        XCTAssertTrue(try JSONDecoder().decode(MailAccount.self, from: JSONEncoder().encode(changed)).sortOutside)
+    }
+
     func testWithoutAppleTheLocalModelComesFirstForShortJobs() {
         XCTAssertEqual(pick(mac: false, ready: [claude, local], outside: true)?.provider, "local")
         XCTAssertEqual(pick(mac: false, ready: [claude], outside: true), AIPick(provider: "claude", kind: .claude, model: "claude-haiku-5-5", outside: true))

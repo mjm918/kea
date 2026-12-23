@@ -50,6 +50,14 @@ public final class MailReader: @unchecked Sendable {
         return out
     }
 
+    /// Whatever came next, at least one byte: for an answer whose length nobody said.
+    public func some() async throws -> Data {
+        if buffer.isEmpty { return try await link.read() }
+        let out = buffer
+        buffer = Data()
+        return out
+    }
+
     /// Forgets what was read ahead. Call it right after STARTTLS: bytes that came before the encryption
     /// started must never be taken as part of the encrypted talk.
     public func forget() { buffer = Data() }

@@ -117,9 +117,10 @@ final class AIHub {
 
     /// Who does this job for this much text.
     /// - Parameter outsideAllowed: whether what the model reads may leave this Mac.
-    func pick(job: AIJob, length: Int, outsideAllowed: Bool) -> AIPick? {
+    /// - Parameter preferOutside: the person asked for a model outside this Mac to do this job, so Automatic takes one where it may.
+    func pick(job: AIJob, length: Int, outsideAllowed: Bool, preferOutside: Bool = false) -> AIPick? {
         AIPlanner.pick(job: job, choice: choice(for: job), length: length, macReady: app.onDevice.ready, macRoom: MailSmart.macRoom,
-                       ready: ready(), outsideAllowed: outsideAllowed)
+                       ready: ready(), outsideAllowed: outsideAllowed, preferOutside: preferOutside)
     }
 
     /// One question, one answer, from whoever was picked.

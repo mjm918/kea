@@ -1,6 +1,6 @@
 import Foundation
 
-/// One account's tie to its servers, whatever kind they are (IMAP or POP). The Mail area only knows this.
+/// One account's tie to its servers, whatever kind they are (IMAP, POP or JMAP). The Mail area only knows this.
 public protocol MailServing: Actor {
     /// Gets what is new, then keeps looking for news until `stop`.
     func start()

@@ -383,7 +383,7 @@ struct MailToolbar: View {
                         .textFieldStyle(.plain)
                         .font(theme.font())
                         .focused($searching)
-                        .onSubmit { if !MailSmartPanel.askIfQuestion(mail.searchText) { mail.findWithModel() } }
+                        .onSubmit { if !MailSmartPanel.askIfQuestion(mail.searchText) { mail.readWithModel() } }
                         .onExitCommand { mail.searchText = ""; searching = false }
                     if mail.searchText.isEmpty {
                         Text("⌘F").font(theme.font(-2)).foregroundStyle(chrome.ink.opacity(0.45)).fixedSize()

@@ -34,8 +34,8 @@ struct MailAddChoice: Identifiable, Equatable {
                       steps: ["Kea opens Yahoo’s account security page in the desk you pick.", "You make an app password and copy it.",
                               "You paste it here. Kea keeps it in the Mac’s Keychain."],
                       footnote: ""),
-        MailAddChoice(id: "other", title: "Other mail", subtitle: "Any IMAP or POP server, with its address and password.", way: .password,
-                      steps: ["You pick IMAP or POP and type your address and password.", "Kea fills in the servers it knows. You can change every part of them.",
+        MailAddChoice(id: "other", title: "Other mail", subtitle: "Any IMAP, POP or JMAP server, with its address and password.", way: .password,
+                      steps: ["You pick IMAP, POP or JMAP and type your address and password.", "Kea fills in the servers it knows. You can change every part of them.",
                               "Kea tries to get and send mail, says which step works, then keeps the password in the Mac’s Keychain."],
                       footnote: "Your mail host or your work IT person knows the server names. The settings your other mail app shows work here too."),
     ]
@@ -71,8 +71,12 @@ final class MailAddModel {
     var smtpHost = ""
     var smtpPort = "465"
     var smtpWire = MailWire.tls
-    /// IMAP or POP, for "Other mail".
+    /// IMAP, POP or JMAP, for "Other mail".
     var server = MailServerType.imap
+    /// JMAP: the server's web address, as typed. "http://" is allowed, after a warning.
+    var jmapURL = ""
+    /// JMAP: what is typed as the password is a token.
+    var jmapToken = false
     /// The sending server's own name and password. Empty means the same as for getting mail.
     var smtpUser = ""
     var smtpPassword = ""
@@ -111,21 +115,28 @@ final class MailAddModel {
         imapHost = fixing.imapHost; imapPort = String(fixing.imapPort); imapWire = fixing.imapWire
         smtpHost = fixing.smtpHost; smtpPort = String(fixing.smtpPort); smtpWire = fixing.smtpWire
         server = fixing.server
+        if fixing.isJMAP { jmapURL = fixing.jmapAddress.text; jmapToken = fixing.jmapToken }
         smtpUser = fixing.smtpUser; smtpSignsIn = fixing.smtpSignsIn
         popLeaves = fixing.popLeaves; popRemoveAfterDays = fixing.popRemoveAfterDays; popRemoveDeleted = fixing.popRemoveDeleted
         popEveryMinutes = fixing.popEveryMinutes
         pinned = fixing.pinned
         // Whoever set "None" before was told what it means then.
         agreedToOpen = fixing.notPrivate
-        advanced = !smtpUser.isEmpty || !smtpSignsIn || !popLeaves || popRemoveAfterDays != 0 || popRemoveDeleted || popEveryMinutes != 5
+        advanced = !smtpUser.isEmpty || !smtpSignsIn || !popLeaves || popRemoveAfterDays != 0 || popRemoveDeleted || popEveryMinutes != 5 || jmapToken
         step = .fields
     }
 
     var isOther: Bool { choice.id == "other" }
-    /// "IMAP" or "POP", for labels.
-    var serverName: String { server == .pop ? "POP" : "IMAP" }
+    /// "IMAP", "POP" or "JMAP", for labels.
+    var serverName: String { server == .pop ? "POP" : (server == .jmap ? "JMAP" : "IMAP") }
+    var isJMAP: Bool { isOther && server == .jmap }
+    /// JMAP: the typed web address, read. Nil while it is not one.
+    var jmapPlace: JMAPAddress? { JMAPAddress.parse(jmapURL) }
     /// True when the password or the mail would travel in the open with what is picked now.
-    var notPrivate: Bool { isOther && (imapWire == .open || smtpWire == .open) }
+    var notPrivate: Bool {
+        guard isOther else { return false }
+        return server == .jmap ? jmapPlace?.wire == .open : (imapWire == .open || smtpWire == .open)
+    }
 
     /// The port a server usually listens on.
     static func usualPort(incoming: Bool, server: MailServerType, wire: MailWire) -> Int {
@@ -133,6 +144,7 @@ final class MailAddModel {
         switch server {
         case .imap: return wire == .tls ? 993 : 143
         case .pop: return wire == .tls ? 995 : 110
+        case .jmap: return wire == .tls ? 443 : 80
         }
     }
 
@@ -146,6 +158,12 @@ final class MailAddModel {
 
     /// IMAP and POP listen on other ports, and their servers often have other names.
     func serverChanged(from old: MailServerType, to new: MailServerType) {
+        // A JMAP server is one web address: there are no ports or server names to carry over.
+        guard old != .jmap, new != .jmap else {
+            if !notPrivate { agreedToOpen = false }
+            report = nil
+            return
+        }
         if imapPort == String(Self.usualPort(incoming: true, server: old, wire: imapWire)) || imapPort.isEmpty {
             imapPort = String(Self.usualPort(incoming: true, server: new, wire: imapWire))
         }
@@ -179,6 +197,7 @@ final class MailAddModel {
         if way != .password { return MailSignIns.ready(way) }
         // An account that is being changed keeps its saved password when the field is left empty.
         guard !password.isEmpty || (fixing != nil && fixing?.signIn == .password) else { return false }
+        if isJMAP { return jmapPlace != nil }
         return choice.id != "other" || (!imapHost.isEmpty && !smtpHost.isEmpty && Int(imapPort) != nil && Int(smtpPort) != nil)
     }
 
@@ -199,8 +218,12 @@ final class MailAddModel {
     private func account() -> MailAccount {
         let address = address.trimmingCharacters(in: .whitespacesAndNewlines)
         let preset = MailProvider.named(choice.id)
-        let imap = preset?.imap ?? MailProvider.Server(imapHost.trimmingCharacters(in: .whitespaces), Int(imapPort) ?? 993, imapWire)
-        let smtp = preset?.smtp ?? MailProvider.Server(smtpHost.trimmingCharacters(in: .whitespaces), Int(smtpPort) ?? 465, smtpWire)
+        // A JMAP server gets and sends mail at one web address: there is no second server.
+        let web = isJMAP ? jmapPlace : nil
+        let imap = preset?.imap ?? web.map { MailProvider.Server($0.host, $0.port, $0.wire) }
+            ?? MailProvider.Server(imapHost.trimmingCharacters(in: .whitespaces), Int(imapPort) ?? 993, imapWire)
+        let smtp = preset?.smtp ?? (web != nil ? MailProvider.Server("", 0, .tls)
+            : MailProvider.Server(smtpHost.trimmingCharacters(in: .whitespaces), Int(smtpPort) ?? 465, smtpWire))
         var made = MailAccount(name: desk?.name ?? choice.title, address: address, displayName: displayName.trimmingCharacters(in: .whitespaces),
                                provider: choice.id, user: user.trimmingCharacters(in: .whitespaces), signIn: way,
                                imapHost: imap.host, imapPort: imap.port, imapWire: imap.security,
@@ -213,6 +236,12 @@ final class MailAddModel {
             made.smtpSignsIn = smtpSignsIn
             made.popLeaves = popLeaves; made.popRemoveAfterDays = popRemoveAfterDays; made.popRemoveDeleted = popRemoveDeleted
             made.popEveryMinutes = popEveryMinutes
+            if let web {
+                made.jmapPath = web.path
+                made.jmapToken = jmapToken
+                made.smtpUser = ""
+                made.smtpSignsIn = true
+            }
             // Only the certificates of the servers this account really uses are kept.
             let used = [MailTrust.key(host: imap.host, port: imap.port), MailTrust.key(host: smtp.host, port: smtp.port)]
             made.pinned = pinned.filter { used.contains($0.key) }
@@ -275,9 +304,11 @@ final class MailAddModel {
                 }
                 step = .fields
                 let account = account()
-                let found = await MailCheck.run(account, secret: secret, link: MailSignIns.link) { [weak self] soFar in
+                let show: @Sendable (MailCheckReport) -> Void = { [weak self] soFar in
                     Task { @MainActor in if self?.busy == true { self?.report = soFar } }
                 }
+                let found = account.isJMAP ? await JMAPSession.check(account, secret: secret, link: MailSignIns.webLink, step: show)
+                    : await MailCheck.run(account, secret: secret, link: MailSignIns.link, step: show)
                 report = found
                 guard found.ok else {
                     // The steps say what broke. A provider that only takes an app password gets a word on that too.
@@ -327,7 +358,11 @@ final class MailAddModel {
         let alert = NSAlert()
         alert.alertStyle = .warning
         alert.messageText = "Use this account without encryption?"
-        alert.informativeText = """
+        alert.informativeText = isJMAP ? """
+        The server address starts with http://. Your \(jmapToken ? "token" : "password") and every mail then travel in the open. Anyone on the same Wi-Fi, or on the way to the server, can read them.
+
+        Only do this when your server has no https, or it sits on a network you trust. Kea marks this account as Not private.
+        """ : """
         You picked None for \(which). Your password and every mail then travel in the open. Anyone on the same Wi-Fi, or on the way to the server, can read them.
 
         Only do this when your mail host has no encryption at all. Kea still switches encryption on whenever the server offers it, and marks this account as Not private.
@@ -349,7 +384,7 @@ final class MailAddModel {
 
     /// Knocks on the usual server names of the address's own domain and fills in what answers.
     func findSettings() {
-        guard isOther, !busy, !finding, let domain = MailProvider.domain(of: address.trimmingCharacters(in: .whitespacesAndNewlines)) else {
+        guard isOther, server != .jmap, !busy, !finding, let domain = MailProvider.domain(of: address.trimmingCharacters(in: .whitespacesAndNewlines)) else {
             foundWords = "Type your email address first."
             return
         }
@@ -423,9 +458,9 @@ struct MailAddCard: View {
             }
             HStack(spacing: 8) {
                 if model.busy || model.finding { ProgressView().controlSize(.small) }
-                if model.busy, model.step == .fields { Text("Trying the servers…").font(.system(size: 12)).foregroundStyle(.secondary) }
+                if model.busy, model.step == .fields { Text(model.isJMAP ? "Trying the server…" : "Trying the servers…").font(.system(size: 12)).foregroundStyle(.secondary) }
                 if model.finding { Text("Looking for your servers…").font(.system(size: 12)).foregroundStyle(.secondary) }
-                if model.isOther, model.step == .fields, !model.busy, !model.finding {
+                if model.isOther, !model.isJMAP, model.step == .fields, !model.busy, !model.finding {
                     Button("Find Settings") { model.findSettings() }
                         .help("Tries the usual server names and ports of your address. It only knocks: no name or password is sent.")
                 }
@@ -626,12 +661,14 @@ struct MailAddCard: View {
             Picker("", selection: $model.server) {
                 Text("IMAP").tag(MailServerType.imap)
                 Text("POP").tag(MailServerType.pop)
+                Text("JMAP").tag(MailServerType.jmap)
             }
             .pickerStyle(.segmented).labelsHidden().fixedSize()
             .disabled(model.fixing != nil)
             .onChange(of: model.server) { old, new in model.serverChanged(from: old, to: new) }
             Text(model.server == .pop ? "The server only has an inbox. Kea copies your mail to this Mac."
-                                      : "Mail stays on the server, in folders, the same on every device.")
+                 : (model.server == .jmap ? "Mail over the web. It stays on the server, in folders, and the same server sends it."
+                                          : "Mail stays on the server, in folders, the same on every device."))
                 .font(.system(size: 12)).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
         }
         box {
@@ -646,6 +683,61 @@ struct MailAddCard: View {
             }
         }
         .onChange(of: focus) { old, _ in if old == .address { model.guessServers() } }
+        if model.server == .jmap { jmapFields } else { serverFields }
+        if model.notPrivate {
+            HStack(alignment: .firstTextBaseline, spacing: 8) {
+                Image(systemName: "lock.open.fill").font(.system(size: 11)).foregroundStyle(.secondary)
+                Text(model.server == .jmap
+                     ? "Not private. With http://, your \(model.jmapToken ? "token" : "password") and your mail travel in the open. Use https:// when your server has it."
+                     : "Not private. With None, your password and your mail travel in the open. Kea still switches encryption on when the server offers it.")
+                    .font(.system(size: 12)).fixedSize(horizontal: false, vertical: true)
+            }
+            .padding(.horizontal, 12).padding(.vertical, 9)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(Color.primary.opacity(0.05), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+        }
+        Toggle("Show Advanced Settings", isOn: $model.advanced.animation(.easeOut(duration: 0.18)))
+            .toggleStyle(.switch).controlSize(.small).font(.system(size: 13))
+    }
+
+    /// A JMAP server: one web address gets the mail and sends it.
+    @ViewBuilder
+    private var jmapFields: some View {
+        box {
+            if !model.jmapToken {
+                row("JMAP User Name") {
+                    TextField("", text: $model.user, prompt: Text(model.address.isEmpty ? "Often your whole address" : model.address)).textFieldStyle(.plain)
+                        .focused($focus, equals: .user)
+                }
+                line
+            }
+            row(model.jmapToken ? "JMAP Token" : "JMAP Password") {
+                secret($model.password, prompt: model.fixing != nil ? "Leave empty to keep the saved one" : "").focused($focus, equals: .password).onSubmit { model.go() }
+                Button(model.showPassword ? "Hide" : "Show") { model.showPassword.toggle() }.buttonStyle(BarButtonStyle(small: true)).fixedSize()
+            }
+            line
+            row("Server Address") {
+                TextField("", text: $model.jmapURL, prompt: Text("https://mail.example.com")).textFieldStyle(.plain)
+                    .focused($focus, equals: .imap).autocorrectionDisabled().onSubmit { model.go() }
+                    .onChange(of: model.jmapURL) { _, _ in
+                        model.report = nil
+                        if !model.notPrivate { model.agreedToOpen = false }
+                    }
+            }
+        }
+        if model.advanced {
+            box {
+                toggleRow("Sign in with a token, not a password", isOn: $model.jmapToken)
+            }
+            // Said as plain text: an example address must not turn into a link that opens a page.
+            Text(verbatim: "Type the whole address when your server keeps JMAP at a path of its own, like https://mail.example.com/jmap/session. Kea sends your sign-in only to the server you type here, never to one it is sent on to.")
+                .font(.system(size: 12)).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+        }
+    }
+
+    /// An IMAP or POP server, and the server that sends.
+    @ViewBuilder
+    private var serverFields: some View {
         box {
             row("\(model.serverName) User Name") {
                 TextField("", text: $model.user, prompt: Text(model.address.isEmpty ? "Often your whole address" : model.address)).textFieldStyle(.plain)
@@ -713,18 +805,6 @@ struct MailAddCard: View {
                     .font(.system(size: 12)).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
             }
         }
-        if model.notPrivate {
-            HStack(alignment: .firstTextBaseline, spacing: 8) {
-                Image(systemName: "lock.open.fill").font(.system(size: 11)).foregroundStyle(.secondary)
-                Text("Not private. With None, your password and your mail travel in the open. Kea still switches encryption on when the server offers it.")
-                    .font(.system(size: 12)).fixedSize(horizontal: false, vertical: true)
-            }
-            .padding(.horizontal, 12).padding(.vertical, 9)
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .background(Color.primary.opacity(0.05), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
-        }
-        Toggle("Show Advanced Settings", isOn: $model.advanced.animation(.easeOut(duration: 0.18)))
-            .toggleStyle(.switch).controlSize(.small).font(.system(size: 13))
     }
 
     /// A password field that can show what was typed.

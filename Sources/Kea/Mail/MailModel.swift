@@ -240,10 +240,15 @@ final class MailModel {
     @ObservationIgnored var doneTask: Task<Void, Never>?
     /// How the search on screen was read, for the line over its results.
     var found: MailFound?
-    /// The plan a search in plain words was read into. Nil: an ordinary search for words.
+    /// The plan a model read the typed words into. Nil: the words are searched as they were typed.
     @ObservationIgnored var findPlan: MailFindPlan?
-    /// A model's reading of words this Mac could not make sense of, kept for as long as they stay typed.
-    @ObservationIgnored var modelFind: (typed: String, plan: MailFindPlan)?
+    /// What a model made of the searches typed lately, so the same words are not read twice. Nil inside: it could
+    /// make nothing of them.
+    @ObservationIgnored var findReads: [String: MailFindPlan?] = [:]
+    /// The words a model is reading this very moment.
+    @ObservationIgnored var findReading: String?
+    /// Conversations in a search's list that say it another way and do not hold its words: shown after the others.
+    var closeIDs: Set<String> = []
     /// Conversations in the inbox that wait for your answer: shown first.
     private(set) var needsReply: Set<String> = []
     /// The conversation open in the reader, by its row id.
@@ -525,9 +530,13 @@ final class MailModel {
         let heard: @Sendable (MailChange) -> Void = { [weak self] change in
             Task { @MainActor in self?.heard(change) }
         }
-        let session: any MailServing = account.isPOP
-            ? POPSession(account: account, store: store, own: own, secret: { try await MailSignIns.fresh(for: account) }, link: MailSignIns.link, changed: heard)
-            : MailSession(account: account, store: store, own: own, secret: { try await MailSignIns.fresh(for: account) }, link: MailSignIns.link, changed: heard)
+        let secret: MailSession.SecretMaker = { try await MailSignIns.fresh(for: account) }
+        let session: any MailServing
+        switch account.server {
+        case .pop: session = POPSession(account: account, store: store, own: own, secret: secret, link: MailSignIns.link, changed: heard)
+        case .jmap: session = JMAPSession(account: account, store: store, own: own, secret: secret, link: MailSignIns.webLink, changed: heard)
+        case .imap: session = MailSession(account: account, store: store, own: own, secret: secret, link: MailSignIns.link, changed: heard)
+        }
         sessions[account.id] = session
         health[account.id] = .working
         Task { await session.start() }
@@ -547,16 +556,25 @@ final class MailModel {
         }
     }
 
+    /// Mail just came into an inbox.
+    func newMail(_ ids: [Int64], account: String) {
+        applyRules(to: ids)
+        reload()
+        MailBrowserTies.arrived(ids)
+        // A model reads new mail first, so Kea tells you about what the mail really is, not what its words look like.
+        Task { [weak self] in
+            await self?.readNew(ids)
+            MailNotices.arrived(ids, account: account)
+        }
+    }
+
     private func heard(_ change: MailChange) {
         switch change {
         case .lists:
             MailTies.shared.changed()
             reload()
         case .newMail(let account, let ids):
-            applyRules(to: ids)
-            reload()
-            MailNotices.arrived(ids, account: account)
-            MailBrowserTies.arrived(ids)
+            newMail(ids, account: account)
         case .status(let account, let status):
             switch status {
             case .idle: health[account] = .fine; checked[account] = Date()
@@ -587,7 +605,7 @@ final class MailModel {
         case .folder(let account, let path): .mailbox(account: account, path: path)
         case .screener: .screener
         case .screenedOut: .screenedOut
-        case .search: findPlan.map { .find($0) } ?? .search(searchText)
+        case .search: findPlan.map { .find($0) } ?? .search(searchText)  // the list itself is made by `searchRows`
         }
     }
 
@@ -596,8 +614,18 @@ final class MailModel {
     @ObservationIgnored var groupStamp = ""
     /// The Mac's model is being asked which mail fits a group.
     @ObservationIgnored var judging: Task<Void, Never>?
-    /// A model on this Mac is taking a second look at mail the rules only guessed about.
+    /// A model is reading mail to sort it.
     @ObservationIgnored var sorting: Task<Void, Never>?
+    /// The mail a model reads this very moment, so nobody reads it twice.
+    @ObservationIgnored var sortReading: Set<Int64> = []
+    /// Mail you sorted by hand, kept between readings: what a model learns your taste from.
+    @ObservationIgnored var sortExamples: [MailRow]?
+    /// How much mail still waits for a model, while one reads.
+    var sortLeft = 0
+    /// Goes up when a model said something about a mail, so the line that shows it is read again.
+    var sortStamp = 0
+    /// The reader rests until then, after the model failed again and again.
+    @ObservationIgnored var sortRestUntil = Date.distantPast
     /// Goes up when a rule for a sender changes, so the list of them is read again.
     var senderKindsStamp = 0
     /// The card for making or changing a group, while it is open.
@@ -616,9 +644,9 @@ final class MailModel {
     func reload() {
         outbox = store.outbox()
         groupNewMail()
-        if place == .search { readSearch() } else if found != nil { found = nil; findPlan = nil; modelFind = nil }
+        if place != .search, found != nil { found = nil; findPlan = nil; closeIDs = [] }
         if let query = query(for: place) {
-            var rows = store.threads(query, limit: 400)
+            var rows = place == .search ? searchRows() : store.threads(query, limit: 400)
             unfiltered = rows.count
             switch filter {
             case .all: break
@@ -674,6 +702,10 @@ final class MailModel {
             try? await Task.sleep(nanoseconds: 180_000_000)
             guard !Task.isCancelled, let self else { return }
             if self.place == .search { self.reload() } else { self.place = .search }
+            // The typing has stopped for a moment: a model reads what the words ask for.
+            try? await Task.sleep(nanoseconds: 520_000_000)
+            guard !Task.isCancelled else { return }
+            self.readWithModel()
         }
     }
 

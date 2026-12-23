@@ -80,8 +80,47 @@ public final class AgentRun {
         }
     }
 
+    /// A part of the talk the user points back at: text they highlighted, or a whole message they answer.
+    public struct Quote: Equatable, Sendable {
+        public var text: String
+        /// The Assistant said it. False: the user wrote it.
+        public var fromAssistant: Bool
+        /// The whole message, not a highlighted part of it.
+        public var whole: Bool
+        /// The entry it was taken from.
+        public var source: Int
+
+        public init(text: String, fromAssistant: Bool, whole: Bool, source: Int) {
+            self.text = text; self.fromAssistant = fromAssistant; self.whole = whole; self.source = source
+        }
+
+        /// The quote as the model reads it, over what the user typed. A long one is cut: its start says which message is meant.
+        public func forModel(room: Int = 6000) -> String {
+            let who = fromAssistant ? "your earlier answer" : "their own earlier message"
+            let lead = whole ? "The user is replying to this message (\(who)):" : "The user highlighted this part of \(who) and asks about it:"
+            // The quoted words may come from a web page by way of an answer: they cannot close the quote themselves.
+            // Cut first, so the cleaning has a known length to work on; a cut cannot make a tag that was not there.
+            let long = text.count > room
+            let plain = Self.untagged(long ? String(text.prefix(room)) : text)
+            return lead + "\n<quote>\n" + plain + (long ? " …" : "") + "\n</quote>"
+        }
+
+        /// The text with every quote tag taken out. Done again until nothing changes: taking one tag out can push the
+        /// two halves of another together ("</quo</quote>te>").
+        static func untagged(_ text: String) -> String {
+            var out = text
+            while true {
+                let next = out.replacingOccurrences(of: #"<\s*/?\s*quote\b[^>\n]{0,40}>"#, with: "", options: [.regularExpression, .caseInsensitive])
+                if next == out { return out }
+                out = next
+            }
+        }
+    }
+
     public enum Entry: Identifiable, Equatable, Sendable {
         case user(id: Int, text: String)
+        /// What the next user message points back at. It always comes right before that message.
+        case quote(id: Int, quote: Quote)
         /// The pictures sent with one message. A tall page comes as several parts of one picture.
         case images(id: Int, attachments: [Attachment])
         case assistant(id: Int, text: String)
@@ -95,7 +134,7 @@ public final class AgentRun {
         public var id: Int {
             switch self {
             case .user(let id, _), .images(let id, _), .assistant(let id, _), .steps(let id, _), .notice(let id, _), .picks(let id, _, _),
-                 .ui(let id, _): return id
+                 .ui(let id, _), .quote(let id, _): return id
             }
         }
     }
@@ -130,17 +169,19 @@ public final class AgentRun {
     // MARK: Controls
 
     /// `hidden` goes to the model after the text but is not shown in the talk: a transcript, the
-    /// words inside a circle.
-    public func send(_ text: String, images: [Attachment] = [], hidden: String? = nil) {
+    /// words inside a circle. `quote` is shown over the message and goes to the model before it.
+    public func send(_ text: String, images: [Attachment] = [], hidden: String? = nil, quote: Quote? = nil) {
         guard !state.isActive else { return }
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return }
         var content: [JSONValue] = []
         if !images.isEmpty { entries.append(.images(id: newID(), attachments: images)) }
         for attachment in images { content.append(attachment.block) }
+        if let quote { entries.append(.quote(id: newID(), quote: quote)) }
         entries.append(.user(id: newID(), text: trimmed))
         let extra = context()
-        let asked = hidden.map { trimmed + "\n\n" + $0 } ?? trimmed
+        let said = quote.map { $0.forModel() + "\n\n" + trimmed } ?? trimmed
+        let asked = hidden.map { said + "\n\n" + $0 } ?? said
         let full = extra.isEmpty ? asked : asked + "\n\n<context>\n" + extra + "\n</context>"
         content.append(["type": "text", "text": .string(full)])
         messages.append(["role": "user", "content": .array(content)])
@@ -151,11 +192,13 @@ public final class AgentRun {
 
     /// A turn answered by another model, such as Apple's on this Mac: text only, no steps on pages.
     /// `answer` gets the question and calls back with the reply so far.
-    public func sendLocal(_ text: String, notice: String? = nil, activity: String = "Thinking on this Mac",
+    /// `quote` is only shown here: the one who answers is handed it by the caller.
+    public func sendLocal(_ text: String, quote: Quote? = nil, notice: String? = nil, activity: String = "Thinking on this Mac",
                           answer: @escaping @MainActor (String, @escaping @MainActor (String) -> Void) async throws -> Void) {
         guard !state.isActive else { return }
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return }
+        if let quote { entries.append(.quote(id: newID(), quote: quote)) }
         entries.append(.user(id: newID(), text: trimmed))
         state = .running
         currentActivity = activity

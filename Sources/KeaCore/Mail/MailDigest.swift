@@ -134,6 +134,14 @@ public enum MailDigest {
         MailSort.kind(of: facts(of: MIMEMessage.parse(raw), own: own, date: row.date))
     }
 
+    /// The same, with what shows that a machine sent the mail (nil when nothing does), and what the rules say
+    /// about "it asks you something".
+    public static func sortFacts(_ raw: Data, row: MailRow, own: [String]) -> (rules: MailSorted, machine: String?, asks: Bool) {
+        let facts = facts(of: MIMEMessage.parse(raw), own: own, date: row.date)
+        let machine = MailSort.machineHand(facts)
+        return (MailSort.kind(of: facts), machine, machine == nil && MailSort.needsReply(thread: [facts]))
+    }
+
     /// True when a mail came through a list: the signs a list server leaves on it.
     public static func isListMail(_ row: MailRow) -> Bool {
         let names = Set(row.headers.keys.map { $0.lowercased() })

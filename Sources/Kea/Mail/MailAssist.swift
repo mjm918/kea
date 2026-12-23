@@ -121,9 +121,45 @@ enum MailAssist {
     // MARK: Answering
 
     /// The last exchange about a conversation, so "and when?" still makes sense.
-    private static var last: (key: String, question: String, answer: String)?
+    private static var last: (key: String, question: String, answer: String, accounts: Set<String>)?
 
-    static func forget() { last = nil }
+    static func forget() {
+        last = nil
+        madeFrom = [:]
+        inHistory = []
+    }
+
+    /// Which accounts' mail each answer in the talk was made from. Text highlighted in such an answer is mail text:
+    /// it may go to a model outside this Mac only where those accounts allow it.
+    private static var madeFrom: [Int: Set<String>] = [:]
+    /// The accounts whose mail the plan being built reads.
+    private static var reading: Set<String> = []
+    /// The accounts behind the quote that goes with the question being planned.
+    private static var quoted: Set<String> = []
+
+    /// The accounts whose mail is in a quote. Empty when it is not mail text.
+    /// Accounts whose mail text sits in the talk's own history: it was quoted to a model that was allowed to read it.
+    /// The history goes along with every later question, so it follows the same rule as the mail itself.
+    private(set) static var inHistory: Set<String> = []
+
+    /// Mail text of these accounts was handed to the model with the talk's history.
+    static func joinedHistory(_ accounts: Set<String>) { inHistory.formUnion(accounts) }
+
+    /// Runs the making of an answer about mail text of these accounts. Whatever the answer says, it was made from that mail.
+    static func marking(_ accounts: Set<String>, in run: AgentRun, work: () async throws -> Void) async rethrows {
+        let before = Set(run.entries.map(\.id))
+        defer {
+            if !accounts.isEmpty {
+                for entry in run.entries where !before.contains(entry.id) { if case .assistant = entry { madeFrom[entry.id] = accounts } }
+            }
+        }
+        try await work()
+    }
+
+    static func accounts(of quote: AgentRun.Quote?) -> Set<String> {
+        guard let quote, quote.fromAssistant else { return [] }
+        return madeFrom[quote.source] ?? []
+    }
 
     private typealias Update = @MainActor (String) -> Void
 
@@ -133,15 +169,27 @@ enum MailAssist {
         var work: @MainActor (AgentRun, @escaping Update) async throws -> Void
     }
 
-    static func send(_ text: String, run: AgentRun) {
-        let plan = plan(for: text.trimmingCharacters(in: .whitespacesAndNewlines))
-        run.sendLocal(text, notice: plan.notice, activity: plan.activity) { [weak run] _, update in
+    static func send(_ text: String, quote: AgentRun.Quote? = nil, run: AgentRun) {
+        reading = []
+        quoted = accounts(of: quote)
+        let plan = plan(for: text.trimmingCharacters(in: .whitespacesAndNewlines), quote: quote)
+        let accounts = reading
+        quoted = []
+        run.sendLocal(text, quote: quote, notice: plan.notice, activity: plan.activity) { [weak run] _, update in
             guard let run else { return }
-            try await plan.work(run, update)
+            try await marking(accounts, in: run) { try await plan.work(run, update) }
         }
     }
 
-    private static func plan(for asked: String) -> Plan {
+    private static func plan(for asked: String, quote: AgentRun.Quote? = nil) -> Plan {
+        // A question about something said earlier in this talk: it is answered from that text, with the mail on screen beside it.
+        if let quote {
+            let rows: [MailRow] = switch scene {
+            case .reading(let rows): rows
+            case .writing, .lists: mail.messages
+            }
+            return asking(asked, about: rows, quote: quote)
+        }
         // Some questions are about all your mail, whatever is open.
         switch asked {
         case catchUp: return answering(MailSmart.catchUpJob())
@@ -178,6 +226,9 @@ enum MailAssist {
     /// Who may read mail of these accounts for the Assistant. "Always Claude" in the Assistant's settings counts here
     /// too, but only where a model outside this Mac was turned on for the account.
     private static func maker(accounts: Set<String>, length: Int) -> MailSmart.Maker? {
+        // Mail text in a quote counts like mail in the prompt: its accounts have a say too.
+        let accounts = accounts.union(quoted)
+        reading.formUnion(accounts)
         let pick = MailSmart.maker(.ask, accounts: accounts, length: length)
         if pick == .mac, app.settings.answerWith == "claude", app.hasAPIKey, MailSmart.outsideAllowed(accounts) {
             return MailSmart.Maker(pick: AIPick(provider: AIKind.claude.rawValue, kind: .claude, model: AIPlanner.claudeMiddle, outside: true))
@@ -198,20 +249,32 @@ enum MailAssist {
     }
 
     /// A question about the conversation on screen.
-    private static func asking(_ question: String, about rows: [MailRow]) -> Plan {
+    private static func asking(_ question: String, about rows: [MailRow], quote: AgentRun.Quote? = nil) -> Plan {
         let whole = MailSmart.text(of: rows, room: 40_000)
-        guard let maker = maker(accounts: Set(rows.map(\.account)), length: whole.count) else { return fixed(MailSmart.whyNot) }
         let key = MailSmart.key(rows) ?? ""
-        var prompt = "Subject: \(rows.first?.subject ?? "")\n\nThe conversation:\n\n" + (maker == .mac ? MailSmart.text(of: rows, room: MailSmart.macRoom - 1100) : whole)
-        if let last, last.key == key {
-            prompt += "\n\nEarlier the user asked: \(last.question)\nYou answered: \(String(last.answer.prefix(500)))"
+        // What was said just before goes along for the same conversation. It may have been made from other mail too
+        // (a quote from another account's answer), so that mail's accounts have a say in who reads this prompt.
+        let before = quote == nil && last?.key == key ? last : nil
+        let from = Set(rows.map(\.account)).union(before?.accounts ?? [])
+        guard let maker = maker(accounts: from, length: whole.count) else { return fixed(MailSmart.whyNot) }
+        // All the mail this answer is made from: the conversation, what was said before, and what is quoted now.
+        let all = from.union(quoted)
+        // The small model on this Mac reads little: a quote takes its room from the conversation.
+        let pointed = quote.map { $0.forModel(room: 700) } ?? ""
+        var prompt = rows.isEmpty ? "" : "Subject: \(rows.first?.subject ?? "")\n\nThe conversation:\n\n"
+            + (maker == .mac ? MailSmart.text(of: rows, room: MailSmart.macRoom - 1100 - pointed.count) : whole)
+        if let before {
+            prompt += "\n\nEarlier the user asked: \(before.question)\nYou answered: \(String(before.answer.prefix(500)))"
         }
+        if !pointed.isEmpty { prompt += "\n\n" + pointed }
         prompt += "\n\nNow the user asks: " + question
-        let instructions = "You help the user with a mail conversation they have open. Answer what they ask, using only what the mails say. Plain, simple English, and short: a few sentences or a short list. Speak to the user as “you”. If the mails do not say, say so."
+        let instructions = quote == nil
+            ? "You help the user with a mail conversation they have open. Answer what they ask, using only what the mails say. Plain, simple English, and short: a few sentences or a short list. Speak to the user as “you”. If the mails do not say, say so."
+            : "You help the user with their mail. They point at a part of what was said in this talk, and ask about it. Answer from that part and from the mails given. When they ask you to explain, reword or translate it, do that. Plain, simple English, and short: a few sentences or a short list. Speak to the user as “you”. Do not make up facts about the mail."
         return Plan(notice: notice(maker), activity: maker.here ? "Reading the conversation on this Mac" : "Asking \(maker.pick.kind.short)") { _, update in
             let made = try await make(prompt, instructions: instructions, maker: maker, update: update)
             update(made)
-            last = (key, question, made)
+            last = (key, question, made, all)
         }
     }
 

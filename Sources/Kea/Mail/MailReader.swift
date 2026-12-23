@@ -68,6 +68,8 @@ struct MailReader: View {
             }
             .font(.system(size: 12))
             .foregroundStyle(.secondary)
+            // The group its newest mail was put in, and why.
+            if let sorted = messages.last(where: { !$0.mine && $0.role == "inbox" }) { MailSortLine(message: sorted) }
         }
         .padding(.horizontal, 16)
         .padding(.top, 20)

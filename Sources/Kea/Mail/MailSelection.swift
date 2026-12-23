@@ -13,10 +13,10 @@ struct MailDone {
 
 /// How a search was read, for the line over its results.
 struct MailFound: Equatable {
-    /// "From Northwind · Last month · About “invoice”", or what was typed for an ordinary search.
+    /// "From Northwind · Last month · About “invoice”", or what was typed while no model has read it.
     var said: String
     var count = 0
-    /// Said when the reading found nothing and the plain words did.
+    /// Said when not everything asked for could be found, and what is shown in its place.
     var note = ""
     /// A model read the words.
     var byModel = false
@@ -244,49 +244,159 @@ extension MailModel {
         }
     }
 
-    // MARK: Search in plain words
+    // MARK: Search
 
-    /// Reads what is typed in the search field: a sender, a time, a sort of mail, and what it is about. When that
-    /// reading finds nothing and the bare words do, the bare words win, and the line says so.
-    func readSearch() {
+    /// The list for what is typed in the search field.
+    ///
+    /// While you type, the words are looked for as they are: every one must be there, in any of its forms. When no
+    /// mail holds them all, the commonest words in your own mail are left out until some mail fits. Once a model
+    /// has read the words (`readWithModel`), its reading is used: who, when, which marks, about what, and other
+    /// ways to say it. Kea has no word list of its own in any of this.
+    func searchRows() -> [MailThreadRow] {
         let typed = searchText.trimmingCharacters(in: .whitespaces)
-        var plan: MailFindPlan?
-        var byModel = false
-        if let helped = modelFind, helped.typed == typed {
-            plan = helped.plan
-            byModel = true
-        } else {
-            modelFind = nil
-            if let read = MailFind.read(typed), read.hasShape { plan = read }
-        }
+        var rows: [MailThreadRow] = []
+        var close: Set<String> = []
         var note = ""
-        if let read = plan, !byModel, store.count(.find(read)) == 0, store.count(.search(typed)) > 0 {
-            note = "Nothing fits \(Self.said(read)). Showing mail with these words instead."
+        var said = "Mail with “\(typed)”"
+        var plan = findReads[typed] ?? nil
+        var unfit = ""
+        // The model named other ways to say it and kept none of the typed words to hold on to ("show my payslips"
+        // came back as "salary"). The typed words are looked for as they are, and its words only add what is close.
+        var others: MailFindPlan?
+        if let read = plan, read.words.isEmpty, !read.hasShape {
+            others = read
             plan = nil
         }
+        if let read = plan {
+            rows = store.threads(.find(read), limit: 400)
+            if !read.also.isEmpty {
+                let have = Set(rows.map(\.id))
+                let more = store.threads(.findClose(read), limit: 200).filter { !have.contains($0.id) }
+                close = Set(more.map(\.id))
+                rows += more
+            }
+            if rows.isEmpty {
+                // The reading fits no mail: the words as typed get their turn, and the line says so.
+                var bare = read
+                bare.also = []
+                unfit = Self.said(bare)
+                plan = nil
+            } else {
+                said = Self.said(read)
+            }
+        }
+        if plan == nil {
+            rows = store.threads(.search(typed), limit: 400)
+            if rows.isEmpty, let less = store.relaxed(typed) {
+                rows = store.threads(.search(less.search), limit: 400)
+                let kept = MailStore.searchWords(less.search).map { "“\($0)”" }.joined(separator: " ")
+                // With the model's other words on the same line, the words that were kept say it all.
+                if others != nil { said = "Mail with \(kept)" } else if !unfit.isEmpty {
+                    note = "Nothing fits \(unfit). Showing mail with \(kept)."
+                } else {
+                    note = (less.left.count == 1 ? "No mail has “\(less.left[0])” too." : "No mail has all of these words.") + " Showing mail with \(kept)."
+                }
+            } else if !unfit.isEmpty, !rows.isEmpty {
+                note = "Nothing fits \(unfit). Showing mail with these words instead."
+            }
+        }
+        if let others {
+            let have = Set(rows.map(\.id))
+            let more = store.threads(.findClose(others), limit: 200).filter { !have.contains($0.id) }
+            if !more.isEmpty {
+                close = Set(more.map(\.id))
+                rows += more
+                said += " · Also " + others.also.map { "“\($0)”" }.joined(separator: ", ")
+            }
+        }
         findPlan = plan
-        let busy = found?.busy ?? false
-        found = MailFound(said: plan.map(Self.said) ?? "Mail with “\(typed)”", count: found?.count ?? 0, note: note, byModel: byModel, busy: busy)
+        closeIDs = close
+        found = MailFound(said: said, count: rows.count, note: note, byModel: plan != nil || !close.isEmpty, busy: findReading != nil)
+        return rows
+    }
+
+    /// What Kea calls each sort of mail in its sidebar, lower case: a search asks for a sort by that name.
+    static var kindTitles: [String: String] {
+        Dictionary(uniqueKeysWithValues: MailSortCheck.kinds.map { ($0.rawValue, MailPlace.kind($0.rawValue).title.lowercased()) })
+    }
+
+    /// How long a model may take to read a search. After that the words as typed stand.
+    static let findPatience = 12.0
+
+    /// One question about typed words to a model: how to read them, or with `also`, other ways to say them.
+    /// Apple's model is handed the shape of the answer; any other writes it out. Nil when it gave no answer in
+    /// time: a slow model must not hold up the next search.
+    static func ask(_ pick: AIPick, _ typed: String, also: Bool = false) async -> String? {
+        #if DEBUG
+        // With a stand-in for one of the two questions, the other is not sent to the real model either.
+        if DebugState.mailFindAnswer != nil || DebugState.mailAlsoAnswer != nil {
+            let canned = (also ? DebugState.mailAlsoAnswer : DebugState.mailFindAnswer) ?? ""
+            return canned.isEmpty ? nil : canned
+        }
+        #endif
+        return await withCheckedContinuation { (done: CheckedContinuation<String?, Never>) in
+            var answered = false
+            let work = Task {
+                let answer: String?
+                if also {
+                    answer = pick.isApple ? try? await OnDeviceModel.alsoWords(typed, instructions: MailFind.alsoInstructions)
+                                          : try? await AIHub.shared.run(pick, system: MailFind.alsoInstructions, prompt: typed)
+                } else {
+                    answer = pick.isApple ? try? await OnDeviceModel.findMail(typed, instructions: MailFind.instructions())
+                                          : try? await AIHub.shared.run(pick, system: MailFind.instructions(), prompt: typed)
+                }
+                if !answered { answered = true; done.resume(returning: answer) }
+            }
+            Task {
+                try? await Task.sleep(nanoseconds: UInt64(findPatience * 1_000_000_000))
+                work.cancel()
+                if !answered { answered = true; done.resume(returning: nil) }
+            }
+        }
     }
 
     static func said(_ plan: MailFindPlan) -> String {
-        plan.said(kindName: { MailPlace.kind($0).title }).joined(separator: " · ")
+        if !plan.hasShape, plan.also.isEmpty { return "Mail with “\(plan.words.joined(separator: " "))”" }
+        return plan.said(kindName: { MailPlace.kind($0).title }).joined(separator: " · ")
     }
 
-    /// Return in the search field, when this Mac's own reading found nothing: a model on this Mac reads the words
-    /// again. It is given the typed words only, never mail.
-    func findWithModel() {
+    /// A model reads what the typed words ask for. It is given the typed words only, never mail, and only a model
+    /// on this Mac is asked: what you search for stays here. Called when the typing stops, and on Return.
+    func readWithModel() {
         let typed = searchText.trimmingCharacters(in: .whitespaces)
-        guard place == .search, threads.isEmpty, typed.split(separator: " ").count >= 3, modelFind?.typed != typed, found?.busy != true else { return }
+        // The search's own short forms ("from:", "is:unread") say exactly what is wanted. Nothing to read there.
+        guard place == .search, typed.count >= 3, findReads[typed] == nil, findReading == nil, !MailStore.usesShortForms(typed) else { return }
         guard let pick = AIHub.shared.pick(job: .sort, length: typed.count, outsideAllowed: false), !pick.outside else { return }
+        findReading = typed
         found?.busy = true
         Task { [weak self] in
-            let answer = try? await AIHub.shared.run(pick, system: MailFind.instructions(), prompt: typed)
+            // 1. Who, when and what. One word has nothing to take apart.
+            var plan: MailFindPlan?
+            if typed.split(separator: " ").count >= 2, let answer = await Self.ask(pick, typed), let self {
+                plan = MailFind.plan(fromModel: answer, typed: typed, kindTitles: Self.kindTitles, isName: self.store.isName)
+            }
             guard let self else { return }
+            // Kept also when it is nothing, so the same words are not sent again.
+            if self.findReads.count > 80 { self.findReads.removeAll() }
+            self.findReads[typed] = .some(plan)
+            var current: Bool { self.place == .search && self.searchText.trimmingCharacters(in: .whitespaces) == typed }
+            // 2. Other ways to say what it is about, for the mail that is close in meaning. The reading shows first.
+            if current, let topic = MailFind.alsoTopic(plan, typed: typed, isName: self.store.isName) {
+                if plan != nil { self.reload() }
+                if let answer = await Self.ask(pick, topic, also: true) {
+                    let also = self.store.telling(MailFind.also(fromModel: answer, topic: topic))
+                    var read = plan ?? MailFindPlan()
+                    for phrase in also where !read.also.contains(phrase) && !read.words.contains(phrase) && read.also.count < 6 { read.also.append(phrase) }
+                    if !read.isEmpty { self.findReads[typed] = .some(read) }
+                }
+            } else if !current {
+                // You typed on before the second question was asked: these words are read in full when they come back.
+                self.findReads[typed] = nil
+            }
+            self.findReading = nil
             self.found?.busy = false
-            guard let answer, let plan = MailFind.plan(fromModel: answer, typed: typed), self.searchText.trimmingCharacters(in: .whitespaces) == typed else { return }
-            self.modelFind = (typed, plan)
-            self.reload()
+            guard self.place == .search else { return }
+            if current { self.reload() } else { self.readWithModel() }
         }
     }
 }
@@ -364,22 +474,21 @@ struct MailFoundLine: View {
         if let found = mail.found, mail.selection.isEmpty {
             // The reading gets a line of its own: it is the part worth reading, and it can be long.
             VStack(alignment: .leading, spacing: 2) {
-                if found.busy {
-                    HStack(spacing: 8) {
-                        ProgressView().controlSize(.small).scaleEffect(0.7).frame(width: 14, height: 14)
-                        Text("Reading it again…").font(.system(size: 13)).foregroundStyle(.secondary).lineLimit(1)
+                // The list is there at once, from the words as typed. A model's reading comes a moment later and
+                // takes its place, so the line only says that it is on its way: nothing is taken off the screen for it.
+                Text(found.said).font(.system(size: 13)).foregroundStyle(.primary).lineLimit(2).fixedSize(horizontal: false, vertical: true)
+                    .help(found.byModel ? "The model on this Mac read your words this way. It saw the words only, no mail." : "The words as you typed them")
+                HStack(spacing: 6) {
+                    Text(found.count == 1 ? "1 conversation" : "\(found.count) conversations")
+                        .font(.system(size: 12)).monospacedDigit().foregroundStyle(.secondary).lineLimit(1).fixedSize()
+                    if found.busy {
+                        ProgressView().controlSize(.small).scaleEffect(0.6).frame(width: 12, height: 12)
+                        Text("Reading your words…").font(.system(size: 12)).foregroundStyle(.secondary).lineLimit(1)
                     }
-                } else {
-                    Text(found.said).font(.system(size: 13)).foregroundStyle(.primary).lineLimit(2).fixedSize(horizontal: false, vertical: true)
-                        .help(found.byModel ? "The model on this Mac read your words this way. It saw the words only, no mail." : "How Kea read what you typed")
-                    HStack(spacing: 8) {
-                        Text(found.count == 1 ? "1 conversation" : "\(found.count) conversations")
-                            .font(.system(size: 12)).monospacedDigit().foregroundStyle(.secondary).lineLimit(1).fixedSize()
-                        Spacer(minLength: 4)
-                        if found.count > 1 {
-                            Button("Select All \(found.count)") { mail.selectAll() }
-                                .buttonStyle(BarButtonStyle(small: true)).fixedSize()
-                        }
+                    Spacer(minLength: 4)
+                    if found.count > 1 {
+                        Button("Select All \(found.count)") { mail.selectAll() }
+                            .buttonStyle(BarButtonStyle(small: true)).fixedSize()
                     }
                 }
                 if !found.note.isEmpty {

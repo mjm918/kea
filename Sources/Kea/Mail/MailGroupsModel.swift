@@ -279,8 +279,10 @@ final class MailGroupDraft {
     var count: Int?
     var newest: [MailRow] = []
     private(set) var ids: [Int64]?
-    /// Who turned the words into the rule: "mac", "claude", or "words" when they were read as they stand.
+    /// Who turned the words into the rule: "mac", "local", or a provider's name.
     var reader = ""
+    /// The last reading made no rule: the model's answer was not one.
+    var unread = false
     @ObservationIgnored private var task: Task<Void, Never>?
     @ObservationIgnored private var countTask: Task<Void, Never>?
 
@@ -307,6 +309,20 @@ final class MailGroupDraft {
     /// A rule that asks the model about each mail only works with Apple Intelligence on.
     var modelMissing: Bool { rule.needsModel && !AppModel.shared.onDevice.ready }
 
+    /// No model can read the words: a group cannot be made or changed by saying so.
+    var noReader: Bool {
+        #if DEBUG
+        // "(none)" stands for a Mac with no model at all.
+        if let canned = DebugState.mailGroupAnswer { return canned == "(none)" }
+        #endif
+        return Self.reader(for: 400) == nil
+    }
+
+    /// The model for sorting reads the wish. One outside this Mac only where an account lets such a model help with mail.
+    private static func reader(for length: Int) -> AIPick? {
+        AIHub.shared.pick(job: .sort, length: length, outsideAllowed: MailModel.shared.accounts.contains(where: \.claude))
+    }
+
     /// Turns the words into a rule. With `change`, the line under the rule is read as a change to it.
     func read(change: Bool = false) {
         let words = (change ? more : said).trimmingCharacters(in: .whitespacesAndNewlines)
@@ -317,28 +333,32 @@ final class MailGroupDraft {
         task = Task { [weak self] in
             let (answer, who) = await Self.ask(MailGroupReader.prompt(said: words, changing: old))
             guard let self, !Task.isCancelled else { return }
-            let result = MailGroupReader.rule(from: answer, said: words, changing: old)
-            self.rule = result.rule
-            self.reader = result.byModel ? who : "words"
+            self.busy = false
+            // No rule came of it: what was there stays, and the card says why.
+            guard let read = MailGroupReader.rule(from: answer, said: words, changing: old) else {
+                self.unread = !who.isEmpty
+                return
+            }
+            self.unread = false
+            self.rule = read
+            self.reader = who
             if change {
                 self.said = self.wish.isEmpty ? words : self.wish + "\n" + words
                 self.more = ""
             }
             self.readFrom = self.wish
-            self.busy = false
             self.recount()
         }
     }
 
-    /// A model reads the wish: the one for sorting mail. Only the wish is sent, never a mail.
+    /// A model reads the wish. Only the wish is sent, never a mail.
+    /// - Returns: the answer, and who gave it. No name: there is no model to ask.
     private static func ask(_ prompt: String) async -> (String?, String) {
         #if DEBUG
         if let canned = DebugState.mailGroupAnswer { return (canned.isEmpty ? nil : canned, "mac") }
         #endif
-        // The model for sorting reads it. One outside this Mac only where an account lets such a model help with mail.
-        let outside = MailModel.shared.accounts.contains(where: \.claude)
-        guard let pick = AIHub.shared.pick(job: .sort, length: prompt.count, outsideAllowed: outside),
-              let text = try? await AIHub.shared.run(pick, system: MailGroupReader.instructions, prompt: prompt) else { return (nil, "words") }
+        guard let pick = reader(for: prompt.count) else { return (nil, "") }
+        let text = try? await AIHub.shared.run(pick, system: MailGroupReader.instructions, prompt: prompt)
         return (text, pick.isApple ? "mac" : (pick.outside ? pick.kind.short : "local"))
     }
 
@@ -429,6 +449,12 @@ struct MailGroupCard: View {
                 .padding(.top, 5)
                 .onSubmit { if model.needsReading { model.read() } }
 
+            if model.noReader {
+                note("exclamationmark.triangle.fill", "A group needs a model to read your words, and this Mac has none ready. Turn on Apple Intelligence in System Settings, or add a model in Kea’s Settings under AI.")
+            } else if model.unread, !model.busy {
+                note("exclamationmark.triangle.fill", "Kea could not make a rule from that. Say who the mail is from or which words it has, like “mail from YouTrack about builds”.")
+            }
+
             if !model.rule.isEmpty { reading.padding(.top, 16) }
 
             HStack(spacing: 8) {
@@ -439,7 +465,7 @@ struct MailGroupCard: View {
                 Spacer()
                 Button("Cancel") { model.close() }.buttonStyle(BarButtonStyle()).keyboardShortcut(.cancelAction)
                 if model.needsReading {
-                    Button("Read It") { model.read() }.buttonStyle(BarButtonStyle(main: true)).keyboardShortcut(.defaultAction).disabled(model.busy)
+                    Button("Read It") { model.read() }.buttonStyle(BarButtonStyle(main: true)).keyboardShortcut(.defaultAction).disabled(model.busy || model.noReader)
                 } else {
                     Button(model.editing == nil ? "Make Group" : "Save") { model.make() }
                         .buttonStyle(BarButtonStyle(main: true)).keyboardShortcut(.defaultAction).disabled(!model.canMake)
@@ -475,7 +501,7 @@ struct MailGroupCard: View {
                 .opacity(model.needsReading ? 0.45 : 1)
 
             if model.modelMissing {
-                note("exclamationmark.triangle.fill", "This needs Apple Intelligence, which is off on this Mac. Say it with senders or words instead, like “from youtrack”.")
+                note("exclamationmark.triangle.fill", "This group asks the model about each mail, and Apple Intelligence is off on this Mac. It fills again when it is on.")
             } else if model.counting {
                 Text("Counting…").font(.system(size: 12)).foregroundStyle(.secondary).padding(.top, 12)
             } else if let count = model.count, !model.rule.any.isEmpty {
@@ -509,7 +535,7 @@ struct MailGroupCard: View {
                     .mailField(typing: focus == .more)
                     .onSubmit { model.read(change: true) }
                 Button("Change") { model.read(change: true) }.buttonStyle(BarButtonStyle())
-                    .disabled(model.busy || model.more.trimmingCharacters(in: .whitespaces).isEmpty)
+                    .disabled(model.busy || model.noReader || model.more.trimmingCharacters(in: .whitespaces).isEmpty)
             }
             .padding(.top, 5)
         }
@@ -519,7 +545,7 @@ struct MailGroupCard: View {
         switch model.reader {
         case "mac": "Read on this Mac"
         case "local": "Read on this Mac, by your local model"
-        case "words", "": ""
+        case "": ""
         default: "Read by \(model.reader)"
         }
     }
@@ -642,6 +668,8 @@ struct MailGroupMenu: View {
                 Button("Remove Group") { mail.removeGroup(id) }
             }
         case .kind(let kind):
+            Button("Sort Mail Again") { mail.sortAgain() }
+                .disabled(!mail.prefs.smartOnMac)
             Button("Hide") {
                 if mail.place == place { mail.place = .inbox(nil) }
                 mail.prefs.kindsHidden.append(kind)

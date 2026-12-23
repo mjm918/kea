@@ -39,7 +39,13 @@ struct AssistantPanel: View {
                 ScrollViewReader { proxy in
                     ScrollView {
                         LazyVStack(alignment: .leading, spacing: 14) {
-                            ForEach(run.entries) { entry in EntryView(entry: entry).id(entry.id) }
+                            // A quote is drawn inside the message it goes with, not as a row of its own.
+                            let quotes = Self.quotes(run.entries)
+                            let lastAnswer = run.entries.last { if case .assistant = $0 { true } else { false } }?.id
+                            ForEach(run.entries.filter { if case .quote = $0 { false } else { true } }) { entry in
+                                EntryView(entry: entry, quote: quotes[entry.id], isLast: entry.id == lastAnswer, busy: run.state.isActive)
+                                    .id(entry.id)
+                            }
                             if run.state == .running, !run.currentActivity.isEmpty {
                                 HStack(spacing: 7) {
                                     ProgressView().controlSize(.small)
@@ -54,6 +60,8 @@ struct AssistantPanel: View {
                         }
                         .padding(.horizontal, 16)
                         .padding(.vertical, 6)
+                        // The bar by a highlight, over every message: it may hang over the one before or after.
+                        .overlayPreferenceValue(ChatPickedPlace.self) { ChatBarLayer(place: $0) }
                     }
                     .onChange(of: run.entries) { _, _ in withAnimation(theme.spring) { proxy.scrollTo("end", anchor: .bottom) } }
                 }
@@ -75,6 +83,24 @@ struct AssistantPanel: View {
         .animation(.easeOut(duration: 0.15), value: dropping)
         .onAppear { focused = true }
         .onChange(of: app.assistant.focusRequest) { focused = true }
+        // Typing a message lets the highlight in the talk go.
+        .onChange(of: focused) { if focused { ChatSelection.shared.clear() } }
+    }
+
+    /// The quote that goes with each user message, by the message's id.
+    static func quotes(_ entries: [AgentRun.Entry]) -> [Int: AgentRun.Quote] {
+        var out: [Int: AgentRun.Quote] = [:]
+        var waiting: AgentRun.Quote?
+        for entry in entries {
+            switch entry {
+            case .quote(_, let quote): waiting = quote
+            case .user(let id, _):
+                if let waiting { out[id] = waiting }
+                waiting = nil
+            default: break
+            }
+        }
+        return out
     }
 
     private var setup: some View {
@@ -125,8 +151,26 @@ struct AssistantPanel: View {
     private func composer(_ model: AssistantModel) -> some View {
         @Bindable var model = model
         let run = model.run
-        let canSend = (!model.draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !model.attachments.isEmpty) && !run.state.isActive
+        let canSend = (!model.draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !model.attachments.isEmpty || model.quote != nil) && !run.state.isActive
         return VStack(alignment: .leading, spacing: 6) {
+            if let quote = model.quote {
+                // What the next message points back at. It goes away with the ✕, or when the message is sent.
+                HStack(alignment: .top, spacing: 6) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(quote.whole ? (quote.fromAssistant ? "Replying to the Assistant" : "Replying to your message") : "Asking about")
+                            .font(theme.font(-2, weight: .medium)).foregroundStyle(theme.ink2)
+                        Text(quote.text.replacingOccurrences(of: "\n", with: " "))
+                            .font(theme.font(-1)).foregroundStyle(theme.ink).lineLimit(2).multilineTextAlignment(.leading)
+                    }
+                    .quoteMark()
+                    Spacer(minLength: 0)
+                    Button { withAnimation(.easeOut(duration: 0.15)) { model.quote = nil } } label: { Image(systemName: "xmark") }
+                        .buttonStyle(IconButtonStyle(tint: theme.ink2, size: 20, iconSize: 9))
+                        .help("Remove").accessibilityLabel("Remove the quote")
+                }
+                .padding(.top, 2)
+                .transition(.opacity)
+            }
             if !model.attachments.isEmpty {
                 ScrollView(.horizontal, showsIndicators: false) {
                     HStack(spacing: 10) {
@@ -161,7 +205,9 @@ struct AssistantPanel: View {
                 .font(theme.font(-2)).foregroundStyle(theme.ink2)
             }
             HStack(alignment: .bottom, spacing: 6) {
-                TextField(MailAssist.on ? MailAssist.placeholder : (app.assistantReady ? "Ask or give a task" : "Ask about this page"), text: $model.draft, axis: .vertical)
+                TextField(model.quote.map { $0.whole ? "Write your reply" : "Ask about the highlighted text" }
+                            ?? (MailAssist.on ? MailAssist.placeholder : (app.assistantReady ? "Ask or give a task" : "Ask about this page")),
+                          text: $model.draft, axis: .vertical)
                     .textFieldStyle(.plain)
                     .font(theme.font())
                     .lineLimit(1...6)
@@ -194,24 +240,135 @@ struct AssistantPanel: View {
     private func send(_ model: AssistantModel) {
         let text = model.draft
         model.draft = ""
+        ChatSelection.shared.clear()
         model.send(text)
+    }
+}
+
+extension View {
+    /// The line down the left side of quoted text.
+    func quoteMark() -> some View { modifier(QuoteMark()) }
+}
+
+private struct QuoteMark: ViewModifier {
+    @Environment(\.theme) private var theme
+    func body(content: Content) -> some View {
+        content
+            .padding(.leading, 9)
+            .overlay(alignment: .leading) { RoundedRectangle(cornerRadius: 1.5, style: .continuous).fill(theme.ink2.opacity(0.55)).frame(width: 3) }
+    }
+}
+
+/// What the buttons and menus of a message do.
+@MainActor
+enum ChatActs {
+    static func copy(_ text: String) {
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(text, forType: .string)
+        AppModel.shared.toast("Copied")
+    }
+
+    /// Points the next message at the highlighted text.
+    static func ask(_ picked: String, entry: Int, fromAssistant: Bool) {
+        AppModel.shared.assistant.point(at: picked, entry: entry, fromAssistant: fromAssistant, whole: false)
+        ChatSelection.shared.clear()
+    }
+
+    /// Points the next message at a whole message.
+    static func reply(_ text: String, entry: Int, fromAssistant: Bool) {
+        AppModel.shared.assistant.point(at: text, entry: entry, fromAssistant: fromAssistant, whole: true)
+        ChatSelection.shared.clear()
+    }
+}
+
+/// The words of one message: they can be highlighted, and a small bar shows by the highlight.
+private struct MessageText: View {
+    let entry: Int
+    let text: String
+    let fromAssistant: Bool
+    private var picked: ChatSelection { .shared }
+
+    var body: some View {
+        let actions = ChatTextActions(ask: { ChatActs.ask($0, entry: entry, fromAssistant: fromAssistant) },
+                                      reply: { ChatActs.reply(text, entry: entry, fromAssistant: fromAssistant) },
+                                      copyAll: { ChatActs.copy(text) })
+        let mine = picked.entry == entry
+        ChatText(entry: entry, text: text, markdown: fromAssistant, lineSpacing: fromAssistant ? 3 : 0, actions: actions)
+            // The message with the highlight says where it is, so the bar can be put by it from outside.
+            .anchorPreference(key: ChatPickedPlace.self, value: .bounds) { mine ? $0 : nil }
+    }
+}
+
+/// Where the message with the highlight sits in the talk.
+private struct ChatPickedPlace: PreferenceKey {
+    static let defaultValue: Anchor<CGRect>? = nil
+    static func reduce(value: inout Anchor<CGRect>?, nextValue: () -> Anchor<CGRect>?) { value = value ?? nextValue() }
+}
+
+/// The bar by a highlight, drawn once over the whole talk. Drawn inside its own message it could not be pressed
+/// where it hangs over the message before or after: a message takes presses in its own box only.
+private struct ChatBarLayer: View {
+    /// The highlighted message's box. Nil while that message is not on screen.
+    let place: Anchor<CGRect>?
+    private var picked: ChatSelection { .shared }
+
+    var body: some View {
+        let shows = picked.showsBar && place != nil
+        GeometryReader { proxy in
+            if shows, let place {
+                // Over the first highlighted line, or under the last one when there is no room over it.
+                let origin = proxy[place].origin
+                let frame = picked.barFrame
+                ChatSelectionBar(ask: { picked.ask() }, copy: { ChatActs.copy(picked.text) })
+                    .onGeometryChange(for: CGSize.self) { $0.size } action: { picked.barSize = $0 }
+                    .frame(width: frame.width, height: frame.height, alignment: .topLeading)
+                    .offset(x: origin.x + frame.minX, y: origin.y + frame.minY)
+                    .transition(.opacity)
+            }
+        }
+        .animation(.easeOut(duration: 0.12), value: shows)
     }
 }
 
 private struct EntryView: View {
     let entry: AgentRun.Entry
+    /// What this message points back at, when it is the user's.
+    var quote: AgentRun.Quote?
+    /// The newest answer: its buttons always show.
+    var isLast = false
+    /// An answer is still being made.
+    var busy = false
     @Environment(\.theme) private var theme
+    @State private var hovering = false
 
     var body: some View {
         switch entry {
-        case .user(_, let text):
-            Text(text)
-                .font(theme.font()).foregroundStyle(theme.ink)
-                .textSelection(.enabled)
+        case .quote:
+            EmptyView()
+        case .user(let id, let text):
+            HStack(alignment: .bottom, spacing: 4) {
+                Spacer(minLength: 0)
+                Button { ChatActs.copy(text) } label: { Image(systemName: "doc.on.doc.fill") }
+                    .buttonStyle(IconButtonStyle(tint: theme.ink2, size: 24, iconSize: 11))
+                    .help("Copy").accessibilityLabel("Copy your message")
+                    .opacity(hovering ? 1 : 0).allowsHitTesting(hovering)
+                VStack(alignment: .leading, spacing: 6) {
+                    if let quote {
+                        Text(quote.text.replacingOccurrences(of: "\n", with: " "))
+                            .font(theme.font(-1)).foregroundStyle(theme.ink2)
+                            .lineLimit(3).multilineTextAlignment(.leading).fixedSize(horizontal: false, vertical: true)
+                            .quoteMark()
+                            .help(quote.text)
+                            .accessibilityLabel((quote.whole ? "In reply to: " : "About: ") + quote.text)
+                    }
+                    MessageText(entry: id, text: text, fromAssistant: false)
+                }
                 .padding(.horizontal, 11).padding(.vertical, 7)
                 .background(theme.selected, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-                .frame(maxWidth: .infinity, alignment: .trailing)
-                .padding(.leading, 36)
+            }
+            .padding(.leading, 8)
+            .contentShape(Rectangle())
+            .onHover { hovering = $0 }
         case .images(_, let attachments):
             let parts = attachments.filter { $0.name.isEmpty }
             VStack(alignment: .trailing, spacing: 6) {
@@ -237,13 +394,26 @@ private struct EntryView: View {
                 }
             }
             .frame(maxWidth: .infinity, alignment: .trailing)
-        case .assistant(_, let text):
-            Text(markdown(text))
-                .font(theme.font()).foregroundStyle(theme.ink)
-                .lineSpacing(3)
-                .textSelection(.enabled)
-                .fixedSize(horizontal: false, vertical: true)
-                .frame(maxWidth: .infinity, alignment: .leading)
+        case .assistant(let id, let text):
+            // Its buttons show for the newest answer, and for an older one under the pointer. Their room is always
+            // kept, so nothing moves when they come and go.
+            let shows = (hovering || isLast) && !(busy && isLast)
+            VStack(alignment: .leading, spacing: 2) {
+                MessageText(entry: id, text: text, fromAssistant: true)
+                HStack(spacing: 0) {
+                    Button { ChatActs.copy(text) } label: { Image(systemName: "doc.on.doc.fill") }
+                        .help("Copy").accessibilityLabel("Copy this answer")
+                    Button { ChatActs.reply(text, entry: id, fromAssistant: true) } label: { Image(systemName: "arrowshape.turn.up.left.fill") }
+                        .help("Reply").accessibilityLabel("Reply to this answer")
+                }
+                .buttonStyle(IconButtonStyle(tint: theme.ink2, size: 24, iconSize: 11))
+                .padding(.leading, -6)
+                .opacity(shows ? 1 : 0).allowsHitTesting(shows)
+                .animation(.easeOut(duration: 0.12), value: shows)
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .contentShape(Rectangle())
+            .onHover { hovering = $0 }
         case .picks(_, let title, let items):
             PickList(title: title, items: items)
         case .ui(let id, let block):
@@ -274,9 +444,6 @@ private struct EntryView: View {
         }
     }
 
-    private func markdown(_ text: String) -> AttributedString {
-        (try? AttributedString(markdown: text, options: .init(interpretedSyntax: .inlineOnlyPreservingWhitespace))) ?? AttributedString(text)
-    }
 }
 
 /// Things an answer is about, as rows in one box: who, what the answer says, a quieter line, a time. A click opens one.

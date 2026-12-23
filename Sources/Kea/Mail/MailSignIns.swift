@@ -22,6 +22,20 @@ enum MailSignIns {
         return try await NetMailLink.open(host: host, port: port, security: wire, connectTimeout: connect, readTimeout: patience)
     }
 
+    /// Opens a line to a JMAP server. A web server waits to be asked, so nothing is waited for here.
+    /// Without encryption only when the person typed an address that starts with http://, which Kea warned about.
+    nonisolated static let webLink: JMAPClient.LinkMaker = { address, use in
+        var read: TimeInterval = 90, write: TimeInterval = 120
+        switch use {
+        case .work: break
+        // The server sends a sign of life every half minute. Two in a row missing means the line is dead.
+        case .watch: read = 100; write = 30
+        case .probe: read = 15; write = 15
+        }
+        return try await NetMailLink.open(host: address.host, port: address.port, security: address.wire, readTimeout: read, writeTimeout: write,
+                                          speaksFirst: false)
+    }
+
     // MARK: Secrets
 
     /// The secret a session signs in with, renewed first when it is a token about to run out.

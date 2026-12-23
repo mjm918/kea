@@ -1,13 +1,16 @@
 import Foundation
 
-/// What a search in plain words asks for: "unread invoices from northwind last month".
+/// What a search in plain words asks for, as a model read it: "unread invoices from northwind last month".
 public struct MailFindPlan: Equatable, Hashable, Sendable {
     /// Senders, as typed ("northwind", "jon park").
     public var who: [String] = []
     /// People a mail went to, for mail you sent ("what I sent to mira").
     public var to: [String] = []
-    /// What it is about.
+    /// What it is about: the words of the search a mail must hold.
     public var words: [String] = []
+    /// Other ways to say the same thing, each a word or a short phrase: "payslip" and "pay slip" for "salary".
+    /// Mail that holds one of them is close in meaning, and is shown after the mail with the words themselves.
+    public var also: [String] = []
     public var after: Date?
     public var before: Date?
     /// The words that named the time ("last month"), for saying how it was read.
@@ -20,11 +23,12 @@ public struct MailFindPlan: Equatable, Hashable, Sendable {
     /// Mail you sent.
     public var mine = false
 
-    public init(who: [String] = [], to: [String] = [], words: [String] = [], after: Date? = nil, before: Date? = nil, when: String = "",
-                unread: Bool = false, files: Bool = false, flagged: Bool = false, kind: String = "", mine: Bool = false) {
+    public init(who: [String] = [], to: [String] = [], words: [String] = [], also: [String] = [], after: Date? = nil, before: Date? = nil,
+                when: String = "", unread: Bool = false, files: Bool = false, flagged: Bool = false, kind: String = "", mine: Bool = false) {
         self.who = who
         self.to = to
         self.words = words
+        self.also = also
         self.after = after
         self.before = before
         self.when = when
@@ -35,13 +39,12 @@ public struct MailFindPlan: Equatable, Hashable, Sendable {
         self.mine = mine
     }
 
-    /// True when the reading found more than bare words: a sender, a time, a sort of mail. Bare words are an
-    /// ordinary search.
+    /// True when the reading found more than words: a sender, a time, a sort of mail.
     public var hasShape: Bool {
         !who.isEmpty || !to.isEmpty || after != nil || before != nil || unread || files || flagged || !kind.isEmpty || mine
     }
 
-    public var isEmpty: Bool { !hasShape && words.isEmpty }
+    public var isEmpty: Bool { !hasShape && words.isEmpty && also.isEmpty }
 
     /// How Kea read it, piece by piece: "Unread", "From Northwind", "Last month", "About “invoice”".
     public func said(kindName: (String) -> String = { $0.capitalized }) -> [String] {
@@ -54,6 +57,7 @@ public struct MailFindPlan: Equatable, Hashable, Sendable {
         if files { out.append("With a file") }
         if !when.isEmpty { out.append(when.prefix(1).uppercased() + when.dropFirst()) }
         if !words.isEmpty { out.append("About " + words.map { "“\($0)”" }.joined(separator: " ")) }
+        if !also.isEmpty { out.append("Also " + also.map { "“\($0)”" }.joined(separator: ", ")) }
         return out
     }
 
@@ -63,136 +67,85 @@ public struct MailFindPlan: Equatable, Hashable, Sendable {
     }
 }
 
-/// Reads a search typed in plain words, on this Mac and without a model. A model can help when the wording
-/// is not clear: it is given the typed words only, never mail.
+/// A search typed in plain words is read by a model, which is given the typed words only, never mail.
+///
+/// Kea itself keeps no list of words here: none for words that only ask ("show", "my"), none for times, none for
+/// endings. What the typed words mean is the model's to say. Kea only checks that the model can point at the
+/// words it read each thing from, so a small model that fills every field it is shown cannot narrow a search
+/// by something nobody typed. With no model, a search is for the words as they were typed.
 public enum MailFind {
-    /// Words that only say "look for": they are not what the mail is about.
-    static let askWords: Set<String> = ["search", "look", "looking", "list", "give", "every", "each", "containing", "contains", "contain", "mentioning",
-        "mentions", "named", "called", "titled", "see", "open", "bring", "pull", "where", "only", "ones", "stuff", "everything", "came", "come", "got", "received",
-        "receive", "were", "sent", "arrived", "between", "during", "before", "after", "since", "until", "ago", "old", "older", "newer", "still", "ever"]
+    /// How many other ways to say it are taken from a model.
+    static let alsoLimit = 6
 
-    private static let kinds: [(pattern: String, kind: String)] = [
-        (#"\bnewsletters\b"#, "newsletter"),
-        (#"\breceipts\b"#, "receipt"),
-        (#"\bnotifications\b"#, "notification"),
-        (#"\b(?:offers|promotions|promos|adverts|ads)\b"#, "promotion"),
-        (#"\b(?:sign-?in codes|login codes|log-?in codes|one-?time codes|verification codes)\b"#, "code"),
-        (#"\btravel (?:mail|mails|emails|bookings)\b"#, "travel"),
-    ]
+    /// The answer's shape. For "unread", "files", "flagged" and "mine" the model does not say yes or no: it copies
+    /// the words of the search that ask for it, and Kea looks them up in what was typed.
+    public static let shape = #"{"from":[],"to":[],"time":"","after":"","before":"","unread":"","files":"","flagged":"","mine":"","kind":"","kindWords":"","words":[]}"#
 
-    /// Nil when the typed text uses the search's own short words ("from:", "is:unread"): then it is an ordinary search.
-    public static func read(_ typed: String, now: Date = Date(), calendar: Calendar = .current) -> MailFindPlan? {
-        let lower = typed.lowercased().replacingOccurrences(of: "’", with: "'")
-        for mark in ["from:", "to:", "subject:", "is:", "has:"] where lower.contains(mark) { return nil }
-        var plan = MailFindPlan()
-        var text = " " + lower + " "
-
-        /// Takes a phrase out of the text when it is there.
-        func take(_ pattern: String) -> Bool {
-            guard let regex = try? NSRegularExpression(pattern: pattern),
-                  let match = regex.firstMatch(in: text, range: NSRange(text.startIndex..., in: text)), let range = Range(match.range, in: text) else { return false }
-            text.replaceSubrange(range, with: " ")
-            return true
-        }
-        if take(#"\b(?:unread|not read|not yet read|unopened)\b"#) { plan.unread = true }
-        if take(#"\b(?:flagged|starred)\b"#) { plan.flagged = true }
-        if take(#"\b(?:with|has|have|having|that have|that has) (?:a |an |any |some )?(?:files?|attachments?|pdfs?|documents?|pictures?|photos?)(?: attached)?\b"#)
-            || take(#"\battachments?\b"#) { plan.files = true }
-        for entry in kinds where plan.kind.isEmpty {
-            if take(entry.pattern) { plan.kind = entry.kind }
-        }
-        if take(#"\b(?:that |which )?(?:i|we)(?: have|'ve)? (?:sent|wrote|written|send|mailed)\b"#) || take(#"\b(?:sent by me|from me|my sent(?: mail| mails| emails)?)\b"#) {
-            plan.mine = true
-            // "to mira" names who it went to. Only here: elsewhere "to" is too common a word.
-            if let regex = try? NSRegularExpression(pattern: #"\bto ([a-z0-9@._-]{2,}(?: [a-z0-9@._-]{2,})?)\b"#),
-               let match = regex.firstMatch(in: text, range: NSRange(text.startIndex..., in: text)),
-               let whole = Range(match.range, in: text), let name = Range(match.range(at: 1), in: text) {
-                let words = text[name].split(separator: " ").map(String.init).prefix { !MailAsk.nameEnds.contains($0) && !MailAsk.fillers.contains($0) }
-                if !words.isEmpty {
-                    plan.to = [words.joined(separator: " ")]
-                    text.replaceSubrange(whole, with: " ")
-                }
-            }
-        }
-
-        // "the thing mira wrote me": a name right before a word for writing is the sender.
-        var writers: [String] = []
-        if let regex = try? NSRegularExpression(pattern: #"\b([a-z0-9@._-]{2,}) (?:wrote|sent|said|mentioned|told|asked|replied|shared|forwarded|emailed|mailed)(?: me| us)?\b"#) {
-            for match in regex.matches(in: text, range: NSRange(text.startIndex..., in: text)).reversed() {
-                guard let whole = Range(match.range, in: text), let name = Range(match.range(at: 1), in: text) else { continue }
-                let word = String(text[name])
-                if MailAsk.fillers.contains(word) || MailAsk.selves.contains(word) || MailAsk.nameSkips.contains(word) || askWords.contains(word) { continue }
-                writers.insert(word, at: 0)
-                text.replaceSubrange(whole, with: " ")
-            }
-        }
-
-        let asked = MailAsk.read(text, now: now, calendar: calendar)
-        plan.who = writers + asked.who.filter { !writers.contains($0) }
-        plan.after = asked.after
-        plan.before = asked.before
-        plan.when = asked.when
-        var seen = Set<String>()
-        plan.words = asked.words.filter { !askWords.contains($0) }.map(stem).filter { $0.count >= 2 && seen.insert($0).inserted }
-        return plan
-    }
-
-    /// "invoices" is looked for as "invoice", so both are found: the search takes a word as a start of a word.
-    static func stem(_ word: String) -> String {
-        guard word.count > 3, word.allSatisfy({ $0.isLetter }) else { return word }
-        for end in ["sses", "shes", "ches", "xes"] where word.hasSuffix(end) { return String(word.dropLast(2)) }
-        if word.hasSuffix("ies") || word.hasSuffix("ss") || word.hasSuffix("us") || word.hasSuffix("is") { return word }
-        return word.hasSuffix("s") ? String(word.dropLast()) : word
-    }
-
-    // MARK: A model's help
-
-    /// What a model is told when the wording was not clear. It gets the typed words and today's date. No mail.
+    /// What a model is told. It gets the typed words and today's date. No mail.
     public static func instructions(now: Date = Date(), calendar: Calendar = .current) -> String {
-        var format = DateFormatter()
+        let format = DateFormatter()
         format.calendar = calendar
+        format.timeZone = calendar.timeZone
         format.locale = Locale(identifier: "en_US_POSIX")
-        format.dateFormat = "yyyy-MM-dd, EEEE"
-        let today = format.string(from: now)
-        format = DateFormatter()
+        format.dateFormat = "yyyy-MM-dd"
+        let named = DateFormatter()
+        named.calendar = calendar
+        named.timeZone = calendar.timeZone
+        named.locale = Locale(identifier: "en_US_POSIX")
+        named.dateFormat = "yyyy-MM-dd, EEEE"
+        // The examples' times, worked out for today, so the model sees the arithmetic done right.
+        let thisWeek = calendar.dateInterval(of: .weekOfYear, for: now)?.start ?? now
+        let lastWeek = calendar.date(byAdding: .day, value: -7, to: thisWeek) ?? thisWeek
+        let thisMonth = calendar.dateInterval(of: .month, for: now)?.start ?? now
         return """
-        You turn a search someone typed for their mail into JSON. Today is \(today). Answer with the JSON only, in this shape:
-        {"from":[],"to":[],"words":[],"after":"","before":"","unread":false,"files":false,"flagged":false,"kind":"","mine":false}
-        from: names of senders. to: names it was sent to. words: one to four plain words the mail must hold, lower case, no filler words.
-        after and before: dates as YYYY-MM-DD. Leave both "" unless the search names a time. before is the first day that is no longer wanted.
-        kind: one of person, receipt, travel, newsletter, notification, promotion, or "". mine: true for mail the person sent.
-        Example: "the pdf mira sent me a few weeks ago about the keys" gives
-        {"from":["mira"],"to":[],"words":["key"],"after":"","before":"","unread":false,"files":true,"flagged":false,"kind":"","mine":false}
+        You read a search someone typed to find mail in their own mailbox. Answer with JSON only, in this shape:
+        \(shape)
+        Today is \(named.string(from: now)).
+        Take the search apart in this order.
+        from: every person or company the search names as the one who sent, wrote or said something, copied from the search. A name in a search is nearly always the sender. to: who the mail went to, copied from the search.
+        time: the exact words of the search that name a time, like "last month", "this week", "since monday", "in 2025". after and before: that time as dates, YYYY-MM-DD; before is the first day that is no longer wanted. All three "" when the search names no time.
+        unread, files, flagged, mine: for each, the exact words of the search that ask for unread mail, for mail with a file attached, for flagged mail, for mail the person sent themselves. "" when the search does not ask for it. Most searches ask for none of these.
+        kind: person, receipt, travel, newsletter, notification or promotion, only when the search asks for that group of mail by its name, like "newsletters" or "my receipts", and then kindWords is the exact words of the search that name it. Else both "".
+        words: what is left and says what the mail is about: the words a mail must hold, copied from the search. Never the words that only ask or point ("show", "find", "what", "did", "my", "me", "all", "mail", "about", "please"), never a name you put in from or to, never the words of the time.
+        "unread pdfs mira sent me last week about the keys" gives
+        {"from":["mira"],"to":[],"time":"last week","after":"\(format.string(from: lastWeek))","before":"\(format.string(from: thisWeek))","unread":"unread","files":"pdfs","flagged":"","mine":"","kind":"","kindWords":"","words":["keys"]}
+        "show my salary" gives
+        {"from":[],"to":[],"time":"","after":"","before":"","unread":"","files":"","flagged":"","mine":"","kind":"","kindWords":"","words":["salary"]}
+        "what did northwind say about the invoices this month" gives
+        {"from":["northwind"],"to":[],"time":"this month","after":"\(format.string(from: thisMonth))","before":"","unread":"","files":"","flagged":"","mine":"","kind":"","kindWords":"","words":["invoices"]}
         """
     }
 
-    /// Words that must be in what was typed before a model's answer may narrow the search that way. A small model
-    /// likes to fill every field it is shown: today's date as "after", a sort of mail nobody named.
-    private static let hints: [String: [String]] = [
-        "time": ["today", "yesterday", "week", "month", "year", "day", "ago", "last", "since", "recent", "lately", "before", "after", "during", "monday", "tuesday",
-                 "wednesday", "thursday", "friday", "saturday", "sunday", "jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec",
-                 "0", "1", "2", "3", "4", "5", "6", "7", "8", "9"],
-        "unread": ["unread", "not read", "unopened", "new "],
-        "files": ["file", "attach", "pdf", "document", "picture", "photo", "sheet", "slide"],
-        "flagged": ["flag", "star"],
-        "mine": [" i ", " i've ", " my ", " we ", " me "],
-        "kind": ["newsletter", "receipt", "invoice", "notification", "alert", "offer", "promotion", "advert", "sale", "travel", "booking", "flight", "ticket", "people", "person"],
-    ]
-
-    /// Reads a model's answer. Nil when it is not the JSON asked for, or holds nothing to look for.
-    /// - Parameter typed: what the person typed. A field the model filled with no word for it in there is dropped.
-    public static func plan(fromModel answer: String, typed: String? = nil, calendar: Calendar = .current) -> MailFindPlan? {
-        let said = typed.map { " " + $0.lowercased() + " " }
-        func named(_ what: String) -> Bool {
-            guard let said else { return true }
-            return (hints[what] ?? []).contains { said.contains($0) }
-        }
+    /// Reads a model's answer, and holds it to what the person typed. Nil when it is not the JSON asked for, or
+    /// holds nothing to look for.
+    ///
+    /// A sender or a word that is not in the typed text is not taken as typed: a word becomes another way to say
+    /// it, a sender is dropped. A time, a sort of mail and a mark like "unread" count only when the model copied
+    /// the typed words that say it.
+    /// - Parameter kindTitles: what Kea calls each sort of mail in its sidebar ("receipt": "receipts"), lower case.
+    /// - Parameter isName: says if this mailbox knows a word as somebody's name. Asked only when the model found
+    ///   nobody and nothing to look for: then a typed name it left out is put back as the sender.
+    public static func plan(fromModel answer: String, typed: String, kindTitles: [String: String] = [:], calendar: Calendar = .current,
+                            isName: ((String) -> Bool)? = nil) -> MailFindPlan? {
         guard let open = answer.firstIndex(of: "{"), let close = answer.lastIndex(of: "}"), open < close,
               let object = try? JSONSerialization.jsonObject(with: Data(answer[open...close].utf8)) as? [String: Any] else { return nil }
-        func names(_ key: String, limit: Int) -> [String] {
-            ((object[key] as? [Any]) ?? []).compactMap { $0 as? String }
-                .map { $0.lowercased().trimmingCharacters(in: .whitespacesAndNewlines) }
-                .filter { $0.count >= 2 && $0.count <= 40 && !$0.contains("%") && !$0.contains("\"") }.prefix(limit).map { $0 }
+        let said = plain(typed)
+        /// The piece is in what was typed, from the start of a word: "mira" is in "mira's keys", and "read" is
+        /// not in "the thread".
+        func typedHolds(_ piece: String) -> Bool {
+            let wanted = plain(piece)
+            return !wanted.isEmpty && (" " + said).contains(" " + wanted)
+        }
+        /// The typed words the model copied for this, or nothing when it copied none that were typed.
+        func quote(_ key: String) -> String {
+            guard let piece = object[key] as? String, typedHolds(piece) else { return "" }
+            return plain(piece)
+        }
+        func strings(_ key: String) -> [String] {
+            let value = object[key]
+            let list = (value as? [Any])?.compactMap { $0 as? String } ?? (value as? String).map { [$0] } ?? []
+            return list.map { $0.lowercased().trimmingCharacters(in: .whitespacesAndNewlines) }
+                .filter { $0.count >= 2 && $0.count <= 40 && !$0.contains("%") && !$0.contains("\"") }
         }
         func day(_ key: String) -> Date? {
             guard let text = object[key] as? String else { return nil }
@@ -200,32 +153,121 @@ public enum MailFind {
             guard parts.count == 3, (1990...2100).contains(parts[0]), (1...12).contains(parts[1]), (1...31).contains(parts[2]) else { return nil }
             return calendar.date(from: DateComponents(year: parts[0], month: parts[1], day: parts[2]))
         }
-        var plan = MailFindPlan(who: names("from", limit: 3), to: names("to", limit: 3))
-        var seen = Set<String>()
-        plan.words = names("words", limit: 4).flatMap { $0.split(separator: " ").map(String.init) }
-            .map { String($0.unicodeScalars.filter { CharacterSet.alphanumerics.contains($0) || $0 == "-" }) }
-            .map(stem).filter { $0.count >= 2 && seen.insert($0).inserted }
-        if named("time") {
+        var plan = MailFindPlan(who: Array(strings("from").filter(typedHolds).prefix(3)), to: Array(strings("to").filter(typedHolds).prefix(3)))
+        let time = quote("time")
+        if !time.isEmpty {
             plan.after = day("after")
             plan.before = day("before")
+            if let after = plan.after, let before = plan.before, before <= after { plan.before = nil }
+            if plan.after != nil || plan.before != nil { plan.when = time }
         }
-        if let after = plan.after, let before = plan.before, before <= after { plan.before = nil }
-        plan.unread = named("unread") && object["unread"] as? Bool ?? false
-        plan.files = named("files") && object["files"] as? Bool ?? false
-        plan.flagged = named("flagged") && object["flagged"] as? Bool ?? false
-        plan.mine = named("mine") && object["mine"] as? Bool ?? false
-        if named("kind"), let kind = object["kind"] as? String, MailSortCheck.kinds.contains(where: { $0.rawValue == kind }) { plan.kind = kind }
-        if plan.after != nil || plan.before != nil {
-            let format = DateFormatter()
-            format.calendar = calendar
-            format.dateFormat = "d MMM yyyy"
-            switch (plan.after, plan.before) {
-            case (let after?, let before?): plan.when = "\(format.string(from: after)) to \(format.string(from: before.addingTimeInterval(-86_400)))"
-            case (let after?, nil): plan.when = "since \(format.string(from: after))"
-            case (nil, let before?): plan.when = "before \(format.string(from: before))"
-            default: break
+        let marks = ["unread": quote("unread"), "files": quote("files"), "flagged": quote("flagged"), "mine": quote("mine")]
+        plan.unread = marks["unread"] != ""
+        plan.files = marks["files"] != ""
+        plan.flagged = marks["flagged"] != ""
+        plan.mine = marks["mine"] != ""
+        // A sort of mail is asked for only by its own name, as Kea shows it: "newsletters", "my receipts". "Invoices"
+        // is a word to look for, not Kea's Receipts group, which holds only what was sorted into it.
+        let kindWords = quote("kindWords")
+        if !kindWords.isEmpty, let kind = object["kind"] as? String, MailSortCheck.kinds.contains(where: { $0.rawValue == kind }) {
+            let names = [kind] + (kindTitles[kind].map { [$0] } ?? [])
+            if kindWords.split(separator: " ").contains(where: { word in names.contains { word.hasPrefix($0) } }) { plan.kind = kind }
+        }
+
+        // The typed words that were read as something else (a sender, a time, a mark) are not also what the mail
+        // is about: "last" and "month" are not looked for in the mail.
+        var used = Set<String>()
+        for piece in plan.who + plan.to + (plan.when.isEmpty ? [] : [time]) + marks.values + (plan.kind.isEmpty ? [] : [kindWords]) {
+            for word in tidy(plain(piece)).split(separator: " ") { used.insert(String(word)) }
+        }
+        var seen = Set<String>()
+        var also: [String] = []
+        for phrase in strings("words") {
+            // A model may give "production api" as one entry. Each word of it is one the mail must hold.
+            for word in tidy(phrase).split(separator: " ").map(String.init) where word.count >= 2 && !used.contains(word) {
+                // A word nobody typed is the model's own: another way to say it, not a must.
+                if typedHolds(word) { if seen.insert(word).inserted { plan.words.append(word) } } else { also.append(word) }
             }
         }
-        return plan.isEmpty ? nil : plan
+        plan.words = Array(plan.words.prefix(6))
+        let must = plan.words.joined(separator: " ")
+        for phrase in (also + strings("also")).map(tidy) {
+            let parts = phrase.split(separator: " ")
+            guard !parts.isEmpty, parts.count <= 4, phrase.count >= 2, phrase != must, !plan.words.contains(phrase), !plan.also.contains(phrase) else { continue }
+            plan.also.append(phrase)
+            if plan.also.count == alsoLimit { break }
+        }
+        // A small model sometimes reads the time and loses the person: "what did lucia send me about january" came
+        // back as January alone. A typed word left over that the mailbox knows as a name is that person.
+        if plan.who.isEmpty, plan.to.isEmpty, plan.words.isEmpty, let isName {
+            for word in tidy(said).split(separator: " ").map(String.init) where word.count >= 3 && !used.contains(word) && isName(word) {
+                plan.who.append(word)
+                if plan.who.count == 2 { break }
+            }
+        }
+        // Nothing to look for at all. (Other ways to say it and no typed word are kept: they add what is close in
+        // meaning to what the typed words find.)
+        if plan.isEmpty { return nil }
+        return plan
+    }
+
+    // MARK: Other ways to say it
+
+    /// What a model is told when it is asked for other ways to say what a search is about. It gets those words only.
+    public static let alsoInstructions = """
+    Someone looks through their own mailbox for mail about a thing, and gives you their words for it. Name up to five other words or short phrases that a mail about the same thing could use instead: other forms of the word, close words, and the usual name of such a mail. Answer with JSON only, in this shape:
+    {"also":[]}
+    "salary" gives {"also":["payslip","pay slip","payroll","wages"]}
+    "the keys" gives {"also":["key","access code","password"]}
+    Give {"also":[]} when the words are a person's name, a number or a code.
+    """
+
+    /// The words to ask other ways to say for: what the reading says the mail is about, or the typed words when
+    /// nothing was read from them. Nil when there is nothing of that sort: a search for who, when or which sort
+    /// of mail only, words that are all names in this mailbox, or all numbers and codes (a digit in each).
+    public static func alsoTopic(_ plan: MailFindPlan?, typed: String, isName: ((String) -> Bool)? = nil) -> String? {
+        let text: String
+        if let plan, !plan.words.isEmpty { text = plan.words.joined(separator: " ") } else if let plan, plan.hasShape { return nil } else { text = typed }
+        let words = tidy(plain(text)).split(separator: " ").map(String.init)
+        guard !words.isEmpty, words.count <= 8 else { return nil }
+        if words.allSatisfy({ word in word.contains(where: \.isNumber) || (isName?(word) ?? false) }) { return nil }
+        return words.joined(separator: " ")
+    }
+
+    /// The other ways to say it, out of a model's answer: each a word or a short phrase, none of them the words
+    /// that were asked about.
+    public static func also(fromModel answer: String, topic: String) -> [String] {
+        var given: [String] = []
+        if let open = answer.firstIndex(of: "{"), let close = answer.lastIndex(of: "}"), open < close,
+           let object = try? JSONSerialization.jsonObject(with: Data(answer[open...close].utf8)) as? [String: Any] {
+            given = (object["also"] as? [Any])?.compactMap { $0 as? String } ?? []
+        } else if let open = answer.firstIndex(of: "["), let close = answer.lastIndex(of: "]"), open < close,
+                  let list = try? JSONSerialization.jsonObject(with: Data(answer[open...close].utf8)) as? [Any] {
+            given = list.compactMap { $0 as? String }
+        }
+        let asked = tidy(plain(topic))
+        let askedWords = Set(asked.split(separator: " ").map(String.init))
+        var out: [String] = []
+        for entry in given where entry.count <= 60 && !entry.contains("%") && !entry.contains("\"") {
+            let phrase = tidy(plain(entry))
+            let parts = phrase.split(separator: " ")
+            guard !parts.isEmpty, parts.count <= 4, phrase.count >= 2, phrase.count <= 40, phrase != asked, !askedWords.contains(phrase), !out.contains(phrase) else { continue }
+            out.append(phrase)
+            if out.count == alsoLimit { break }
+        }
+        return out
+    }
+
+    /// Letters, digits and what holds a word together. A phrase keeps its spaces.
+    static func tidy(_ text: String) -> String {
+        String(text.unicodeScalars.filter { CharacterSet.alphanumerics.contains($0) || $0 == "-" || $0 == " " || $0 == "@" || $0 == "." || $0 == "_" })
+            .split(separator: " ").joined(separator: " ")
+    }
+
+    /// Lower case, one space between words, no marks around them: how typed words and a model's copy of them are compared.
+    static func plain(_ text: String) -> String {
+        text.lowercased().replacingOccurrences(of: "’", with: "'")
+            .split(whereSeparator: { $0 == " " || $0 == "\n" || $0 == "\t" || $0 == "," || $0 == "?" || $0 == "!" || $0 == "\"" || $0 == "“" || $0 == "”" })
+            .joined(separator: " ")
     }
 }

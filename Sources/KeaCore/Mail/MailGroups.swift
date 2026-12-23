@@ -143,9 +143,7 @@ public struct MailGroupRule: Codable, Equatable, Sendable {
         func tidy(_ all: [String]) -> [String] {
             var seen = Set<String>()
             return all.map { $0.trimmingCharacters(in: CharacterSet(charactersIn: " \t\n\"'“”.,;:")).lowercased() }
-                // "the invoice" is looked for as "invoice".
-                .map { word in ["the ", "a ", "an ", "any ", "all "].first { word.hasPrefix($0) }.map { String(word.dropFirst($0.count)) } ?? word }
-                .filter { $0.count >= 2 && !MailGroupReader.fillers.contains($0) && seen.insert($0).inserted }
+                .filter { $0.count >= 2 && seen.insert($0).inserted }
         }
         let clauses = any.map { MailGroupClause(from: tidy($0.from), subject: tidy($0.subject), words: tidy($0.words), list: tidy($0.list)) }.filter { !$0.isEmpty }
         var unique: [MailGroupClause] = []
@@ -195,30 +193,25 @@ public struct MailGroup: Codable, Identifiable, Equatable, Sendable {
                                  "building.2.fill", "graduationcap.fill", "heart.fill", "star.fill", "bell.fill", "calendar", "cart.fill", "wrench.and.screwdriver.fill"]
 }
 
-/// Turns what a person said about a group into a rule: the Mac's model writes it, and when there is no model
-/// (or it writes nonsense) the words themselves are read.
+/// Turns what a person said about a group into a rule. A model reads the wish; Kea has no word list of its own
+/// for it. With no model, or an answer that is no rule, there is no rule, and the group's card says so.
 public enum MailGroupReader {
-    /// Words that say nothing about which mail is meant.
-    static let fillers: Set<String> = ["put", "all", "the", "emails", "email", "e-mail", "e-mails", "mails", "mail", "from", "into", "this", "section", "group",
-        "in", "to", "and", "of", "my", "me", "messages", "message", "every", "any", "that", "are", "is", "here", "please", "move", "add", "also", "anything",
-        "everything", "sent", "by", "with", "about", "which", "have", "has", "contain", "contains", "containing", "mention", "mentions", "subject", "them",
-        "those", "these", "it", "a", "an", "or", "i", "get", "got", "come", "comes", "coming", "should", "go", "goes", "want", "would", "like", "be", "there",
-        "for", "on", "at", "as", "their", "its", "one", "ones", "stuff", "things", "thing", "too", "only", "just", "new", "old", "inbox", "folder", "kea"]
-
     /// What the model is told. The answer must be JSON and nothing else.
     public static let instructions = """
     You turn one wish about which mails belong in a group into a filter. Answer with JSON only, no other words, in this shape:
-    {"any":[{"from":[],"subject":[],"words":[],"list":[]}],"judge":""}
-    "from": names, mail addresses or domains of senders. "subject": words that must be in the subject. "words": words that must be in the subject or the text. "list": mailing list names.
+    {"any":[{"from":[],"words":[],"subject":[],"list":[]}],"judge":""}
+    "from": names, mail addresses or domains of senders. "words": words that must be in the subject or the text. "subject": words that must be in the subject line. "list": mailing list names.
     A mail fits when one entry of "any" fits. An entry fits when every list in it that is not empty has one match. So put senders that are alternatives into separate entries only when they need different words; otherwise list them together in "from".
-    Use only names and words that are in the wish. Do not invent domains or addresses. Leave out small words like "the".
-    For "about X" or "mentioning X" use "words". Use "subject" only when the wish says subject or title.
+    Copy names and words from the wish. Do not invent domains or addresses. Leave out the words that only ask or point, like "put", "all", "the", "mail", "into", "this", "group".
+    For "about X" or "mentioning X" use "words". Use "subject" only when the wish itself says subject or title.
+    A wish that is one bare name, like "YouTrack", can mean who sends it or what it says: give two entries, one with it in "from" and one with it in "words".
+    When the wish names a sender or an exact word, "judge" stays "".
     When the wish says what a mail does or means (it asks for something, invites, complains, is urgent) and names no sender and no exact word, do not pick words out of it. Write the wish as one yes-or-no question about a single mail into "judge" and leave "any" empty.
     Examples:
     Wish: put all the emails from youtrack into this section
-    {"any":[{"from":["youtrack"],"subject":[],"words":[],"list":[]}],"judge":""}
+    {"any":[{"from":["youtrack"],"words":[],"subject":[],"list":[]}],"judge":""}
     Wish: anything from Jon Park about the invoice
-    {"any":[{"from":["jon park"],"subject":[],"words":["invoice"],"list":[]}],"judge":""}
+    {"any":[{"from":["jon park"],"words":["invoice"],"subject":[],"list":[]}],"judge":""}
     Wish: mails that ask me for money
     {"any":[],"judge":"Does this mail ask the reader for money?"}
     """
@@ -228,7 +221,7 @@ public enum MailGroupReader {
         guard let old, !old.isEmpty, let data = try? JSONEncoder().encode(old), let json = String(data: data, encoding: .utf8) else {
             return "The wish: \(said)"
         }
-        return "The group has this filter now: \(json)\nThe person wants to change it. Their words: \(said)\nAnswer with the whole new filter."
+        return "The group has this filter now: \(json)\nThe person wants to change it. Their words: \(said)\nAnswer with the whole new filter: keep what is there unless their words take it out."
     }
 
     /// Reads a model's answer. Nil when it is no usable rule.
@@ -237,77 +230,6 @@ public enum MailGroupReader {
               let rule = try? JSONDecoder().decode(MailGroupRule.self, from: Data(answer[start...end].utf8)) else { return nil }
         let clean = rule.cleaned()
         return clean.isEmpty ? nil : clean
-    }
-
-    /// Reads the wish without a model. "put all the emails from youtrack into this section" becomes: from "youtrack".
-    public static func guess(_ said: String, changing old: MailGroupRule? = nil) -> MailGroupRule {
-        var from: [String] = [], words: [String] = [], subject: [String] = [], loose: [String] = []
-        // Words in quotes are meant word for word.
-        var rest = said
-        for mark in [("\"", "\""), ("“", "”")] {
-            while let open = rest.range(of: mark.0), let close = rest.range(of: mark.1, range: open.upperBound..<rest.endIndex) {
-                words.append(String(rest[open.upperBound..<close.lowerBound]))
-                rest.removeSubrange(open.lowerBound..<close.upperBound)
-            }
-        }
-        enum Slot { case from, words, subject, none }
-        var slot = Slot.none
-        // Words that follow each other are one name or one phrase: "jon park", "production api".
-        var phrase: [String] = []
-        func close() {
-            guard !phrase.isEmpty else { return }
-            let text = phrase.joined(separator: " ")
-            phrase = []
-            switch slot {
-            case .from: from.append(text)
-            case .words: words.append(text)
-            case .subject: subject.append(text)
-            case .none: loose.append(text)
-            }
-        }
-        let spaced = rest.replacingOccurrences(of: ",", with: " , ").replacingOccurrences(of: ";", with: " , ")
-        let tokens = spaced.split(whereSeparator: { " \n\t!?()".contains($0) }).map { String($0).trimmingCharacters(in: CharacterSet(charactersIn: ".:'’")) }
-        for token in tokens where !token.isEmpty {
-            let lower = token.lowercased()
-            switch lower {
-            case ",", "and", "or": close(); continue
-            case "from", "by": close(); slot = .from; continue
-            case "about", "containing", "contains", "contain", "mention", "mentions", "mentioning", "saying": close(); slot = .words; continue
-            case "subject", "titled", "title": close(); slot = .subject; continue
-            default: break
-            }
-            // An address or a domain is a sender wherever it stands.
-            let plain = lower.unicodeScalars.allSatisfy { CharacterSet.alphanumerics.contains($0) || ".-_@".unicodeScalars.contains($0) }
-            if plain, lower.contains("@") || (lower.contains(".") && lower.unicodeScalars.contains(where: { CharacterSet.letters.contains($0) })) {
-                close()
-                from.append(lower)
-                continue
-            }
-            if fillers.contains(lower) {
-                // "into this section" ends what was being named; a small word inside a phrase does not.
-                if ["into", "in", "to", "here", "this", "section", "group", "folder"].contains(lower) { close(); slot = .none }
-                continue
-            }
-            phrase.append(lower)
-        }
-        close()
-        var clauses: [MailGroupClause] = []
-        let named = MailGroupClause(from: from, subject: subject, words: words)
-        if !named.isEmpty { clauses.append(named) }
-        if named.isEmpty, !loose.isEmpty {
-            // A bare word ("YouTrack") can be who sends it or what it says: both are taken.
-            clauses.append(MailGroupClause(from: loose))
-            clauses.append(MailGroupClause(words: loose))
-        } else if !loose.isEmpty, from.isEmpty {
-            clauses[0].words += loose
-        }
-        var rule = MailGroupRule(any: clauses)
-        if let old, !old.isEmpty {
-            // A change adds to what is there, unless it starts over ("only …").
-            let startsOver = said.lowercased().hasPrefix("only ") || said.lowercased().contains("instead")
-            if !startsOver { rule = MailGroupRule(any: old.any + rule.any, judge: old.judge) }
-        }
-        return rule.cleaned()
     }
 
     /// Keeps a model honest: a sender or a word it wrote must be in what the person said (or in the rule
@@ -321,29 +243,15 @@ public enum MailGroupReader {
         return MailGroupRule(any: clauses, judge: rule.judge).cleaned()
     }
 
-    /// Turns a model's answer into the rule to use. The words themselves are read when the model gave nothing
-    /// usable, or when it asked to judge each mail although the wish names its senders plainly.
-    public static func rule(from answer: String?, said: String, changing old: MailGroupRule? = nil) -> (rule: MailGroupRule, byModel: Bool) {
-        let read = guess(said, changing: old)
-        guard let answer, var parsed = parse(answer) else { return (read, false) }
-        // "About the invoice" means the mail, not only its subject line, unless the subject was asked for.
-        let lower = said.lowercased()
-        if !lower.contains("subject"), !lower.contains("title") {
-            parsed.any = parsed.any.map { clause in
-                var clause = clause
-                clause.words += clause.subject
-                clause.subject = []
-                return clause
-            }
-        }
+    /// Turns a model's answer into the rule to use. Nil when the model gave nothing usable: no answer, no JSON,
+    /// or only senders and words that are not in what the person said.
+    public static func rule(from answer: String?, said: String, changing old: MailGroupRule? = nil) -> MailGroupRule? {
+        guard let answer, let parsed = parse(answer) else { return nil }
         let firm = grounded(parsed, in: said, old: old)
-        if firm.any.isEmpty {
-            // Only a question for each mail is left. Plain senders in the wish beat that.
-            let plain = guess(said)
-            if plain.any.contains(where: { !$0.from.isEmpty }) && plain.any.count == 1 { return (read, false) }
-            return firm.isEmpty ? (read, false) : (firm, true)
-        }
-        return (firm, true)
+        // The model named senders or words and none of them was said: its question for each mail is as made up
+        // as they were. Better no rule than a group that fills with the wrong mail.
+        if firm.any.isEmpty, !parsed.any.isEmpty { return nil }
+        return firm.isEmpty ? nil : firm
     }
 
     /// The question one mail is judged with.

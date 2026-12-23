@@ -54,7 +54,7 @@ struct MailSidebarPage: View {
                         .foregroundStyle(theme.ink.opacity(0.6))
                     }
                     .buttonStyle(RowButtonStyle())
-                    .help("Add another mail address. Gmail, Outlook, iCloud, or any IMAP or POP server.")
+                    .help("Add another mail address. Gmail, Outlook, iCloud, or any IMAP, POP or JMAP server.")
                     SidebarHeader(text: "Smart")
                     row(.needsReply)
                     row(.waiting)

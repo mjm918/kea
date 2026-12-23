@@ -82,7 +82,7 @@ and the people in them are made up.
 
 ### Mail, built in
 
-The Mail button sits in the top bar. Add Gmail, Outlook, iCloud or any other account, with IMAP or POP.
+The Mail button sits in the top bar. Add Gmail, Outlook, iCloud or any other account, with IMAP, POP or JMAP (your own JMAP server works too, by its web address).
 
 <table>
   <tr>
@@ -120,16 +120,22 @@ The Mail button sits in the top bar. Add Gmail, Outlook, iCloud or any other acc
 - **One list for all inboxes.** Every row names its account. Group by day or by account, and point at a row to
   archive, delete, snooze or mark it read.
 - **Smart lists**: Needs Reply, Waiting on Others, Snoozed, Send Later, and a screener for new senders.
-- **Groups you make by saying what goes in them**, like "put all the mail from YouTrack in here".
-- **Search in plain words**, like "that thing Mira wrote me about the keys". Then select everything it found.
+- **A model reads every mail to sort it.** It says what the mail is, if someone waits for your answer, and why
+  in one line you can read. Move a mail by hand and it learns your taste. Sign-in codes are never shown to a model.
+- **Groups you make by saying what goes in them**, like "put all the mail from YouTrack in here". A model turns
+  your words into the rule, and Kea shows it to you first.
+- **Search in plain words**, like "that thing Mira wrote me about the keys". Words are found in any form
+  ("payslips" finds "Payslip") the moment you type. Then the model on your Mac reads what you asked for, and adds
+  mail that says it another way under **Close in Meaning** ("salary" also finds a payslip). It sees your words
+  only, never your mail.
 - **Saved replies** for answers you send often, and **Write for Me** in your own voice.
 - **Quiet new-mail signs.** A count on the Dock icon and one banner for a burst of mail. You pick the sound, and
   the default is none.
 - **Old servers work too**: POP only, or no encryption at all. Kea warns you first and marks that account with
   an open lock.
 - **Private by default.** Summaries, sorting and short answers are made on your Mac. A model outside your Mac
-  reads mail only for the accounts where you turned that on. Saved mail is locked with a key in your Keychain,
-  and remote pictures and trackers are blocked.
+  reads mail only for the accounts where you turned that on, and sorts new mail only where you turned that on
+  too. Saved mail is locked with a key in your Keychain, and remote pictures and trackers are blocked.
 
 ### Tabs that stay tidy
 
@@ -324,7 +330,7 @@ answers what it can, right on your Mac.
 
 | Folder | What is in it |
 | --- | --- |
-| `Sources/KeaCore` | Plugins, looks, safety rules, the ad filter converter, MCP server, the Claude client and the other AI providers, mail (IMAP, POP, SMTP, sorting, rules), vault crypto, download planning. No UI. |
+| `Sources/KeaCore` | Plugins, looks, safety rules, the ad filter converter, MCP server, the Claude client and the other AI providers, mail (IMAP, POP, JMAP, SMTP, sorting, rules), vault crypto, download planning. No UI. |
 | `Sources/Kea` | The app: window, tabs, panels, Mail, the PDF editor, settings and every built-in feature. |
 | `Sources/kea-cli` | The `kea` command that agents use. |
 | `Tests` | `swift test` |

@@ -32,92 +32,120 @@ public struct MailSorted: Equatable, Sendable {
     }
 }
 
-/// Sorts mail by fast rules: headers first, words second. No AI.
+/// Sorts mail by the facts it carries, with no model and without reading what it says: who it is from, how it
+/// was addressed, and what the servers and programs that handled it wrote into its headers.
+///
+/// What a mail is about is not decided here. Whether it is a receipt, a trip, a newsletter or an offer, and
+/// whether a person waits for an answer, is for a model that reads it (`MailSortCheck`). Kea keeps no lists of
+/// words for that. Two things stay with these rules: the facts in the headers, which a model may not talk away,
+/// and sign-in mail, whose code is handed to web pages and so is never a model's call.
 public enum MailSort: Sendable {
+    /// An address no person reads, by the names mail systems themselves give such addresses.
     private static let machineSender = MailPattern(
-        #"^(?:no[\-_.]?reply|do[\-_.]?not[\-_.]?reply|noreply[\-_.a-z0-9]*|mailer[\-_.]?daemon|postmaster|bounces?|notifications?|notify|alerts?|updates?|auto[\-_.]?confirm|automated|system|robot|bot)(?:[+\-_.].*)?$"#)
-    private static let shopSender = MailPattern(#"^(?:receipts?|billing|invoices?|orders?|payments?|bookings?|reservations?|tickets?|e-?tickets?|confirmations?|itinerar(?:y|ies)|travel|flights?|trips?|check-?in|shipping|shipment-tracking|store|sales)(?:[+\-_.].*)?$"#)
-    private static let receiptWords = MailPattern(
-        #"(?<![a-z])(?:receipt|invoice|order confirmation|order confirmed|your order|order (?:#|no|number)|payment (?:received|confirmation|successful|receipt)|thank you for your (?:purchase|order|payment)|thanks for your (?:purchase|order|payment)|purchase confirmation|tax invoice|resit|rechnung|bestellbestätigung|ihre bestellung|facture|votre commande|recibo|factura|tu pedido|ricevuta|pesanan anda|發票|发票|領収書)(?![a-z])"#)
-    private static let amount = MailPattern(
-        #"(?:US\$|A\$|C\$|S\$|HK\$|NZ\$|[$€£¥₹₩]|(?<![a-z])(?:usd|eur|gbp|myr|sgd|aud|cad|inr|jpy|chf|cny|hkd|nzd|sek|nok|dkk|rm|rs\.?)(?![a-z]))\s?[0-9][0-9.,]*+|(?<![0-9.,])[0-9][0-9.,]*+\s?(?:[€£¥₹₩]|(?:usd|eur|gbp|myr|sgd|aud|cad|inr|jpy|chf|cny|hkd|nzd|sek|nok|dkk)(?![a-z]))"#)
-    private static let travelWords = MailPattern(
-        #"(?<![a-z])(?:flight|itinerary|boarding pass|check[ \-]?in|e-?ticket|booking (?:confirmation|confirmed|reference)|your booking|reservation|your trip|your stay|departure|departs|hotel|train ticket|flug|buchungsbestätigung|vol|réservation|vuelo|reserva|penerbangan|tempahan)(?![a-z])"#)
-    private static let promoWords = MailPattern(
-        #"[0-9]\s?% off|(?<![a-z])(?:sale|discount|deals?|special offer|limited[ \-]time|coupon|promo(?:tion)?|save (?:up to )?[$€£]?[0-9]|free shipping|shop now|buy now|black friday|cyber monday|clearance|flash sale|last chance|rabatt|angebot|soldes|oferta|diskaun|jualan)(?![a-z])"#)
-    private static let newsWords = MailPattern(#"(?<![a-z])(?:newsletter|digest|weekly|daily|monthly|issue #?[0-9]+|edition|roundup|round-up|this week|bulletin)(?![a-z])"#)
+        #"^(?:no[\-_.]?reply|do[\-_.]?not[\-_.]?reply|noreply[\-_.a-z0-9]*|donotreply[\-_.a-z0-9]*|mailer[\-_.]?daemon|postmaster|bounces?)(?:[+\-_.].*)?$"#)
+    /// An address that takes requests for a list server, not mail for a person.
+    private static let machineInbox = MailPattern(#"^(?:unsub[a-z]*|listserv|majordomo)(?:[+\-_.].*)?$|bounce|mailer[\-_.]?daemon"#)
 
-    /// The kind of one mail, with the reason.
+    /// What the headers say about how a mail was sent.
+    private struct Sent {
+        var listWhy = ""
+        var auto = ""
+        var machineBox = false
+        var listMail: Bool { !listWhy.isEmpty }
+        var autoSent: Bool { !auto.isEmpty }
+        /// A list server, a program or an address nobody reads sent it.
+        var byMachine: Bool { listMail || autoSent || machineBox }
+
+        init(_ facts: MailFacts) {
+            let precedence = (facts.header("Precedence") ?? "").lowercased().trimmingCharacters(in: .whitespaces)
+            if facts.header("List-Unsubscribe") != nil { listWhy = "has List-Unsubscribe" }
+            else if facts.header("List-Id") != nil { listWhy = "has List-Id" }
+            else if ["bulk", "list", "junk"].contains(precedence) { listWhy = "Precedence: \(precedence)" }
+            let said = (facts.header("Auto-Submitted") ?? "no").lowercased().trimmingCharacters(in: .whitespaces)
+            if !said.isEmpty, !said.hasPrefix("no") { auto = said }
+            machineBox = machineSender.has(facts.from.mailbox)
+        }
+    }
+
+    /// The kind of one mail as far as its headers tell, with the reason.
     public static func kind(of facts: MailFacts) -> MailSorted {
         if facts.fromMe { return MailSorted(kind: .person, reason: "you wrote it") }
-
+        let sent = Sent(facts)
         let subject = MailText.tidy(facts.subject)
         let words = MailText.tidy(String(facts.words.prefix(20_000)))
-        let mailbox = facts.from.mailbox
-        let precedence = (facts.header("Precedence") ?? "").lowercased().trimmingCharacters(in: .whitespaces)
-        let auto = (facts.header("Auto-Submitted") ?? "no").lowercased().trimmingCharacters(in: .whitespaces)
-        let hasListId = facts.header("List-Id") != nil
-        let hasUnsubscribe = facts.header("List-Unsubscribe") != nil
-        let bulk = ["bulk", "list", "junk"].contains(precedence)
-        let autoSent = !auto.isEmpty && !auto.hasPrefix("no")
-        let machine = machineSender.has(mailbox)
-        let listMail = hasListId || hasUnsubscribe || bulk
-        let automated = listMail || autoSent || machine || shopSender.has(mailbox)
-
-        // 1. Codes and sign-in links come first: they are the reason the mail exists. That is only ever true of
-        // mail a machine sent for that one thing. A talk between people is never it, whatever words and numbers
-        // it holds: an answer, a forward, a mail to several readers, a mail that quotes an older one. Nor is an
-        // invitation: its "passcode" opens a meeting.
         let talk = isTalk(facts, subject: subject, words: words)
+
+        // 1. Sign-in mail: a one-time code or a sign-in link is the reason the mail exists. That is only ever true
+        // of mail a machine sent for that one thing. A talk between people is never it, whatever words and numbers
+        // it holds: an answer, a forward, a mail to several readers, a mail that quotes an older one. Nor is an
+        // invitation: its "passcode" opens a meeting. This is a guard, not a sorting by words: what it lets
+        // through is offered to web pages, so it stays strict and stays here.
         if !talk, !eventSubject.has(subject), !eventBody.has(words) {
-            // A sender with no machine's name must at least write like one: say the code or link runs out, or
+            // A sender with no machine's signs must at least write like one: say the code or link runs out, or
             // name the code in the subject. A file sent along is a person's doing.
             let files = (facts.header("Content-Type") ?? "").lowercased().contains("multipart/mixed")
-            let machineLike = automated || (!files && MailSigns.soundsAutomatic(words))
+            let machineLike = sent.byMachine || (!files && MailSigns.soundsAutomatic(words))
             if let code = MailSigns.code(in: facts),
-               automated || (code.sure == .strong && !files && (machineLike || MailSigns.namesCode(subject))) {
+               sent.byMachine || (code.sure == .strong && !files && (machineLike || MailSigns.namesCode(subject))) {
                 return MailSorted(kind: .code, reason: "one-time code")
             }
             if machineLike, MailSigns.signInLink(in: facts) != nil { return MailSorted(kind: .code, reason: "sign-in link") }
         }
 
-        // 2. Trips, then receipts. A trip mail often has a total too, so trips go first.
-        let travelInSubject = travelWords.has(subject)
-        let travelInBody = Set(travelWords.all(in: words).map { $0[0].lowercased() }).count
-        if automated, travelInSubject || travelInBody >= 2, !promoWords.has(subject) {
-            return MailSorted(kind: .travel, reason: "flight or booking words", sure: travelInSubject && travelInBody >= 2)
-        }
-        let hasAmount = amount.has(words) || amount.has(subject)
-        if hasAmount, !promoWords.has(subject), receiptWords.has(subject) || (automated && receiptWords.has(words)) {
-            return MailSorted(kind: .receipt, reason: "receipt words with an amount", sure: automated && receiptWords.has(subject))
+        // 2. List mail. Whether it sells, tells or only reports is in its words, so that is a model's to say.
+        // Until one has read it: what an address nobody reads sent is a report, the rest is mail to read.
+        if sent.listMail {
+            if sent.machineBox { return MailSorted(kind: .notification, reason: "\(sent.listWhy), sender is \(facts.from.mailbox)", sure: false) }
+            return MailSorted(kind: .newsletter, reason: sent.listWhy, sure: false)
         }
 
-        // 3. List mail: selling, telling, or just reporting.
-        if listMail {
-            let why = hasUnsubscribe ? "has List-Unsubscribe" : hasListId ? "has List-Id" : "Precedence: \(precedence)"
-            // List mail is where the words fool the rules most: what sells, what tells and what only reports
-            // look alike. Only the plain cases are final.
-            let sales = promoWords.all(in: words).count
-            if promoWords.has(subject) || sales >= 2 {
-                return MailSorted(kind: .promotion, reason: "\(why), sale words", sure: promoWords.has(subject) && sales >= 2)
-            }
-            let newsy = newsWords.has(subject) || newsWords.has(facts.from.name) || newsWords.has(mailbox)
-            if machine, !newsy { return MailSorted(kind: .notification, reason: "\(why), sender is \(mailbox)", sure: false) }
-            return MailSorted(kind: .newsletter, reason: why, sure: newsy)
-        }
+        // 3. Other mail a machine sent.
+        if sent.autoSent { return MailSorted(kind: .notification, reason: "Auto-Submitted: \(sent.auto)", sure: false) }
+        if sent.machineBox { return MailSorted(kind: .notification, reason: "sender is \(facts.from.mailbox)", sure: false) }
 
-        // 4. Other machine mail.
-        if autoSent { return MailSorted(kind: .notification, reason: "Auto-Submitted: \(auto)") }
-        if machine { return MailSorted(kind: .notification, reason: "sender is \(mailbox)", sure: false) }
-        // No sign of a machine is not yet a sign of a person: plenty of shops and services send plain mail. An
+        // 4. No sign of a machine is not yet a sign of a person: plenty of shops and services send plain mail. An
         // answer, a forward or a mail to several readers is a talk between people.
         return MailSorted(kind: .person, reason: "no bulk signs", sure: talk)
     }
 
+    /// What shows that a machine sent this mail, in plain words, or nil when nothing does. A model that reads the
+    /// mail may say what kind of machine mail it is. It may not call it a person's mail.
+    public static func machineHand(_ facts: MailFacts) -> String? {
+        if facts.fromMe { return nil }
+        let sent = Sent(facts)
+        if facts.header("List-Id") != nil || facts.header("List-Unsubscribe") != nil { return "it came through a mailing list" }
+        if sent.listMail { return "it is bulk mail" }
+        if sent.autoSent { return "its headers say it was sent automatically" }
+        if sent.machineBox { return "its sender address is one nobody reads" }
+        return nil
+    }
+
+    /// True for mail you sent that no person will answer: every address it went to is one nobody reads.
+    public static func sentToMachine(to: [MailPerson]) -> Bool {
+        !to.isEmpty && to.allSatisfy(machineAddress)
+    }
+
+    /// True for an address no person reads: its name says so, or it is a made-up token.
+    static func machineAddress(_ person: MailPerson) -> Bool {
+        let box = person.mailbox
+        if machineSender.has(box) || machineInbox.has(box) { return true }
+        if box.count >= 40 { return true }
+        // Letters and digits mixed again and again ("1axczk6f3k9q2") are a token, not a name. "ana.reyes84" is a name.
+        var turns = 0
+        var last: Bool?
+        for one in box.unicodeScalars where CharacterSet.alphanumerics.contains(one) {
+            let digit = CharacterSet.decimalDigits.contains(one)
+            if let last, last != digit { turns += 1 }
+            last = digit
+        }
+        return box.count >= 12 && turns >= 4
+    }
+
     // MARK: Threads
 
-    /// True when the ball is with the user: the last message of the thread is from someone else, a person,
-    /// addressed straight to the user (To, not only Cc), and it asks something.
+    /// True when the ball is with the user: the last message of the thread is from someone else, nothing shows a
+    /// machine sent it, it is addressed straight to the user (To, not only Cc), and it holds a question.
+    /// This is the first guess, until a model has read the mail.
     public static func needsReply(thread: [MailFacts]) -> Bool {
         guard let last = latest(thread), !last.fromMe, last.toMe else { return false }
         return kind(of: last).kind == .person && asks(last)
@@ -138,6 +166,33 @@ public enum MailSort: Sendable {
         for message in thread where best == nil || message.date >= best!.date { best = message }
         return best
     }
+
+    private static let question = MailPattern(#"[\p{L}\p{N}\)\]"'’”]\s?[?？؟]"#)
+
+    /// The part of a mail the sender wrote now: no quoted lines, nothing under the mail it answers, no signature.
+    /// The mail reader's own cut is used; no list of words is kept here for it.
+    static func fresh(_ text: String) -> String {
+        MIMEText.withoutQuote(MailText.tidy(text)).split(separator: "\n", omittingEmptySubsequences: false)
+            .filter { !$0.trimmingCharacters(in: .whitespaces).hasPrefix(">") }.joined(separator: "\n")
+    }
+
+    /// True when the fresh part of a mail holds a question: a question mark after a word. Whether it truly asks
+    /// the reader for something is in its words, and a model says that.
+    static func asks(_ facts: MailFacts) -> Bool {
+        let own = MailText.hideAddresses(fresh(facts.words))
+        if question.has(own) { return true }
+        // A question in the subject counts only on a first message: on an answer it is the old question.
+        let subject = MailText.tidy(facts.subject)
+        let answers = answerSubject.has(subject)
+            || ["In-Reply-To", "References"].contains { !(facts.header($0) ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+        return !answers && question.has(subject)
+    }
+
+    // MARK: The sign-in guard's own signs
+
+    // What follows keeps a code or a link away from web pages when a mail is a talk between people or an
+    // invitation. No kind of mail is picked by it. (How a mail program marks an answer's subject also tells
+    // `asks` that a question there is the old one.)
 
     /// An answer or a forward, also behind what a mail filter put in front ("SPAM-LOW: Re: …", "[EXTERNAL] Fwd: …").
     private static let answerSubject = MailPattern(
@@ -161,36 +216,4 @@ public enum MailSort: Sendable {
         if facts.to.count + facts.cc.count > 1 { return true }
         return quoteHead.has(words) || quotedLine.all(in: words).count >= 2
     }
-
-    private static let quoteStart = MailPattern(
-        #"^(?:On .{5,200} wrote:|Am .{5,200} schrieb .{0,80}:|Le .{5,200} a écrit\s*:|El .{5,200} escribió:|Il .{5,200} ha scritto:|Pada .{5,200} menulis:|-{2,}\s*(?:Original|Forwarded) Message\s*-{2,}|_{10,}|From:\s.+|Sent from my .+|-- ?)\s*$"#)
-    private static let question = MailPattern(#"[\p{L}\p{N}\)\]"'’”]\s?[?？؟]"#)
-    private static let request = MailPattern(
-        #"(?<![a-z])(?:(?:can|could|would|will) you|please (?:let me know|send|confirm|review|share|advise|reply|respond|check|take a look|get back|approve|sign)|let me know|get back to me|what do you think|any (?:update|thoughts|news|feedback)|rsvp|waiting (?:for|on) your|looking forward to (?:your|hearing)|do you have time|are you (?:free|available|able))(?![a-z])"#)
-
-    /// The part of a mail the sender wrote now: no quoted lines, nothing under "On … wrote:", no signature.
-    static func fresh(_ text: String) -> String {
-        var kept: [String] = []
-        let lines = MailText.tidy(text).split(separator: "\n", omittingEmptySubsequences: false).map(String.init)
-        for (index, line) in lines.enumerated() {
-            let trimmed = line.trimmingCharacters(in: .whitespaces)
-            if trimmed.hasPrefix(">") { continue }
-            if quoteStart.has(trimmed) || (line == "-- ") { break }
-            // "On Mon, 21 Dec … Dana Reyes" and "wrote:" on the next line.
-            if trimmed.hasPrefix("On "), index + 1 < lines.count, lines[index + 1].trimmingCharacters(in: .whitespaces).hasSuffix("wrote:") { break }
-            kept.append(line)
-        }
-        return kept.joined(separator: "\n")
-    }
-
-    /// True when the fresh part of a mail asks the reader something.
-    static func asks(_ facts: MailFacts) -> Bool {
-        let own = MailText.hideAddresses(fresh(facts.words))
-        if question.has(own) || request.has(own) { return true }
-        // A question in the subject counts only on a first message: on a reply it is the old question.
-        let subject = MailText.tidy(facts.subject)
-        return !replyPrefix.has(subject) && question.has(subject)
-    }
-
-    private static let replyPrefix = MailPattern(#"^\s*(?:re|aw|sv|antw|fw|fwd|tr|wg|rv|回复|答复)\s*[：:]"#)
 }

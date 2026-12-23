@@ -48,6 +48,8 @@ public enum MailServerType: String, Codable, Sendable, CaseIterable {
     case imap
     /// The server only has an inbox. Mail is copied to this Mac, and the other folders live here.
     case pop
+    /// Mail lives on the server like with IMAP, but it is reached over the web (JMAP). The same server sends too.
+    case jmap
 }
 
 /// How an account proves who it is.
@@ -85,12 +87,19 @@ public struct MailAccount: Codable, Identifiable, Equatable, Sendable {
     public var signature: String
     /// Long threads and questions about this account's mail may go to Claude.
     public var claude: Bool
+    /// A model outside this Mac may also read each new mail of this account to sort it. Only counts with `claude` on:
+    /// that switch promises "only when you ask", so reading every mail needs a yes of its own.
+    public var sortOutside: Bool = false
     /// Names the provider's own servers sign their checks with (Authentication-Results). Only these are believed.
     public var trustedServers: [String]
     /// The provider keeps a copy of sent mail by itself (Gmail, Outlook), so Kea must not add a second one.
     public var serverKeepsSent: Bool
-    /// IMAP or POP. For both, the server mail comes from is in `imapHost`, `imapPort` and `imapWire`.
+    /// IMAP, POP or JMAP. For all, the server mail comes from is in `imapHost`, `imapPort` and `imapWire`.
     public var server: MailServerType
+    /// JMAP: the path of the server's session on `imapHost`. Empty means the usual place (/.well-known/jmap).
+    public var jmapPath: String = ""
+    /// JMAP: what is saved as the password is a token, and it is sent as one (Bearer).
+    public var jmapToken: Bool = false
     /// The name to send with, when the sending server wants another one than `user`. Empty means the same.
     public var smtpUser: String
     /// False when the sending server takes mail without a sign-in.
@@ -170,11 +179,17 @@ public struct MailAccount: Codable, Identifiable, Equatable, Sendable {
         popRemoveDeleted = try c.decodeIfPresent(Bool.self, forKey: .popRemoveDeleted) ?? false
         popEveryMinutes = try c.decodeIfPresent(Int.self, forKey: .popEveryMinutes) ?? 5
         quiet = try c.decodeIfPresent(Bool.self, forKey: .quiet) ?? false
+        sortOutside = try c.decodeIfPresent(Bool.self, forKey: .sortOutside) ?? false
         pinned = try c.decodeIfPresent([String: String].self, forKey: .pinned) ?? [:]
+        jmapPath = try c.decodeIfPresent(String.self, forKey: .jmapPath) ?? ""
+        jmapToken = try c.decodeIfPresent(Bool.self, forKey: .jmapToken) ?? false
     }
 
     public var person: MailPerson { MailPerson(name: displayName, address: address) }
     public var isPOP: Bool { server == .pop }
+    public var isJMAP: Bool { server == .jmap }
+    /// JMAP: where the server is, as one web address.
+    public var jmapAddress: JMAPAddress { JMAPAddress(wire: imapWire, host: imapHost, port: imapPort, path: jmapPath) }
     /// The name the sending server gets.
     public var sendUser: String { smtpUser.isEmpty ? user : smtpUser }
     /// True when the password or the mail itself may travel where others on the network can read it.
@@ -350,9 +365,12 @@ public enum MailListQuery: Equatable, Hashable, Sendable {
     case screener
     /// Mail from senders you said no to.
     case screenedOut
+    /// The words as typed: every one must be there.
     case search(String)
-    /// A search read from plain words: who, when, what sort, about what.
+    /// A search a model read from plain words: who, when, what sort, about what.
     case find(MailFindPlan)
+    /// The same search said another way: mail that holds one of the plan's other words.
+    case findClose(MailFindPlan)
     /// Mail sent from this site's domain.
     case site(String)
 }

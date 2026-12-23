@@ -23,10 +23,14 @@ final class MailGroupTests: XCTestCase {
                 headers: headers, hasBody: true)
     }
 
-    // MARK: Reading the words
+    private let youtrack = MailGroupRule(any: [MailGroupClause(from: ["youtrack"])])
+    private let wish = "put all the emails from youtrack into this section"
 
-    func testTheUsersOwnExampleBecomesASenderRule() {
-        let rule = MailGroupReader.guess("put all the emails from youtrack into this section")
+    // MARK: A model's answer
+
+    func testTheUsersOwnExampleBecomesASenderRule() throws {
+        let answer = "Sure. ```json\n{\"any\":[{\"from\":[\"YouTrack\"],\"subject\":[],\"words\":[],\"list\":[]}],\"judge\":\"\"}\n```"
+        let rule = try XCTUnwrap(MailGroupReader.rule(from: answer, said: wish), "words around the JSON do no harm")
         XCTAssertEqual(rule.any, [MailGroupClause(from: ["youtrack"])])
         XCTAssertFalse(rule.needsModel)
         XCTAssertTrue(rule.matches(row("YouTrack", "no-reply@tracker.example", "Issue 4")))
@@ -34,8 +38,9 @@ final class MailGroupTests: XCTestCase {
         XCTAssertFalse(rule.matches(row("Jon Park", "jon@harbor.example", "About youtrack")), "the word in a subject is not the sender")
     }
 
-    func testNamesAndPhrasesStayWhole() {
-        let rule = MailGroupReader.guess("anything from Jon Park or Mira Osei about the production API")
+    func testNamesAndPhrasesStayWhole() throws {
+        let answer = #"{"any":[{"from":["Jon Park","Mira Osei"],"words":["production API"]}],"judge":""}"#
+        let rule = try XCTUnwrap(MailGroupReader.rule(from: answer, said: "anything from Jon Park or Mira Osei about the production API"))
         XCTAssertEqual(rule.any, [MailGroupClause(from: ["jon park", "mira osei"], words: ["production api"])])
         XCTAssertTrue(rule.matches(row("Jon Park", "jon@harbor.example", "Production API cut-over")))
         XCTAssertTrue(rule.matches(row("Mira Osei", "mira@harbor.example", "Monday", snippet: "The production API moves on Sunday.")))
@@ -43,42 +48,33 @@ final class MailGroupTests: XCTestCase {
         XCTAssertFalse(rule.matches(row("Chen Wei", "chen@harbor.example", "Production API")), "the words alone are not enough")
     }
 
-    func testAnAddressOrADomainIsASenderWhereverItStands() {
-        let rule = MailGroupReader.guess("billing@northwind.example and everything of fernhill.example")
-        XCTAssertEqual(rule.any.first?.from, ["billing@northwind.example", "fernhill.example"])
+    func testAnAddressIsThatAddressAndADomainTakesTheHostsUnderIt() {
+        let rule = MailGroupRule(any: [MailGroupClause(from: ["billing@northwind.example", "fernhill.example"])])
         XCTAssertTrue(rule.matches(row("", "billing@northwind.example", "x")))
         XCTAssertFalse(rule.matches(row("", "sales@northwind.example", "x")), "a whole address is that address only")
         XCTAssertTrue(rule.matches(row("", "bo@mail.fernhill.example", "x")), "a domain takes the hosts under it")
         XCTAssertFalse(rule.matches(row("", "bo@notfernhill.example", "x")))
     }
 
-    func testABareWordIsReadBothWays() {
-        let rule = MailGroupReader.guess("YouTrack")
+    func testABareNameCanBeReadBothWays() throws {
+        let answer = #"{"any":[{"from":["YouTrack"]},{"words":["YouTrack"]}],"judge":""}"#
+        let rule = try XCTUnwrap(MailGroupReader.rule(from: answer, said: "YouTrack"))
         XCTAssertEqual(rule.any, [MailGroupClause(from: ["youtrack"]), MailGroupClause(words: ["youtrack"])])
         XCTAssertTrue(rule.matches(row("Jon Park", "jon@harbor.example", "See YouTrack")))
     }
 
-    func testAChangeAddsToTheRuleAndOnlyStartsOver() {
-        let old = MailGroupReader.guess("from youtrack")
-        let more = MailGroupReader.guess("also take mail from the build server", changing: old)
+    func testAChangeMayKeepWhatWasThere() throws {
+        // The model answers with the whole new filter. What it keeps of the old one was not said this time, and still counts.
+        let answer = #"{"any":[{"from":["youtrack"]},{"from":["build server"]}],"judge":""}"#
+        let more = try XCTUnwrap(MailGroupReader.rule(from: answer, said: "also take mail from the build server", changing: youtrack))
         XCTAssertEqual(more.any, [MailGroupClause(from: ["youtrack"]), MailGroupClause(from: ["build server"])])
-        let over = MailGroupReader.guess("only from teamcity", changing: old)
-        XCTAssertEqual(over.any, [MailGroupClause(from: ["teamcity"])])
+        XCTAssertTrue(MailGroupReader.prompt(said: "also builds", changing: youtrack).contains(#""from":["youtrack"]"#))
+        XCTAssertEqual(MailGroupReader.prompt(said: "from youtrack", changing: nil), "The wish: from youtrack")
     }
 
-    func testEmptyWordsMakeNoRule() {
-        XCTAssertTrue(MailGroupReader.guess("put all the mail in here").isEmpty)
+    func testEmptyRulesTakeNoMail() {
         XCTAssertFalse(MailGroupRule().matches(row("A", "a@b.example", "x")), "a rule with nothing in it takes no mail")
         XCTAssertFalse(MailGroupRule(any: [MailGroupClause()]).matches(row("A", "a@b.example", "x")))
-    }
-
-    // MARK: A model's answer
-
-    func testAModelsAnswerIsReadEvenWithWordsAroundIt() {
-        let answer = "Sure. ```json\n{\"any\":[{\"from\":[\"YouTrack\"],\"subject\":[],\"words\":[],\"list\":[]}],\"judge\":\"\"}\n```"
-        let result = MailGroupReader.rule(from: answer, said: "put all the emails from youtrack into this section")
-        XCTAssertTrue(result.byModel)
-        XCTAssertEqual(result.rule.any, [MailGroupClause(from: ["youtrack"])])
     }
 
     func testOneWordWhereAListWasAskedForIsTaken() {
@@ -88,48 +84,36 @@ final class MailGroupTests: XCTestCase {
 
     func testAnInventedDomainIsDropped() {
         let answer = #"{"any":[{"from":["youtrack","youtrack.jetbrains.com","noreply@youtrack.cloud"]}],"judge":""}"#
-        let result = MailGroupReader.rule(from: answer, said: "put all the emails from youtrack into this section")
-        XCTAssertEqual(result.rule.any, [MailGroupClause(from: ["youtrack"])], "only what the person said is kept")
+        XCTAssertEqual(MailGroupReader.rule(from: answer, said: wish)?.any, [MailGroupClause(from: ["youtrack"])], "only what the person said is kept")
     }
 
-    func testAModelThatInventsEverythingFallsBackToTheWords() {
-        let answer = #"{"any":[{"from":["jira.example.com"]}],"judge":""}"#
-        let result = MailGroupReader.rule(from: answer, said: "put all the emails from youtrack into this section")
-        XCTAssertFalse(result.byModel)
-        XCTAssertEqual(result.rule.any, [MailGroupClause(from: ["youtrack"])])
-    }
-
-    func testNonsenseFromAModelFallsBackToTheWords() {
+    func testWithNoUsableAnswerThereIsNoRule() {
+        // No model, no answer, no JSON, nothing in it: Kea does not read the words itself. The card says a group needs a model.
+        XCTAssertNil(MailGroupReader.rule(from: nil, said: "from youtrack"))
         for answer in ["", "I cannot help with that.", "{not json}", #"{"any":[],"judge":""}"#] {
-            let result = MailGroupReader.rule(from: answer, said: "from youtrack")
-            XCTAssertFalse(result.byModel, answer)
-            XCTAssertEqual(result.rule.any, [MailGroupClause(from: ["youtrack"])], answer)
+            XCTAssertNil(MailGroupReader.rule(from: answer, said: "from youtrack"), answer)
         }
-        XCTAssertFalse(MailGroupReader.rule(from: nil, said: "from youtrack").byModel)
+        // Everything in it was made up.
+        XCTAssertNil(MailGroupReader.rule(from: #"{"any":[{"from":["jira.example.com"]}],"judge":""}"#, said: wish))
+        // Made-up senders next to a question for each mail: the question is not trusted either.
+        XCTAssertNil(MailGroupReader.rule(from: #"{"any":[{"from":["jira.example.com"]}],"judge":"Is this from a tracker?"}"#, said: wish))
     }
 
-    func testAboutMeansTheWholeMailUnlessTheSubjectWasAskedFor() {
-        let answer = #"{"any":[{"from":["jon park"],"subject":["the invoice"]}],"judge":""}"#
-        let about = MailGroupReader.rule(from: answer, said: "anything from Jon Park about the invoice").rule
+    func testTheSubjectIsOnlyTheSubjectWhenTheModelSaysSo() throws {
+        let about = try XCTUnwrap(MailGroupReader.rule(from: #"{"any":[{"from":["jon park"],"words":["invoice"]}],"judge":""}"#, said: "anything from Jon Park about the invoice"))
         XCTAssertEqual(about.any, [MailGroupClause(from: ["jon park"], words: ["invoice"])])
-        let subject = MailGroupReader.rule(from: answer, said: "from Jon Park with the invoice in the subject").rule
+        XCTAssertTrue(about.matches(row("Jon Park", "jon@harbor.example", "Hello", snippet: "The invoice is attached.")))
+        let subject = try XCTUnwrap(MailGroupReader.rule(from: #"{"any":[{"from":["jon park"],"subject":["invoice"]}],"judge":""}"#, said: "from Jon Park with invoice in the subject"))
         XCTAssertEqual(subject.any, [MailGroupClause(from: ["jon park"], subject: ["invoice"])])
+        XCTAssertFalse(subject.matches(row("Jon Park", "jon@harbor.example", "Hello", snippet: "The invoice is attached.")))
     }
 
-    func testAQuestionForEachMailIsKeptWhenNoSenderWasNamed() {
+    func testAQuestionForEachMailIsKeptWhenNoSenderWasNamed() throws {
         let answer = #"{"any":[],"judge":"Does this mail ask the reader for money?"}"#
-        let result = MailGroupReader.rule(from: answer, said: "mails that ask me for money")
-        XCTAssertTrue(result.byModel)
-        XCTAssertTrue(result.rule.needsModel)
-        XCTAssertTrue(result.rule.any.isEmpty)
-        XCTAssertFalse(result.rule.matches(row("A", "a@b.example", "Pay me")), "a question is not answered by the rule itself")
-    }
-
-    func testPlainSendersBeatAQuestionForEachMail() {
-        let answer = #"{"any":[],"judge":"Is this mail from YouTrack?"}"#
-        let result = MailGroupReader.rule(from: answer, said: "put all the emails from youtrack into this section")
-        XCTAssertFalse(result.rule.needsModel, "a rule that needs no model is used when the words name the sender")
-        XCTAssertEqual(result.rule.any, [MailGroupClause(from: ["youtrack"])])
+        let rule = try XCTUnwrap(MailGroupReader.rule(from: answer, said: "mails that ask me for money"))
+        XCTAssertTrue(rule.needsModel)
+        XCTAssertTrue(rule.any.isEmpty)
+        XCTAssertFalse(rule.matches(row("A", "a@b.example", "Pay me")), "a question is not answered by the rule itself")
     }
 
     func testYesAndNo() {
@@ -149,7 +133,7 @@ final class MailGroupTests: XCTestCase {
     }
 
     func testTheRuleInPlainWords() {
-        XCTAssertEqual(MailGroupReader.guess("from youtrack").words, "Mail from anyone with “youtrack” in the sender’s name or address.")
+        XCTAssertEqual(youtrack.words, "Mail from anyone with “youtrack” in the sender’s name or address.")
         XCTAssertEqual(MailGroupRule(any: [MailGroupClause(from: ["fernhill.example"], subject: ["issue"])]).words,
                        "Mail from anyone at fernhill.example, with “issue” in the subject.")
         XCTAssertTrue(MailGroupRule(judge: "Does it ask for money?").words.contains("The model on this Mac decides"))
@@ -160,7 +144,7 @@ final class MailGroupTests: XCTestCase {
         XCTAssertEqual(group.notice, "")
         XCTAssertFalse(group.keepOut)
         XCTAssertTrue(group.rule.isEmpty)
-        let again = try JSONDecoder().decode(MailGroup.self, from: JSONEncoder().encode(MailGroup(name: "A", rule: MailGroupReader.guess("from youtrack"), notice: "never", keepOut: true)))
+        let again = try JSONDecoder().decode(MailGroup.self, from: JSONEncoder().encode(MailGroup(name: "A", rule: youtrack, notice: "never", keepOut: true)))
         XCTAssertEqual(again.rule.any, [MailGroupClause(from: ["youtrack"])])
         XCTAssertEqual(again.notice, "never")
         XCTAssertTrue(again.keepOut)
@@ -183,7 +167,7 @@ final class MailGroupTests: XCTestCase {
 
     func testAGroupHoldsWhatItsRuleTakesAndTheInboxKeepsItToo() {
         let (store, ids) = filled()
-        let rule = MailGroupReader.guess("from youtrack")
+        let rule = youtrack
         let fits = store.inboxMail().filter { rule.matches($0) }.map(\.id)
         XCTAssertEqual(Set(fits), [ids[0], ids[2]])
         store.setGroupMail("g1", ids: fits)

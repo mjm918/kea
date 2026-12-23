@@ -572,16 +572,15 @@ enum MailSmartPanel {
         if state.panelOpen { MailSmart.summarise(MailModel.shared.messages, askedFor: true) }
     }
 
-    /// Return in the search field: a question is answered from your mail, anything else stays a search.
+    /// Return in the search field. Words that end in a question mark are a question, answered from your mail.
+    /// Anything else stays a search. The mark is the person's own sign; Kea keeps no list of words that ask.
     /// - Returns: true when the words were a question and went to Ask.
     @discardableResult
     static func askIfQuestion(_ text: String) -> Bool {
-        let plain = text.lowercased().trimmingCharacters(in: .whitespaces)
-        // "find invoices from northwind" asks for a list, not for an answer: the search shows it.
-        if !plain.hasSuffix("?"), ["find ", "show ", "list "].contains(where: { plain.hasPrefix($0) }), MailFind.read(plain)?.hasShape == true { return false }
-        guard MailSmart.isQuestion(text) else { return false }
+        let asked = text.trimmingCharacters(in: .whitespaces)
+        guard asked.count > 3, let last = asked.last, "?？؟".contains(last) else { return false }
         MailModel.shared.composer = nil
-        MailSmart.askMail(text.trimmingCharacters(in: .whitespaces))
+        MailSmart.askMail(asked)
         return true
     }
 }
@@ -841,6 +840,8 @@ final class MailIndexing {
         let store = MailModel.shared.store
         guard store.isOpen else { return }
         task = Task.detached(priority: .utility) { [weak self] in
+            // First the word index that knows a word in its other forms: mail saved before it was there is read into it.
+            while !Task.isCancelled, store.fillStems() { try? await Task.sleep(nanoseconds: 15_000_000) }
             var last: Int64 = -1
             while !Task.isCancelled, MailMeaning.ready {
                 let batch = store.withoutMeaning(limit: 48)

@@ -246,7 +246,10 @@ public enum AIPlanner {
     ///   - macRoom: about what Apple's model can read in one go.
     ///   - outsideAllowed: every account whose mail is in the text lets a model outside this Mac read it.
     ///     A model on this Mac needs no such leave.
-    public static func pick(job: AIJob, choice: AIChoice, length: Int, macReady: Bool, macRoom: Int, ready: [AIReady], outsideAllowed: Bool) -> AIPick? {
+    ///   - preferOutside: the person asked for a model outside this Mac to do this job (sorting an account's mail).
+    ///     Automatic then takes one where it may, and not Apple's small model first.
+    public static func pick(job: AIJob, choice: AIChoice, length: Int, macReady: Bool, macRoom: Int, ready: [AIReady], outsideAllowed: Bool,
+                            preferOutside: Bool = false) -> AIPick? {
         let usable = ready.filter { $0.onThisMac || outsideAllowed }
         func pick(_ one: AIReady, _ model: String) -> AIPick { AIPick(provider: one.id, kind: one.kind, model: model, outside: !one.onThisMac) }
 
@@ -261,13 +264,14 @@ public enum AIPlanner {
         }
 
         let long = length > macRoom
-        if macReady, !long { return .apple }
+        let far = preferOutside && outsideAllowed && usable.contains { !$0.onThisMac && !$0.small.isEmpty }
+        if macReady, !long, !far { return .apple }
         // Short text with no Apple model: a model on this Mac first, since it is free and private.
         // Long text: the bigger models outside, where the mail may go there.
         let order: [AIKind] = [.claude, .openai, .gemini, .openrouter, .custom, .local]
         let ranked = usable.sorted { a, b in
-            if !long, a.onThisMac != b.onThisMac { return a.onThisMac }
-            if long, a.onThisMac != b.onThisMac { return !a.onThisMac }
+            if !long, !far, a.onThisMac != b.onThisMac { return a.onThisMac }
+            if long || far, a.onThisMac != b.onThisMac { return !a.onThisMac }
             return (order.firstIndex(of: a.kind) ?? 9) < (order.firstIndex(of: b.kind) ?? 9)
         }
         for one in ranked {

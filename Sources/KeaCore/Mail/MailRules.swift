@@ -73,9 +73,82 @@ public enum MailRuleReader {
         while let last = words.last, ["and", "or", "it", "them", ".", "but"].contains(last) || last.allSatisfy({ ".!".contains($0) }) { words.removeLast() }
         while let first = words.first, ["and", "or"].contains(first) { words.removeFirst() }
         let rest = words.joined(separator: " ").trimmingCharacters(in: CharacterSet(charactersIn: " .!"))
-        let when = rest.isEmpty ? MailGroupRule() : MailGroupReader.guess(rest).cleaned()
+        let when = rest.isEmpty ? MailGroupRule() : which(rest)
         return (when, found)
     }
+
+    /// Words that say nothing about which mail is meant.
+    static let fillers: Set<String> = ["put", "all", "the", "emails", "email", "e-mail", "e-mails", "mails", "mail", "from", "into", "this", "section", "group",
+        "in", "to", "and", "of", "my", "me", "messages", "message", "every", "any", "that", "are", "is", "here", "please", "move", "add", "also", "anything",
+        "everything", "sent", "by", "with", "about", "which", "have", "has", "contain", "contains", "containing", "mention", "mentions", "subject", "them",
+        "those", "these", "it", "a", "an", "or", "i", "get", "got", "come", "comes", "coming", "should", "go", "goes", "want", "would", "like", "be", "there",
+        "for", "on", "at", "as", "their", "its", "one", "ones", "stuff", "things", "thing", "too", "only", "just", "new", "old", "inbox", "folder", "kea"]
+
+    /// Reads which mail a rule is about, from its words: "mail from youtrack" becomes: from "youtrack".
+    static func which(_ said: String) -> MailGroupRule {
+        var from: [String] = [], words: [String] = [], subject: [String] = [], loose: [String] = []
+        // Words in quotes are meant word for word.
+        var rest = said
+        for mark in [("\"", "\""), ("“", "”")] {
+            while let open = rest.range(of: mark.0), let close = rest.range(of: mark.1, range: open.upperBound..<rest.endIndex) {
+                words.append(String(rest[open.upperBound..<close.lowerBound]))
+                rest.removeSubrange(open.lowerBound..<close.upperBound)
+            }
+        }
+        enum Slot { case from, words, subject, none }
+        var slot = Slot.none
+        // Words that follow each other are one name or one phrase: "jon park", "production api".
+        var phrase: [String] = []
+        func close() {
+            guard !phrase.isEmpty else { return }
+            let text = phrase.joined(separator: " ")
+            phrase = []
+            switch slot {
+            case .from: from.append(text)
+            case .words: words.append(text)
+            case .subject: subject.append(text)
+            case .none: loose.append(text)
+            }
+        }
+        let spaced = rest.replacingOccurrences(of: ",", with: " , ").replacingOccurrences(of: ";", with: " , ")
+        let tokens = spaced.split(whereSeparator: { " \n\t!?()".contains($0) }).map { String($0).trimmingCharacters(in: CharacterSet(charactersIn: ".:'’")) }
+        for token in tokens where !token.isEmpty {
+            let lower = token.lowercased()
+            switch lower {
+            case ",", "and", "or": close(); continue
+            case "from", "by": close(); slot = .from; continue
+            case "about", "containing", "contains", "contain", "mention", "mentions", "mentioning", "saying": close(); slot = .words; continue
+            case "subject", "titled", "title": close(); slot = .subject; continue
+            default: break
+            }
+            // An address or a domain is a sender wherever it stands.
+            let plain = lower.unicodeScalars.allSatisfy { CharacterSet.alphanumerics.contains($0) || ".-_@".unicodeScalars.contains($0) }
+            if plain, lower.contains("@") || (lower.contains(".") && lower.unicodeScalars.contains(where: { CharacterSet.letters.contains($0) })) {
+                close()
+                from.append(lower)
+                continue
+            }
+            if fillers.contains(lower) {
+                // "into this section" ends what was being named; a small word inside a phrase does not.
+                if ["into", "in", "to", "here", "this", "section", "group", "folder"].contains(lower) { close(); slot = .none }
+                continue
+            }
+            phrase.append(lower)
+        }
+        close()
+        var clauses: [MailGroupClause] = []
+        let named = MailGroupClause(from: from, subject: subject, words: words)
+        if !named.isEmpty { clauses.append(named) }
+        if named.isEmpty, !loose.isEmpty {
+            // A bare word ("YouTrack") can be who sends it or what it says: both are taken.
+            clauses.append(MailGroupClause(from: loose))
+            clauses.append(MailGroupClause(words: loose))
+        } else if !loose.isEmpty, from.isEmpty {
+            clauses[0].words += loose
+        }
+        return MailGroupRule(any: clauses).cleaned()
+    }
+
 
     public static func title(_ act: String, kindName: (String) -> String = { $0.capitalized }) -> String {
         switch act {
