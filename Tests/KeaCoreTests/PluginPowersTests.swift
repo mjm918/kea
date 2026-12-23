@@ -119,6 +119,33 @@ import Testing
         #expect(sent["messages"]?[0]?["content"]?[0]?["text"] == "Capital of France?")
     }
 
+    @Test func aPluginAsksTheProviderTheAssistantRunsOn() async {
+        let transport = FakeTransport([(200, [
+            #"data: {"choices":[{"delta":{"content":"Paris."},"finish_reason":"stop"}]}"#,
+            "data: [DONE]",
+        ])])
+        let host = PluginHost()
+        host.ai.transport = transport
+        host.ai.source = { .other(provider: "local", base: "http://127.0.0.1:1/v1", key: "local-key", model: "m-1") }
+        #expect(host.ai.info()["provider"] == "local")
+        #expect(host.ai.info()["tools"] == true)
+        _ = scriptPlugin(host, permissions: ["ai"], """
+        const item = kea.toolbar.add({ id: 't', title: '', onClick: function () {
+          kea.ai.ask({ system: 'Be short.', prompt: 'Capital of France?' })
+            .then(function (text) { item.set({ title: 'said ' + text }); }, function (e) { item.set({ title: 'failed ' + e.message }); });
+        } });
+        """)
+        press(host)
+        await waitUntil { title(host) != "" }
+        #expect(title(host) == "said Paris.")
+        #expect(transport.headers.first?["Authorization"] == "Bearer local-key")
+        let sent = transport.requests[0]
+        #expect(sent["model"] == "m-1")
+        #expect(sent["messages"]?[0]?["role"] == "system")
+        #expect(sent["messages"]?[1]?["content"] == "Capital of France?")
+        #expect(!title(host).contains("local-key"))
+    }
+
     @Test func anAgentRunsItsToolsAndRemembersTheTalk() async {
         let transport = FakeTransport([
             toolReply([(id: "call_1", name: "add_task", json: [#"{"title":"Buy milk"}"#])]),

@@ -44,6 +44,10 @@ public struct MIMEDraft: Sendable, Equatable, Codable {
     public var timeZone: TimeZone
     /// More headers to write. Headers the draft writes itself (From, Subject, Content-Type…) are skipped.
     public var extraHeaders: [MIMEHeader]
+    /// A calendar text that rides along as one more form of the message: an answer to a meeting invite.
+    public var invite: String?
+    /// What the calendar text is: "REPLY" for an answer.
+    public var inviteMethod: String?
 
     public init(from: MailAddress, to: [MailAddress] = [], cc: [MailAddress] = [], bcc: [MailAddress] = [],
                 replyTo: [MailAddress] = [], subject: String = "", text: String = "", html: String? = nil,

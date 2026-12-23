@@ -101,7 +101,8 @@ public enum MailDigest {
         let message = MIMEMessage.parse(raw)
         let facts = self.facts(of: message, own: own, date: row.date)
         let text = message.text
-        let kind = MailSort.kind(of: facts).kind
+        let sorted = MailSort.kind(of: facts)
+        let kind = sorted.kind
         // Only a code the mail itself names as the code is kept: a loose guess must never be offered to a site.
         var code = MailSigns.code(in: facts).flatMap { $0.sure == .strong ? $0.code : nil } ?? ""
         var link = ""
@@ -110,6 +111,12 @@ public enum MailDigest {
         if code.isEmpty, let found = MailSigns.signInLink(in: facts)?.url, let host = found.host, PublicSuffix.sameSite(facts.from.domain, host) {
             link = found.absoluteString
         }
+        // A number or a link in mail that is not sign-in mail (an answer in a talk, an invitation) is never
+        // offered to a web page.
+        if kind != .code {
+            code = ""
+            link = ""
+        }
         // Mail whose sender the provider could not confirm never feeds a code or a link to a web page.
         if !code.isEmpty || !link.isEmpty, case .failed = MailSenderCheck.check(facts, trustedServers: trusted).verdict {
             code = ""
@@ -117,8 +124,21 @@ public enum MailDigest {
         }
         let own = MIMEText.withoutQuote(text)
         return MailStore.BodyFacts(text: String(text.prefix(200_000)), snippet: MIMEText.snippet(own.isEmpty ? text : own),
-                                   kind: (code.isEmpty && link.isEmpty ? kind : .code).rawValue,
+                                   kind: kind.rawValue,
                                    asks: MailSort.needsReply(thread: [facts]), code: code, link: link,
-                                   hasAttachments: message.attachments.contains { !$0.isInline })
+                                   hasAttachments: message.attachments.contains { !$0.isInline }, kindSure: sorted.sure || kind == .code)
+    }
+
+    /// What the rules say about a saved mail, read again from its source.
+    public static func sorted(_ raw: Data, row: MailRow, own: [String]) -> MailSorted {
+        MailSort.kind(of: facts(of: MIMEMessage.parse(raw), own: own, date: row.date))
+    }
+
+    /// True when a mail came through a list: the signs a list server leaves on it.
+    public static func isListMail(_ row: MailRow) -> Bool {
+        let names = Set(row.headers.keys.map { $0.lowercased() })
+        if names.contains("list-id") || names.contains("list-unsubscribe") { return true }
+        let precedence = row.headers.first { $0.key.lowercased() == "precedence" }?.value.lowercased() ?? ""
+        return ["bulk", "list", "junk"].contains(precedence.trimmingCharacters(in: .whitespaces))
     }
 }

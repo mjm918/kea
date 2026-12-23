@@ -18,7 +18,8 @@ public struct ClaudeConfig: Sendable, Equatable {
     public var hasCredential: Bool { !apiKey.isEmpty || !authToken.isEmpty }
 
     /// Models that take the server-side refusal fallback.
-    static let fallbackModels: Set<String> = ["claude-opus-5-5", "claude-opus-5", "claude-fable-5-2", "claude-fable-5-1", "claude-sonnet-5-5"]
+    static let fallbackModels: Set<String> = ["claude-opus-5-6", "claude-opus-5-5", "claude-opus-5", "claude-fable-5-2", "claude-fable-5-1",
+                                               "claude-sonnet-5-6", "claude-sonnet-5-5"]
 }
 
 public struct ClaudeError: LocalizedError, Equatable {

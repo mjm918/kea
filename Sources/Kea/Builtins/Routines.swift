@@ -52,8 +52,8 @@ final class RoutinesModel {
     func run(_ routine: Routine, fromLink: Bool = false) {
         let app = AppModel.shared
         Task { @MainActor in
-            guard app.hasAPIKey else {
-                app.toast("Routines use the Assistant. Add a Claude key in Settings › Assistant.")
+            guard app.assistantReady else {
+                app.toast("Routines use the Assistant. Set up a model for it in Settings › AI.")
                 (NSApp.delegate as? AppDelegate)?.showSettings(pane: "assistant")
                 return
             }

@@ -110,7 +110,7 @@ enum PluginGuide {
       agent.send(text) → Promise of the answer. The agent keeps the talk, calls its tools as often as it needs, then answers.
       agent.busy     true while it answers (views redraw when it changes)        agent.reset()   forget the talk
       onText(textSoFar) runs while the answer grows; onTool({ name, input }) runs when it uses a tool.
-    The answers come from what the user set in Settings › Assistant: Claude with their key, or Apple's model on the
+    The answers come from what the user set in Settings › AI: Claude with their key, or Apple's model on the
     Mac. With Apple's model (provider "mac") the agent only talks: it has no tools. With "none", send fails with
     words to show the user. Draw the talk with the chat part:
       kea.ui.chat({ messages: [{ role: "user"|"assistant"|"note"|"error", text }], typing, busy, placeholder, starters: ["…"], emptyTitle, onSend(text) })

@@ -351,6 +351,8 @@ public enum MailListQuery: Equatable, Hashable, Sendable {
     /// Mail from senders you said no to.
     case screenedOut
     case search(String)
+    /// A search read from plain words: who, when, what sort, about what.
+    case find(MailFindPlan)
     /// Mail sent from this site's domain.
     case site(String)
 }

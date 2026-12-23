@@ -44,6 +44,14 @@ struct MailPrefs: Codable, Equatable {
     var googleClientID = ""
     var microsoftClientID = ""
     var fastmailClientID = ""
+    /// Rules written in plain words: what to do with mail as it comes in.
+    var rules: [MailRule] = []
+    /// Answers you send often, to drop into a mail with one click.
+    var replies: [MailSavedReply] = []
+    /// A short card each morning: what came overnight and what waits for you.
+    var morningBrief = true
+    /// The day the last morning card was made for, so there is one a day.
+    var briefDay = ""
 
     init() {}
 
@@ -72,15 +80,44 @@ struct MailPrefs: Codable, Equatable {
         googleClientID = try c.decodeIfPresent(String.self, forKey: .googleClientID) ?? ""
         microsoftClientID = try c.decodeIfPresent(String.self, forKey: .microsoftClientID) ?? ""
         fastmailClientID = try c.decodeIfPresent(String.self, forKey: .fastmailClientID) ?? ""
+        rules = ((try? c.decodeIfPresent([MailRule].self, forKey: .rules)) ?? nil) ?? []
+        replies = ((try? c.decodeIfPresent([MailSavedReply].self, forKey: .replies)) ?? nil) ?? []
+        morningBrief = try c.decodeIfPresent(Bool.self, forKey: .morningBrief) ?? true
+        briefDay = try c.decodeIfPresent(String.self, forKey: .briefDay) ?? ""
     }
 
     private enum OldKeys: String, CodingKey { case notify }
 }
 
 /// A list you can pick in the Mail sidebar.
+/// A way to narrow the list on screen.
+enum MailFilter: String, CaseIterable {
+    case all, unread, files, people
+
+    /// The row in the filter menu.
+    var title: String {
+        switch self {
+        case .all: "All Mail"
+        case .unread: "Unread Only"
+        case .files: "With Files"
+        case .people: "From People Only"
+        }
+    }
+
+    /// What the list says while the filter is on.
+    var words: String {
+        switch self {
+        case .all: ""
+        case .unread: "Unread only"
+        case .files: "With files only"
+        case .people: "From people only"
+        }
+    }
+}
+
 enum MailPlace: Hashable {
     case inbox(String?)
-    case needsReply, waiting, snoozed, sendLater
+    case needsReply, waiting, snoozed, sendLater, followUps
     case kind(String)
     /// A group the person made, by its id.
     case group(String)
@@ -97,6 +134,7 @@ enum MailPlace: Hashable {
         case .waiting: "Waiting on Others"
         case .snoozed: "Snoozed"
         case .sendLater: "Send Later"
+        case .followUps: "Follow-ups"
         case .kind("person"): "People"
         case .kind("receipt"): "Receipts"
         case .kind("travel"): "Travel"
@@ -127,6 +165,7 @@ enum MailPlace: Hashable {
         case .waiting: "hourglass"
         case .snoozed: "moon.fill"
         case .sendLater: "clock.fill"
+        case .followUps: "bell.badge.fill"
         case .kind("person"): "person.fill"
         case .kind("receipt"): "doc.text.fill"
         case .kind("travel"): "airplane"
@@ -189,8 +228,22 @@ final class MailModel {
     @ObservationIgnored var onAccountsChange: (() -> Void)?
 
     /// The list on screen.
-    var place: MailPlace = .inbox(nil) { didSet { if place != oldValue { openID = nil; composer = nil; reload() } } }
+    var place: MailPlace = .inbox(nil) { didSet { if place != oldValue { openID = nil; composer = nil; selection = []; reload() } } }
     private(set) var threads: [MailThreadRow] = []
+    /// Conversations picked with ⌘-click, ⇧-click or ⌘A, by row id. Empty: what you do is about the open one.
+    var selection: Set<String> = []
+    /// Where a ⇧-click run starts, and where ⇧↑ and ⇧↓ have got to.
+    @ObservationIgnored var anchorID: String?
+    @ObservationIgnored var cursorID: String?
+    /// The last thing done to conversations, while Undo can still take it back.
+    var done: MailDone?
+    @ObservationIgnored var doneTask: Task<Void, Never>?
+    /// How the search on screen was read, for the line over its results.
+    var found: MailFound?
+    /// The plan a search in plain words was read into. Nil: an ordinary search for words.
+    @ObservationIgnored var findPlan: MailFindPlan?
+    /// A model's reading of words this Mac could not make sense of, kept for as long as they stay typed.
+    @ObservationIgnored var modelFind: (typed: String, plan: MailFindPlan)?
     /// Conversations in the inbox that wait for your answer: shown first.
     private(set) var needsReply: Set<String> = []
     /// The conversation open in the reader, by its row id.
@@ -207,7 +260,17 @@ final class MailModel {
     private(set) var checked: [String: Date] = [:]
     private(set) var screenerCount = 0
     var searchText = "" { didSet { if searchText != oldValue { searchChanged() } } }
-    var unreadOnly = false { didSet { if unreadOnly != oldValue { reload() } } }
+    /// Narrows the list on screen. It stays on from list to list until it is turned off, and the list says so.
+    var filter = MailFilter.all { didSet { if filter != oldValue { reload() } } }
+    /// ⇧⌘U: the unread filter, on or off.
+    var unreadOnly: Bool {
+        get { filter == .unread }
+        set { filter = newValue ? .unread : .all }
+    }
+    /// The account to show opened in Settings › Mail, when "Edit Account…" was picked in the sidebar.
+    var editing: String?
+    /// How many conversations the list on screen holds before the filter narrows it.
+    private(set) var unfiltered = 0
     /// The message being written, in the reader's place.
     var composer: MailComposer?
     private(set) var outbox: [MailOutgoing] = []
@@ -228,6 +291,16 @@ final class MailModel {
     var snoozeAsk = 0
     /// Senders whose remote pictures are shown for this one look at a mail.
     var picturesOnce: Set<Int64> = []
+    /// Reminders for mail you sent: the ones without an answer first.
+    var followUps: [MailFollowUp] = []
+    /// The morning card over the inbox. Nil when there is none to show.
+    var brief: MailBrief?
+    /// Goes up when an invite was answered, so its card shows the answer.
+    var inviteStamp = 0
+    /// New mail a rule told to keep still, or to always speak up.
+    @ObservationIgnored var ruleQuiet: Set<Int64> = []
+    @ObservationIgnored var ruleLoud: Set<Int64> = []
+    @ObservationIgnored var extraBeat = 0
 
     @ObservationIgnored private(set) var store: MailStore
     /// Why the mail saved on this Mac cannot be read right now. Nil when all is well.
@@ -327,6 +400,13 @@ final class MailModel {
         startGroups()
         MailIndexing.shared.kick()
         reload()
+        // Mail an older Kea took for sign-in mail is sorted again, once, away from the screen's work.
+        let store = store, own = ownAddresses
+        let trusted = Dictionary(uniqueKeysWithValues: accounts.map { ($0.id, $0.trustedServers) })
+        Task.detached(priority: .utility) { [weak self] in
+            guard store.sortCodesAgain(own: own, trusted: { trusted[$0] ?? [] }) > 0 else { return }
+            await self?.reload()
+        }
         ticker = Task { [weak self] in
             var beats = 0
             while !Task.isCancelled {
@@ -351,6 +431,7 @@ final class MailModel {
         ticker = nil
         if let wakeWatch { NSWorkspace.shared.notificationCenter.removeObserver(wakeWatch) }
         wakeWatch = nil
+        settleDone()
         let old = sessions
         sessions = [:]
         health = [:]
@@ -458,9 +539,9 @@ final class MailModel {
     /// is done here and the server never hears of it.
     func keepsFoldersHere(_ accountID: String) -> Bool { account(accountID)?.isPOP == true }
 
-    /// Asks every server for news now.
-    func refresh() {
-        for (id, session) in sessions {
+    /// Asks every server for news now, or one account's.
+    func refresh(_ account: String? = nil) {
+        for (id, session) in sessions where account == nil || account == id {
             health[id] = .working
             Task { await session.sync() }
         }
@@ -472,6 +553,7 @@ final class MailModel {
             MailTies.shared.changed()
             reload()
         case .newMail(let account, let ids):
+            applyRules(to: ids)
             reload()
             MailNotices.arrived(ids, account: account)
             MailBrowserTies.arrived(ids)
@@ -498,14 +580,14 @@ final class MailModel {
         case .needsReply: .needsReply
         case .waiting: .waiting(olderThan: Double(prefs.waitingDays) * 86400)
         case .snoozed: .snoozed
-        case .sendLater: nil
+        case .sendLater, .followUps: nil
         case .kind(let kind): .kind(kind, account: nil)
         case .group(let id): .group(id)
         case .role(let role): .role(role, account: nil)
         case .folder(let account, let path): .mailbox(account: account, path: path)
         case .screener: .screener
         case .screenedOut: .screenedOut
-        case .search: .search(searchText)
+        case .search: findPlan.map { .find($0) } ?? .search(searchText)
         }
     }
 
@@ -514,6 +596,10 @@ final class MailModel {
     @ObservationIgnored var groupStamp = ""
     /// The Mac's model is being asked which mail fits a group.
     @ObservationIgnored var judging: Task<Void, Never>?
+    /// A model on this Mac is taking a second look at mail the rules only guessed about.
+    @ObservationIgnored var sorting: Task<Void, Never>?
+    /// Goes up when a rule for a sender changes, so the list of them is read again.
+    var senderKindsStamp = 0
     /// The card for making or changing a group, while it is open.
     var grouping: MailGroupDraft?
 
@@ -530,13 +616,23 @@ final class MailModel {
     func reload() {
         outbox = store.outbox()
         groupNewMail()
+        if place == .search { readSearch() } else if found != nil { found = nil; findPlan = nil; modelFind = nil }
         if let query = query(for: place) {
             var rows = store.threads(query, limit: 400)
-            if unreadOnly { rows = rows.filter { $0.unread > 0 } }
+            unfiltered = rows.count
+            switch filter {
+            case .all: break
+            case .unread: rows = rows.filter { $0.unread > 0 }
+            case .files: rows = rows.filter(\.hasAttachments)
+            case .people: rows = rows.filter { $0.latest.kind == "person" }
+            }
             threads = rows
         } else {
             threads = []
+            unfiltered = 0
         }
+        if !selection.isEmpty { selection.formIntersection(Set(threads.map(\.id))) }
+        if found != nil { found?.count = threads.count }
         if case .inbox = place {
             needsReply = Set(store.threads(.needsReply, limit: 100).map(\.id))
         } else {
@@ -549,6 +645,8 @@ final class MailModel {
         next[.waiting] = store.count(.waiting(olderThan: Double(prefs.waitingDays) * 86400))
         next[.snoozed] = store.count(.snoozed)
         next[.sendLater] = outbox.filter { $0.state != "draft" && ($0.sendAt.timeIntervalSinceNow > Double(prefs.undoSeconds) + 1 || $0.state == "failed") }.count
+        followUps = store.followUps()
+        next[.followUps] = followUps.filter(\.isDue).count
         next[.kind("newsletter")] = store.count(.kind("newsletter", account: nil), unreadOnly: true)
         for group in prefs.groups { next[.group(group.id)] = store.count(.group(group.id), unreadOnly: true) }
         next[.role("drafts")] = store.count(.role("drafts", account: nil)) + outbox.filter { $0.state == "draft" }.count
@@ -589,7 +687,7 @@ final class MailModel {
     }
 
     /// The list is cut up by account, as picked in the title's menu.
-    var groupsByAccount: Bool { prefs.listGroup == "account" && listSpansAccounts && place != .sendLater }
+    var groupsByAccount: Bool { prefs.listGroup == "account" && listSpansAccounts && place != .sendLater && place != .followUps }
 
     /// Rows name their account when the list mixes accounts and its groups do not say it.
     var rowsNameAccount: Bool { listSpansAccounts && !groupsByAccount }
@@ -606,7 +704,7 @@ final class MailModel {
     }
 
     /// The conversation after this one in the list, to move on to when this one is filed away.
-    private func neighbour(of id: String) -> String? {
+    func neighbour(of id: String) -> String? {
         guard let index = threads.firstIndex(where: { $0.id == id }) else { return nil }
         if threads.indices.contains(index + 1) { return threads[index + 1].id }
         return index > 0 ? threads[index - 1].id : nil
@@ -677,11 +775,11 @@ final class MailModel {
 
     // MARK: Doing things to mail
 
-    private func mails(of thread: MailThreadRow) -> [MailRow] {
+    func mails(of thread: MailThreadRow) -> [MailRow] {
         store.messages(thread: thread.latest.thread, account: thread.latest.account, withTrash: true)
     }
 
-    private func push(_ account: String) {
+    func push(_ account: String) {
         guard let session = sessions[account] else { return }
         Task { await session.flush() }
     }
@@ -714,11 +812,6 @@ final class MailModel {
         reload()
     }
 
-    /// Moves a conversation's mail out of where it is, to the folder with this role.
-    private func file(_ thread: MailThreadRow, to role: String, from roles: Set<String>, done: String) {
-        file(account: thread.latest.account, thread: thread.latest.thread, to: role, from: roles, done: done)
-    }
-
     /// The same for a conversation that is not in the list on screen: one named by a banner.
     private func file(account: String, thread key: String, to role: String, from roles: Set<String>, done: String?) {
         let id = account + "\u{1}" + key
@@ -735,7 +828,7 @@ final class MailModel {
     }
 
     /// Moves one conversation in the saved mail and notes it for the server. False when there was nothing to move.
-    private func move(account: String, thread key: String, to role: String, from roles: Set<String>) -> Bool {
+    func move(account: String, thread key: String, to role: String, from roles: Set<String>) -> Bool {
         guard let target = store.mailbox(account: account, role: role) ?? (role == "archive" ? store.mailbox(account: account, role: "all") : nil) else { return false }
         let all = store.messages(thread: key, account: account, withTrash: true)
         let moving = all.flatMap { store.copies(of: $0) }.filter { roles.contains($0.role) && $0.mailbox != target.path }
@@ -782,7 +875,7 @@ final class MailModel {
     }
 
     func archive(_ thread: MailThreadRow) {
-        file(thread, to: "archive", from: ["inbox"], done: "Archived")
+        file([thread], to: "archive")
     }
 
     /// Archives the conversation one mail belongs to: from a banner, or from the card under the Mail button.
@@ -818,33 +911,37 @@ final class MailModel {
             alert.addButton(withTitle: "Cancel")
             alert.buttons.first?.hasDestructiveAction = true
             guard alert.runModal() == .alertFirstButtonReturn else { return }
-            let gone = mails(of: thread).filter { $0.role == "trash" }
-            if here {
-                if alsoThere { store.popDoom(messages: gone.map(\.id)) }
-            } else {
-                for mail in gone { store.addPending(account: mail.account, mailbox: mail.mailbox, uid: mail.uid, kind: "delete") }
-            }
             let next = neighbour(of: thread.id)
-            store.removeNow(ids: gone.map(\.id))
-            push(thread.latest.account)
+            deleteForGood([thread])
             if openID == thread.id { openID = next }
             reload()
             return
         }
-        file(thread, to: "trash", from: ["inbox", "archive", "all", "sent", "drafts", "junk", ""], done: "Moved to Trash")
+        file([thread], to: "trash")
+    }
+
+    /// Removes conversations that sit in Trash, here and (as the account is set up) on the server. Asks nothing.
+    func deleteForGood(_ rows: [MailThreadRow]) {
+        for thread in rows {
+            let account = thread.latest.account
+            let gone = mails(of: thread).filter { $0.role == "trash" }
+            if keepsFoldersHere(account) {
+                if self.account(account)?.popRemoveDeleted == true { store.popDoom(messages: gone.map(\.id)) }
+            } else {
+                for mail in gone { store.addPending(account: mail.account, mailbox: mail.mailbox, uid: mail.uid, kind: "delete") }
+            }
+            store.removeNow(ids: gone.map(\.id))
+        }
+        for account in Set(rows.map(\.latest.account)) { push(account) }
     }
 
     /// Puts an archived or trashed conversation back in the inbox.
     func moveToInbox(_ thread: MailThreadRow) {
-        file(thread, to: "inbox", from: ["archive", "trash", "junk", ""], done: "Moved to the inbox")
+        file([thread], to: "inbox")
     }
 
     func snooze(_ thread: MailThreadRow, until: Date?) {
-        let next = until == nil ? nil : neighbour(of: thread.id)
-        store.snooze(thread: thread.latest.thread, account: thread.latest.account, until: until)
-        if until != nil, openID == thread.id { openID = next }
-        reload()
-        if let until { app.toast("Snoozed until " + MailFormat.when(until)) }
+        snooze([thread], until: until)
     }
 
     /// Yes or no to a sender who never wrote before.
@@ -885,9 +982,19 @@ final class MailModel {
 
     func cancelOutgoing(_ out: MailOutgoing, reopen: Bool) {
         guard store.outbox().contains(where: { $0.id == out.id && $0.state != "sending" }) else { return }
+        let remind = store.plannedFollowUp(id: out.id)
         store.removeOutgoing(id: out.id)
+        store.removeFollowUp(id: out.id)
         if undoable?.id == out.id { undoable = nil }
-        if reopen { composer = MailComposer(reopening: out) }
+        if out.id.hasPrefix("invite-") {
+            // An answer to an invite is not a mail to edit: taking it back means you did not answer.
+            store.removeInviteAnswer(out: out.id)
+            inviteStamp += 1
+        } else if reopen {
+            let again = MailComposer(reopening: out)
+            again.remindDays = remind
+            composer = again
+        }
         reload()
     }
 
@@ -912,6 +1019,8 @@ final class MailModel {
                 do {
                     try await session.send(out)
                     self.store.removeOutgoing(id: out.id)
+                    // The days of a follow-up reminder count from when the mail really left.
+                    self.store.startFollowUp(id: out.id)
                     if out.answering != 0 { self.store.setFlag("\\Answered", on: true, ids: [out.answering]) }
                 } catch {
                     let why = (error as? LocalizedError)?.errorDescription ?? error.localizedDescription
@@ -927,6 +1036,7 @@ final class MailModel {
             reload()
             MailNotices.woke(woke.count)
         }
+        extrasTick(now)
     }
 
     /// Seconds left to undo the mail that was just sent.

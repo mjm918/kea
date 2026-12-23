@@ -84,6 +84,9 @@ enum MailNotices {
         guard prefs.tellAbout != "nothing", mail.account(row.account)?.quiet != true else { return .silent }
         // A sender you told to stay out stays out.
         guard mail.store.verdict(for: row.from.address) != "no" else { return .silent }
+        // A rule you wrote goes before everything Kea would pick by itself.
+        if mail.ruleQuiet.contains(row.id) { return .silent }
+        if mail.ruleLoud.contains(row.id) { return .banner }
         // A group, or a sort of mail, that you told to always speak up or to keep still.
         switch mail.noticeWish(for: row) {
         case "never": return .silent
@@ -243,6 +246,27 @@ enum MailNotices {
         content.interruptionLevel = passive ? .passive : .active
         content.userInfo = ["mail": NSNumber(value: rows[0].id), "mails": rows.map { NSNumber(value: $0.id) }]
         UNUserNotificationCenter.current().add(UNNotificationRequest(identifier: id, content: content, trigger: nil))
+    }
+
+    /// Mail you sent that nobody answered in the time you set.
+    static func noAnswer(_ due: [MailFollowUp]) {
+        guard let first = due.first, mail.prefs.tellAbout != "nothing" else { return }
+        let who = first.people.first ?? "them"
+        let title = due.count == 1 ? "No answer yet from \(who)" : "\(due.count) mails have no answer yet"
+        let body = due.count == 1 ? (first.subject.isEmpty ? "(no subject)" : first.subject) : "They are under Follow-ups in Mail."
+        #if DEBUG
+        DebugState.mailNotes.append("followup | \(title) | \(body)")
+        #endif
+        if inFront { AppModel.shared.toast(due.count == 1 ? title + ": " + body : title) }
+        guard !testing, !inFront else { return }
+        askMac()
+        let content = UNMutableNotificationContent()
+        content.title = String(title.prefix(120))
+        content.body = String(body.prefix(300))
+        content.threadIdentifier = "kea.mail"
+        content.interruptionLevel = .passive
+        content.userInfo = ["mail": NSNumber(value: 0)]
+        UNUserNotificationCenter.current().add(UNNotificationRequest(identifier: "mail-followup-\(Int(Date().timeIntervalSince1970))", content: content, trigger: nil))
     }
 
     /// Snoozed conversations came back.

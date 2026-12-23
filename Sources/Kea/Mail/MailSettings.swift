@@ -71,7 +71,7 @@ struct MailPane: View {
                     Text(claudeNote).foregroundStyle(.secondary)
                 } label: {
                     Text("Long threads and Ask")
-                    Text("Uses your Claude key when a mail is too long for the Mac’s model. You turn it on for each account above.")
+                    Text("Uses a bigger model from Settings › AI when a mail is too long for the Mac’s model. You turn it on for each account above.")
                 }
                 Toggle(isOn: $mail.prefs.fillCodes) {
                     Text("Fill sign-in codes from mail")
@@ -91,6 +91,10 @@ struct MailPane: View {
             } header: {
                 Text("Private by default")
             }
+
+            MailSenderRules()
+            MailRulesSettings()
+            MailRepliesSettings()
 
             Section {
                 Picker(selection: $mail.prefs.tellAbout) {
@@ -118,6 +122,11 @@ struct MailPane: View {
                     Text("No Mac banner then. The card leaves by itself after 5 seconds.")
                 }
                 .disabled(mail.prefs.tellAbout == "nothing")
+                Toggle(isOn: $mail.prefs.morningBrief) {
+                    Text("Morning card")
+                    Text("A short card over your inbox each morning: what came in overnight and what waits for you. Counted on this Mac. No banner, no sound.")
+                }
+                .onChange(of: mail.prefs.morningBrief) { _, _ in mail.refreshBrief() }
                 Picker(selection: $mail.prefs.sound) {
                     Text("None").tag("")
                     Divider()
@@ -183,12 +192,15 @@ struct MailPane: View {
             }
         }
         .formStyle(.grouped)
+        // "Edit Account…" in the Mail sidebar opens this pane with that account's details showing.
+        .onAppear { showEditing() }
+        .onChange(of: mail.editing) { _, _ in showEditing() }
         .onChange(of: mail.prefs) { _, _ in mail.reloadSoon() }
     }
 
     private var claudeNote: String {
         let on = mail.accounts.filter(\.claude).count
-        if !app.hasAPIKey { return "No Claude key" }
+        if !AIHub.shared.hasOutside { return "No provider set up" }
         return on == 0 ? "Off" : (on == mail.accounts.count ? "On" : "On for \(on) of \(mail.accounts.count)")
     }
 
@@ -235,10 +247,11 @@ struct MailPane: View {
             }
         }
         Toggle(isOn: bound.claude) {
-            Text("Let Claude read long threads from this account")
-            Text(app.hasAPIKey ? "Only when you ask for a summary or ask a question, and only the mails it needs." : "Add a Claude key under Assistant first.")
+            Text("Let AI outside this Mac read mail from this account")
+            Text(AIHub.shared.hasOutside ? "Claude, or another provider you added. Only when you ask for a summary or ask a question, and only the mails it needs. A model on this Mac needs no leave."
+                 : "Add a provider under Settings › AI first. A model on this Mac needs no leave.")
         }
-        .disabled(!app.hasAPIKey)
+        .disabled(!AIHub.shared.hasOutside)
         if account.provider == "other" {
             LabeledContent {
                 Button("Servers and Password…") { fix(account) }.controlSize(.small)
@@ -279,15 +292,15 @@ struct MailPane: View {
         app.browser.window?.makeKeyAndOrderFront(nil)
     }
 
+    private func showEditing() {
+        guard let id = mail.editing else { return }
+        mail.editing = nil
+        picked = id
+    }
+
     private func remove() {
         guard let id = picked, let account = mail.account(id) else { return }
-        let alert = NSAlert()
-        alert.messageText = "Remove \(account.name) from Kea?"
-        alert.informativeText = "Its mail leaves this Mac and stays on the server. Drafts that only exist in Kea are deleted."
-        alert.addButton(withTitle: "Remove")
-        alert.addButton(withTitle: "Cancel")
-        guard alert.runModal() == .alertFirstButtonReturn else { return }
-        mail.remove(account)
-        picked = nil
+        mail.askToRemove(account)
+        if mail.account(id) == nil { picked = nil }
     }
 }

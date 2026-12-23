@@ -99,6 +99,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         Downloads.shared.stopAll()
         // Attachments opened from Mail were copied out unlocked for the other app to read. They go when Kea goes.
         MailActions.clearOpened()
+        // Mail filed a moment ago is still only hidden, waiting for Undo. Quitting ends the wait: it moves now.
+        MailModel.shared.settleDone()
         model.saveNow(everyTrail: true)
         model.mcp.stop()
     }

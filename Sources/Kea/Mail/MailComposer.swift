@@ -44,6 +44,8 @@ final class MailComposer: Identifiable {
     /// Who wrote it out: "Made on this Mac" or "Made by Claude".
     var writtenBy = ""
     var writing = false
+    /// Days to wait for an answer before Kea reminds you. 0 for no reminder.
+    var remindDays = 0
     @ObservationIgnored private var lastSaved = ""
     @ObservationIgnored private var saver: Task<Void, Never>?
 
@@ -235,53 +237,11 @@ struct MailComposerView: View {
             .padding(.horizontal, 28)
             .padding(.bottom, 12)
 
-            HStack(spacing: 8) {
-                MailAttachMenu(composer: composer)
-                Button { MailSmart.writeForMe(composer) } label: { Label("Write for Me", systemImage: "sparkle") }
-                    .buttonStyle(MailBarStyle())
-                    .disabled(composer.writing)
-                    .help("Type a few words about what to say, then click: Kea writes it out the way you write.")
-                Button("Signature") { MailActions.editSignature(composer) }
-                    .buttonStyle(MailBarStyle())
-                    .help("The lines added under every mail from this account")
-                Spacer(minLength: 8)
-                Menu {
-                    ForEach(MailSnooze.choices(), id: \.title) { choice in
-                        Button(choice.title + "    " + choice.note) { send(at: choice.date) }
-                    }
-                    Divider()
-                    Button("Pick a Date and Time…") { laterOpen = true }
-                } label: {
-                    HStack(spacing: 5) {
-                        Text("Send Later").font(.system(size: 13, weight: .medium))
-                        Image(systemName: "chevron.up.chevron.down").font(.system(size: 8, weight: .semibold)).foregroundStyle(.secondary)
-                    }
-                    .padding(.horizontal, 11).frame(height: 26)
-                    .background(Color.primary.opacity(0.08), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
-                    .contentShape(Rectangle())
-                }
-                .menuStyle(.button).buttonStyle(.plain).menuIndicator(.hidden).fixedSize()
-                .disabled(!canSend)
-                .popover(isPresented: $laterOpen, arrowEdge: .top) {
-                    VStack(alignment: .leading, spacing: 10) {
-                        Text("Send it on").font(.system(size: 13, weight: .medium))
-                        DatePicker("", selection: $later, in: Date()..., displayedComponents: [.date, .hourAndMinute]).labelsHidden().datePickerStyle(.field)
-                        Text("Kea must be open at that time for the mail to go.").font(.system(size: 12)).foregroundStyle(.secondary)
-                        HStack {
-                            Spacer()
-                            Button("Cancel") { laterOpen = false }
-                            Button("Send Later") { laterOpen = false; send(at: later) }.keyboardShortcut(.defaultAction)
-                        }
-                    }
-                    .padding(14)
-                    .frame(width: 280)
-                }
-                // The main button comes last.
-                Button("Send") { send(at: nil) }
-                    .buttonStyle(BarButtonStyle(main: true))
-                    .disabled(!canSend)
-                    .keyboardShortcut(.return, modifiers: .command)
-                    .help(canSend ? "Send (⌘Return). You get \(mail.prefs.undoSeconds) seconds to undo." : "Add someone to send to first")
+            // Wide: every control has its own place. Narrower: the less used ones share one menu, so no word is ever cut.
+            ViewThatFits(in: .horizontal) {
+                bar(.wide)
+                bar(.medium)
+                bar(.tight)
             }
             .padding(.horizontal, 28)
             .frame(height: 52)
@@ -296,6 +256,84 @@ struct MailComposerView: View {
                 }
             }
             return true
+        }
+    }
+
+    private enum BarSize { case wide, medium, tight }
+
+    /// The row of buttons under the mail, at one of three sizes.
+    private func bar(_ size: BarSize) -> some View {
+        HStack(spacing: 8) {
+            MailAttachMenu(composer: composer)
+            if size != .tight {
+                Button { MailSmart.writeForMe(composer) } label: { Label("Write for Me", systemImage: "sparkle").lineLimit(1) }
+                    .buttonStyle(MailBarStyle())
+                    .fixedSize()
+                    .disabled(composer.writing)
+                    .help("Type a few words about what to say, then click: Kea writes it out the way you write.")
+            }
+            if size == .wide {
+                Button("Signature") { MailActions.editSignature(composer) }
+                    .buttonStyle(MailBarStyle())
+                    .fixedSize()
+                    .help("The lines added under every mail from this account")
+                Menu { MailRepliesItems(composer: composer) } label: { MailBarMenuLabel(text: "Replies") }
+                    .menuStyle(.button).buttonStyle(.plain).menuIndicator(.hidden).fixedSize()
+                    .help("Answers you saved, to drop into this mail")
+            } else {
+                Menu {
+                    if size == .tight {
+                        Button("Write for Me") { MailSmart.writeForMe(composer) }.disabled(composer.writing)
+                    }
+                    Button("Signature…") { MailActions.editSignature(composer) }
+                    Menu("Saved Replies") { MailRepliesItems(composer: composer) }
+                    MailRemindItems(composer: composer)
+                } label: {
+                    MailBarMenuLabel(text: "More")
+                }
+                .menuStyle(.button).buttonStyle(.plain).menuIndicator(.hidden).fixedSize()
+                .help("Signature, saved replies, and a reminder if nobody answers")
+            }
+            Spacer(minLength: 8)
+            if size == .wide {
+                Menu { MailRemindItems(composer: composer) } label: {
+                    MailBarMenuLabel(text: MailModel.remindWords(composer.remindDays), minWidth: 150)
+                }
+                .menuStyle(.button).buttonStyle(.plain).menuIndicator(.hidden).fixedSize()
+                .help("Kea tells you if nobody answers this mail in time")
+            }
+            Menu {
+                ForEach(MailSnooze.choices(), id: \.title) { choice in
+                    Button(choice.title + "    " + choice.note) { send(at: choice.date) }
+                }
+                Divider()
+                Button("Pick a Date and Time…") { laterOpen = true }
+            } label: {
+                MailBarMenuLabel(text: "Send Later")
+            }
+            .menuStyle(.button).buttonStyle(.plain).menuIndicator(.hidden).fixedSize()
+            .disabled(!canSend)
+            .popover(isPresented: $laterOpen, arrowEdge: .top) {
+                VStack(alignment: .leading, spacing: 10) {
+                    Text("Send it on").font(.system(size: 13, weight: .medium))
+                    DatePicker("", selection: $later, in: Date()..., displayedComponents: [.date, .hourAndMinute]).labelsHidden().datePickerStyle(.field)
+                    Text("Kea must be open at that time for the mail to go.").font(.system(size: 12)).foregroundStyle(.secondary)
+                    HStack {
+                        Spacer()
+                        Button("Cancel") { laterOpen = false }
+                        Button("Send Later") { laterOpen = false; send(at: later) }.keyboardShortcut(.defaultAction)
+                    }
+                }
+                .padding(14)
+                .frame(width: 280)
+            }
+            // The main button comes last.
+            Button("Send") { send(at: nil) }
+                .buttonStyle(BarButtonStyle(main: true))
+                .fixedSize()
+                .disabled(!canSend)
+                .keyboardShortcut(.return, modifiers: .command)
+                .help(canSend ? "Send (⌘Return). You get \(mail.prefs.undoSeconds) seconds to undo." : "Add someone to send to first")
         }
     }
 
@@ -323,6 +361,7 @@ struct MailComposerView: View {
         }
         let when = time ?? Date().addingTimeInterval(Double(mail.prefs.undoSeconds))
         guard let out = composer.outgoing(sendAt: when) else { return }
+        mail.planFollowUp(for: out, days: composer.remindDays)
         mail.send(out, later: time != nil)
     }
 

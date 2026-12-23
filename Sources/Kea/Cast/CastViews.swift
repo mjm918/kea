@@ -2,8 +2,9 @@ import AppKit
 import KeaCore
 import SwiftUI
 
-/// A tab's TV button. It shows while the tab plays a video a TV can take, beside the speaker, and for as long
-/// as the tab's video is on a TV. Click it to send the video to the TV you used last, or to stop.
+/// A tab's TV button. It shows while the tab plays a video, beside the speaker, and for as long as the tab's
+/// video is on a TV. Click it to send the video to the TV you used last, or to stop. A video Kea cannot send
+/// itself goes the best way there is: YouTube to the TV's own YouTube app, anything else to the AirPlay picker.
 struct TabCast: View {
     let tab: WebTab
     /// The ink to draw with, when it is not the sidebar's.
@@ -13,7 +14,8 @@ struct TabCast: View {
     static func shows(for tab: WebTab) -> Bool {
         let casting = Casting.shared
         if casting.session?.tab === tab { return true }
-        return AppModel.shared.settings.castSuggest && !casting.devices.isEmpty && tab.castable && tab.playingSound
+        guard AppModel.shared.settings.castSuggest, !casting.devices.isEmpty, tab.playingSound else { return false }
+        return tab.castable || tab.hasVideo || YouTubeCast.videoID(of: tab.url) != nil
     }
 
     var body: some View {
@@ -68,6 +70,14 @@ struct CastBar: View {
             .frame(minWidth: 120, maxWidth: 220, alignment: .leading)
             .layoutPriority(1)
             if !starting {
+                if !session.hasRemote {
+                    // The TV's own app plays it and does not say how far it is: pause when it takes that, the
+                    // volume when the TV gives it, and Stop.
+                    if session.canPause {
+                        remote(session.state == .paused ? "play.fill" : "pause.fill", session.state == .paused ? "Play" : "Pause") { casting.togglePlay() }
+                    }
+                    Spacer(minLength: 0)
+                } else {
                 HStack(spacing: 2) {
                     if !session.live {
                         remote("gobackward.10", "Back 10 Seconds") { casting.skip(-10) }
@@ -100,6 +110,7 @@ struct CastBar: View {
                         }
                         .font(theme.font(-2)).monospacedDigit().foregroundStyle(theme.ink2)
                     }
+                }
                 }
                 if let volume = session.volume {
                     HStack(spacing: 5) {

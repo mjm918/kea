@@ -11,6 +11,10 @@ enum MailKeys {
         var flags: NSEvent.ModifierFlags
         /// Needs an open conversation.
         var needsThread = false
+        /// Works on every picked conversation too.
+        var forMany = false
+        /// Listed in the Mail menu. The Edit menu already has an Undo and a Select All.
+        var inMenu = true
         var run: () -> Void
     }
 
@@ -22,16 +26,18 @@ enum MailKeys {
         Key(title: "Reply", key: "r", flags: .command, needsThread: true) { MailActions.reply(all: false) },
         Key(title: "Reply to All", key: "r", flags: [.command, .shift], needsThread: true) { MailActions.reply(all: true) },
         Key(title: "Forward", key: "j", flags: [.command, .shift], needsThread: true) { MailActions.forward() },
-        Key(title: "Archive", key: "a", flags: [.command, .control], needsThread: true) { MailActions.archive() },
-        Key(title: "Move to Trash", key: "\u{8}", flags: .command, needsThread: true) { MailActions.trash() },
-        Key(title: "Flag", key: "l", flags: [.command, .shift], needsThread: true) { MailActions.flag() },
-        Key(title: "Mark as Read or Unread", key: "u", flags: [.command, .option], needsThread: true) { MailActions.toggleRead() },
+        Key(title: "Archive", key: "a", flags: [.command, .control], needsThread: true, forMany: true) { MailActions.archive() },
+        Key(title: "Move to Trash", key: "\u{8}", flags: .command, needsThread: true, forMany: true) { MailActions.trash() },
+        Key(title: "Flag", key: "l", flags: [.command, .shift], needsThread: true, forMany: true) { MailActions.flag() },
+        Key(title: "Mark as Read or Unread", key: "u", flags: [.command, .option], needsThread: true, forMany: true) { MailActions.toggleRead() },
         Key(title: "Snooze…", key: "z", flags: [.command, .control], needsThread: true) { mail.snoozeAsk += 1 },
         Key(title: "Show Unread Only", key: "u", flags: [.command, .shift]) { mail.unreadOnly.toggle() },
         Key(title: "Search Mail", key: "f", flags: .command) { mail.searchFocus += 1 },
         Key(title: "Get New Mail", key: "n", flags: [.command, .option]) { mail.refresh() },
         Key(title: "Attach a File…", key: "a", flags: [.command, .shift]) { if let composer = mail.composer { MailAttachMenu.pickFiles(for: composer) } },
         Key(title: "Undo Send", key: "z", flags: [.command, .shift]) { mail.undoSend() },
+        Key(title: "Undo", key: "z", flags: .command, inMenu: false) { mail.undoDone() },
+        Key(title: "Select All Conversations", key: "a", flags: .command, inMenu: false) { mail.selectAll() },
     ]
 
     static func usable(_ key: Key) -> Bool {
@@ -39,8 +45,13 @@ enum MailKeys {
         switch key.title {
         case "Attach a File…": return mail.composer != nil
         case "Undo Send": return mail.undoable != nil
+        case "Undo": return mail.done != nil
+        case "Select All Conversations": return mail.composer == nil && !mail.threads.isEmpty
         case "New Message", "Search Mail", "Get New Mail", "Show Unread Only": return true
-        default: return mail.composer == nil && (!key.needsThread || mail.openThread != nil)
+        default:
+            if key.forMany, !mail.selection.isEmpty { return true }
+            // Answering is for one conversation.
+            return mail.composer == nil && (!key.needsThread || (mail.openThread != nil && mail.selection.isEmpty))
         }
     }
 
@@ -63,6 +74,8 @@ enum MailKeys {
         guard let key = keys.first(where: { $0.key == typed && $0.flags == flags }) else { return event }
         // In a text box ⌘⌫ deletes to the start of the line and ⇧⌘Z is redo: those stay the box's.
         if typing(in: event.window), key.title == "Move to Trash" || (key.title == "Undo Send" && mail.undoable == nil) { return event }
+        // So do ⌘Z and ⌘A while you type, and ⌘Z when Mail has nothing to take back.
+        if !key.inMenu, typing(in: event.window) || (key.title == "Undo" && mail.done == nil) { return event }
         if usable(key) { key.run() }
         // Used or not, the key never falls through to the page hidden behind Mail.
         return nil
@@ -78,7 +91,7 @@ enum MailKeys {
         }
         menu.addItem(open)
         menu.addItem(.separator())
-        for (index, key) in keys.enumerated() {
+        for (index, key) in keys.enumerated() where key.inMenu {
             if [1, 4, 9, 12].contains(index) { menu.addItem(.separator()) }
             let item = BlockMenuItem(key.title, key: key.key, flags: key.flags) { key.run() }
             item.check = { item in

@@ -2,6 +2,119 @@ import XCTest
 @testable import KeaCore
 
 final class CastTests: XCTestCase {
+    // MARK: YouTube to the TV's own app
+
+    func testYouTubeVideoID() {
+        let id = "dQw4w9WgXcQ"
+        for address in ["https://www.youtube.com/watch?v=\(id)", "https://www.youtube.com/watch?list=PLx&v=\(id)&t=42s", "https://youtu.be/\(id)?si=abc",
+                        "https://m.youtube.com/watch?v=\(id)", "https://www.youtube.com/shorts/\(id)", "https://www.youtube.com/embed/\(id)?autoplay=1",
+                        "https://www.youtube.com/live/\(id)", "https://music.youtube.com/watch?v=\(id)"] {
+            XCTAssertEqual(YouTubeCast.videoID(of: URL(string: address)), id, address)
+        }
+        for address in ["https://www.youtube.com/", "https://www.youtube.com/results?search_query=kea", "https://www.youtube.com/watch?v=short",
+                        "https://www.youtube.com/watch?v=dQw4w9WgXc%3F", "http://www.youtube.com/watch?v=\(id)", "https://youtube.fernhill.example/watch?v=\(id)",
+                        "https://fernhill.example/watch?v=\(id)", "https://www.youtube.com/@fernhill"] {
+            XCTAssertNil(YouTubeCast.videoID(of: URL(string: address)), address)
+        }
+        XCTAssertNil(YouTubeCast.videoID(of: nil))
+        XCTAssertTrue(YouTubeCast.isYouTube(URL(string: "https://www.youtube.com/")))
+        XCTAssertFalse(YouTubeCast.isYouTube(URL(string: "https://fernhill.example/")))
+    }
+
+    func testYouTubeScreenAndPass() throws {
+        let said = try JSONValue.parse(#"{"type":"mdxSessionStatus","data":{"screenId":"scr-1","deviceId":"d"}}"#)
+        XCTAssertEqual(YouTubeCast.screenID(in: said), "scr-1")
+        XCTAssertNil(YouTubeCast.screenID(in: try JSONValue.parse(#"{"type":"mdxSessionStatus","data":{}}"#)))
+        XCTAssertNil(YouTubeCast.screenID(in: try JSONValue.parse(#"{"type":"other","data":{"screenId":"scr-1"}}"#)))
+        XCTAssertEqual(YouTubeCast.tokenBody(screen: "scr 1&x"), "screen_ids=scr%201%26x")
+        XCTAssertEqual(YouTubeCast.token(in: Data(#"{"screens":[{"screenId":"scr-1","loungeToken":"tok-9","expiration":1}]}"#.utf8)), "tok-9")
+        XCTAssertNil(YouTubeCast.token(in: Data(#"{"screens":[]}"#.utf8)))
+        XCTAssertNil(YouTubeCast.token(in: Data("not json".utf8)))
+    }
+
+    func testYouTubeTalk() {
+        // The answer to opening a talk, as YouTube sends it: a count line, then a list of small lists.
+        let answer = """
+            281
+            [[0,["c","SID-abc_123","",8]]
+            ,[1,["S","gs-xyz_456"]]
+            ,[2,["loungeStatus",{"devices":"[]"}]]
+            ]
+            """
+        XCTAssertEqual(YouTubeCast.session(in: answer), YouTubeCast.Session(sid: "SID-abc_123", gsession: "gs-xyz_456"))
+        XCTAssertNil(YouTubeCast.session(in: "[[0,[\"c\",\"SID\",\"\",8]]]"), "both ids are needed")
+        XCTAssertNil(YouTubeCast.session(in: ""))
+
+        XCTAssertEqual(YouTubeCast.bindAddress(nil, request: 0).absoluteString, "https://www.youtube.com/api/lounge/bc/bind?RID=0&VER=8&CVER=1")
+        XCTAssertEqual(YouTubeCast.bindAddress(.init(sid: "S 1", gsession: "g"), request: 3).absoluteString,
+                       "https://www.youtube.com/api/lounge/bc/bind?SID=S%201&gsessionid=g&RID=3&VER=8&CVER=1")
+        XCTAssertEqual(YouTubeCast.openBody(id: "kea-1"),
+                       "device=REMOTE_CONTROL&id=kea-1&name=Kea&mdx-version=3&pairing_type=cast&app=android-phone-13.14.55")
+        XCTAssertEqual(YouTubeCast.playBody(video: "dQw4w9WgXcQ", at: 83.7),
+                       "count=1&ofs=0&req0__sc=setPlaylist&req0_videoId=dQw4w9WgXcQ&req0_currentTime=83&req0_currentIndex=-1&req0_audioOnly=false&req0_listId=")
+        XCTAssertTrue(YouTubeCast.playBody(video: "x", at: -5).contains("req0_currentTime=0&"))
+        XCTAssertEqual(YouTubeCast.sayBody("pause", said: 2), "count=1&ofs=2&req0__sc=pause")
+
+        let playing = #"[[3,["nowPlaying",{"videoId":"dQw4w9WgXcQ","currentTime":"4.2","state":"1"}]]]"#
+        XCTAssertEqual(YouTubeCast.nowPlaying(in: playing), "dQw4w9WgXcQ")
+        XCTAssertNil(YouTubeCast.nowPlaying(in: #"[[3,["nowPlaying",{}]]]"#))
+        XCTAssertNil(YouTubeCast.nowPlaying(in: answer))
+    }
+
+    // MARK: A TV's own door for opening apps
+
+    func testDialAnswers() {
+        let found = "HTTP/1.1 200 OK\r\nCACHE-CONTROL: max-age=1800\r\nLocation: http://192.0.2.7:7678/nservice/\r\nST: urn:dial-multiscreen-org:service:dial:1\r\n\r\n"
+        XCTAssertEqual(DialTV.location(in: found, host: "192.0.2.7")?.absoluteString, "http://192.0.2.7:7678/nservice/")
+        XCTAssertNil(DialTV.location(in: found, host: "192.0.2.8"), "an answer that points at another machine is not followed")
+        XCTAssertNil(DialTV.location(in: "HTTP/1.1 200 OK\r\nLOCATION: https://192.0.2.7/x\r\n\r\n", host: "192.0.2.7"))
+        XCTAssertNil(DialTV.location(in: "HTTP/1.1 200 OK\r\n\r\n", host: "192.0.2.7"))
+
+        XCTAssertEqual(DialTV.apps(from: "http://192.0.2.7:8080/ws/apps", host: "192.0.2.7")?.absoluteString, "http://192.0.2.7:8080/ws/apps/")
+        XCTAssertEqual(DialTV.apps(from: " http://192.0.2.7:8080/ws/apps/ ", host: "192.0.2.7")?.absoluteString, "http://192.0.2.7:8080/ws/apps/")
+        XCTAssertNil(DialTV.apps(from: "http://fernhill.example/apps/", host: "192.0.2.7"))
+        XCTAssertNil(DialTV.apps(from: nil, host: "192.0.2.7"))
+
+        let stopped = #"<?xml version="1.0"?><service xmlns="urn:dial-multiscreen-org:schemas:dial" dialVer="2.2"><name>YouTube</name><options allowStop="true"/><state>stopped</state><link rel="run" href="run"/><additionalData><brand>Fernhill</brand></additionalData></service>"#
+        XCTAssertEqual(DialTV.app(in: stopped), DialTV.App(running: false, canStop: true, screen: nil, run: "run"))
+        let running = #"<service><name>YouTube</name><options allowStop="false"/><state>running</state><link rel="run" href="run1"/><additionalData><screenId>scr-77</screenId><theme>cl</theme></additionalData></service>"#
+        XCTAssertEqual(DialTV.app(in: running), DialTV.App(running: true, canStop: false, screen: "scr-77", run: "run1"))
+        XCTAssertNil(DialTV.app(in: "<html>Not Found</html>"))
+        XCTAssertEqual(DialTV.app(in: #"<service><state>running</state><link rel="run" href="../../x"/></service>"#)?.run, "run", "an odd address is not used")
+
+        XCTAssertEqual(DialTV.youTubeBody(code: "c-1", video: "dQw4w9WgXcQ", at: 12.9), "pairingCode=c-1&v=dQw4w9WgXcQ&t=12")
+    }
+
+    func testOnlyHomeAddressesGetAKnock() {
+        for home in ["192.168.1.20", "10.0.0.7", "172.16.4.1", "172.31.255.254", "169.254.10.3", "127.0.0.1", "100.64.0.9"] {
+            XCTAssertTrue(DialTV.isHome(home), home)
+        }
+        for other in ["8.8.8.8", "172.32.0.1", "172.15.0.1", "192.169.1.1", "100.128.0.1", "192.168.1", "192.168.1.20.5", "192.168.1.256",
+                      "192.168.1.x", "fernhill.example", "192.168.1.20:80", "", "١٩٢.168.1.20", "192.168..20", "0192.168.1.20"] {
+            XCTAssertFalse(DialTV.isHome(other), other)
+        }
+    }
+
+    func testWakingASleepingTV() {
+        let answer = "HTTP/1.1 200 OK\r\nLOCATION: http://192.0.2.7:7678/nservice/\r\nWAKEUP: MAC=02:1a:2b:3c:4d:5e;Timeout=10\r\n\r\n"
+        XCTAssertEqual(DialTV.wake(in: answer), DialTV.Wake(card: [0x02, 0x1a, 0x2b, 0x3c, 0x4d, 0x5e], seconds: 10))
+        XCTAssertEqual(DialTV.wake(in: "wakeup: Timeout=900; MAC=02-1A-2B-3C-4D-5E")?.seconds, 60, "a long wait is cut")
+        XCTAssertEqual(DialTV.wake(in: "WAKEUP: MAC=02:1a:2b:3c:4d:5e")?.seconds, 10)
+        XCTAssertNil(DialTV.wake(in: "HTTP/1.1 200 OK\r\nST: x\r\n\r\n"), "a TV that does not sleep this way")
+        XCTAssertNil(DialTV.wake(in: "WAKEUP: MAC=ff:ff:ff:ff:ff:ff;Timeout=10"), "everybody is not one TV")
+        XCTAssertNil(DialTV.wake(in: "WAKEUP: MAC=00:00:00:00:00:00;Timeout=10"))
+        XCTAssertNil(DialTV.wake(in: "WAKEUP: MAC=01:00:5e:00:00:fb;Timeout=10"), "a group address is not one TV")
+        XCTAssertNil(DialTV.wake(in: "WAKEUP: MAC=02:1a:2b:3c:4d;Timeout=10"))
+        XCTAssertNil(DialTV.wake(in: "WAKEUP: MAC=02:1a:2b:3c:4d:zz;Timeout=10"))
+
+        let packet = DialTV.wakePacket(for: [0x02, 0x1a, 0x2b, 0x3c, 0x4d, 0x5e])
+        XCTAssertEqual(packet.count, 102)
+        XCTAssertEqual(Array(packet.prefix(6)), [UInt8](repeating: 0xFF, count: 6))
+        XCTAssertEqual(Array(packet[6..<12]), [0x02, 0x1a, 0x2b, 0x3c, 0x4d, 0x5e])
+        XCTAssertEqual(Array(packet[96..<102]), [0x02, 0x1a, 0x2b, 0x3c, 0x4d, 0x5e])
+        XCTAssertEqual(DialTV.wakePacket(for: [1, 2, 3]), [])
+    }
+
     func testMessageBytes() {
         let message = CastMessage(namespace: "ns", payload: "{}")
         // Length, then: version 0, "sender-0", "receiver-0", "ns", text payload, "{}".

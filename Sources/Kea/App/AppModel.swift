@@ -102,6 +102,12 @@ struct AppSettings: Codable, Equatable {
     /// What you said when a site asked for the camera, microphone, your location, your screen or notifications:
     /// "allow" or "deny", by "kind|site".
     var sitePermissions: [String: String] = [:]
+    /// AI providers the user added next to Claude and Apple's model. Their keys are in the Keychain.
+    var aiProviders: [AISavedProvider] = []
+    /// The model each job uses, by the job's name: "auto", "apple" or "provider|model".
+    var aiJobs: [String: String] = [:]
+    /// The provider the Assistant runs on. Empty for Claude, with the model picked in `model`.
+    var assistantWith = ""
 
     init() {}
 
@@ -140,6 +146,9 @@ struct AppSettings: Codable, Equatable {
         spotlight = try c.decodeIfPresent(Bool.self, forKey: .spotlight) ?? true
         spotlightHistory = try c.decodeIfPresent(Bool.self, forKey: .spotlightHistory) ?? true
         mastodonServer = try c.decodeIfPresent(String.self, forKey: .mastodonServer) ?? ""
+        aiProviders = try c.decodeIfPresent([AISavedProvider].self, forKey: .aiProviders) ?? []
+        aiJobs = try c.decodeIfPresent([String: String].self, forKey: .aiJobs) ?? [:]
+        assistantWith = try c.decodeIfPresent(String.self, forKey: .assistantWith) ?? ""
         searchSuggestions = try c.decodeIfPresent(Bool.self, forKey: .searchSuggestions) ?? true
         groupTabs = try c.decodeIfPresent(Bool.self, forKey: .groupTabs) ?? true
         cookies = try c.decodeIfPresent(String.self, forKey: .cookies) ?? d.cookies
@@ -288,7 +297,9 @@ final class AppModel: BrowserServices {
     /// Apple's model on this Mac, for questions that need no steps on pages.
     let onDevice = OnDeviceModel()
     /// The Assistant can answer: with a Claude key, or with Apple's model on this Mac.
-    var canAsk: Bool { hasAPIKey || (onDevice.ready && settings.answerWith != "claude") }
+    var canAsk: Bool { assistantReady || (onDevice.ready && settings.answerWith != "claude") }
+    /// A model that can do jobs on pages is set up: Claude with a key, or another provider picked for the Assistant.
+    var assistantReady: Bool { hasAPIKey || AIHub.shared.assistantProvider != nil }
 
     @ObservationIgnored let supportDir: URL
     /// Each tab's way back and forward, kept between runs.
@@ -381,11 +392,14 @@ final class AppModel: BrowserServices {
         host.ai.source = { [unowned self] in
             let key = apiKey()
             let mac = onDevice.ready
+            if let one = AIHub.shared.assistantProvider, !(settings.answerWith == "mac" && mac) {
+                return .other(provider: one.kind.rawValue, base: one.base, key: AIHub.shared.key(one.kind), model: one.model)
+            }
             if !key.isEmpty, !(settings.answerWith == "mac" && mac) {
                 return .claude(ClaudeConfig(apiKey: key, model: settings.model, effort: settings.effort))
             }
             if mac { return .mac }
-            return .none("No model can answer yet. Add a Claude key in Settings › Assistant, or turn on Apple Intelligence on this Mac.")
+            return .none("No model can answer yet. Add a Claude key or another provider in Settings › AI, or turn on Apple Intelligence on this Mac.")
         }
         host.ai.onDevice = { [unowned self] system, prompt, update in
             try await onDevice.reply(prompt, instructions: system, update: update)

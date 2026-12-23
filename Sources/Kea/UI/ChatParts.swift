@@ -89,9 +89,8 @@ extension AssistantModel {
 
     private func sendPress(_ title: String, hidden: String) {
         let app = AppModel.shared
-        let key = app.apiKey()
-        guard !key.isEmpty, !run.state.isActive else { return }
-        run.client.config = ClaudeConfig(apiKey: key, model: app.settings.model, effort: app.settings.effort)
+        guard !run.state.isActive, let client = AIHub.shared.assistantClient() else { return }
+        run.client = client
         run.send(title, hidden: hidden)
         watchRun()
     }

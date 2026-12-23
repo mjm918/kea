@@ -70,7 +70,14 @@ final class PostOncePlugin: NativePlugin {
             var out: [String: String] = [:]
             let key = app.apiKey()
             do {
-                if !key.isEmpty, app.settings.answerWith != "mac" {
+                if app.settings.answerWith != "mac", let other = AIHub.shared.assistantProvider {
+                    // The Assistant runs on another provider: the post is shaped there too.
+                    let client = OpenAIChatClient(base: other.base, key: AIHub.shared.key(other.kind), model: other.model)
+                    let reply = try await client.send(system: PostOnce.instructions, tools: [],
+                                                      messages: [["role": "user", "content": .string(PostOnce.prompt(post, sites: sites))]])
+                    out = PostOnce.parse(reply.text, sites: sites)
+                    shapedBy = other.onThisMac ? "Shaped on this Mac by your local model" : "Shaped by \(other.kind.title)"
+                } else if !key.isEmpty, app.settings.answerWith != "mac" {
                     let client = ClaudeClient(config: ClaudeConfig(apiKey: key, model: app.settings.model, effort: "low"))
                     let reply = try await client.send(system: PostOnce.instructions, tools: [],
                                                       messages: [["role": "user", "content": .string(PostOnce.prompt(post, sites: sites))]])

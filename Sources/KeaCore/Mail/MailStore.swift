@@ -13,6 +13,8 @@ public final class MailStore: @unchecked Sendable {
     private let folder: URL
     private let seal: MailSeal?
     public private(set) var hasWordSearch = false
+    /// Some conversations are held back for Undo right now.
+    private var holding = false
 
     /// The database's file. Its bytes are sealed.
     public static let fileName = "mail.locked"
@@ -115,6 +117,21 @@ public final class MailStore: @unchecked Sendable {
         // Mail the Mac's model was already asked about for a group, so it is asked once.
         exec("CREATE TABLE IF NOT EXISTS group_judged (grp TEXT NOT NULL, message INTEGER NOT NULL, PRIMARY KEY (grp, message)) WITHOUT ROWID")
         exec("CREATE TABLE IF NOT EXISTS senders (address TEXT PRIMARY KEY, verdict TEXT NOT NULL DEFAULT '', pictures INTEGER NOT NULL DEFAULT 0)")
+        // Who decided a mail's kind: '' the rules guessed, 'rule' the rules were sure, 'model', 'you', or 'sender'
+        // (the person's rule for that sender).
+        addColumn("kind_by", to: "messages", "TEXT NOT NULL DEFAULT ''")
+        exec("CREATE TABLE IF NOT EXISTS sender_kinds (address TEXT PRIMARY KEY, kind TEXT NOT NULL) WITHOUT ROWID")
+        // Conversations filed a moment ago, while Undo can still bring them back. A Kea that quit in that moment
+        // never moved them: they show again.
+        exec("CREATE TABLE IF NOT EXISTS held (account TEXT NOT NULL, thread TEXT NOT NULL, PRIMARY KEY (account, thread)) WITHOUT ROWID")
+        exec("CREATE TABLE IF NOT EXISTS invite_answers (uid TEXT PRIMARY KEY, answer TEXT NOT NULL, out TEXT NOT NULL DEFAULT '', at REAL NOT NULL DEFAULT 0) WITHOUT ROWID")
+        // A reminder to look again at a mail you sent. "queued" until the mail has really gone, then "waiting", then "due".
+        exec("""
+        CREATE TABLE IF NOT EXISTS followups (id TEXT PRIMARY KEY, account TEXT NOT NULL, message_id TEXT NOT NULL DEFAULT '',
+            people TEXT NOT NULL DEFAULT '', subject TEXT NOT NULL DEFAULT '', sent REAL NOT NULL DEFAULT 0, due REAL NOT NULL DEFAULT 0,
+            days INTEGER NOT NULL DEFAULT 0, state TEXT NOT NULL DEFAULT 'queued')
+        """)
+        exec("DELETE FROM held")
         exec("""
         CREATE TABLE IF NOT EXISTS people (address TEXT PRIMARY KEY, name TEXT NOT NULL DEFAULT '', written INTEGER NOT NULL DEFAULT 0,
             received INTEGER NOT NULL DEFAULT 0, last REAL NOT NULL DEFAULT 0)
@@ -253,6 +270,7 @@ public final class MailStore: @unchecked Sendable {
         lock.lock(); defer { lock.unlock() }
         let role = queryRows("SELECT role FROM mailboxes WHERE account = ? AND path = ?", [account, mailbox]).first.map { text($0[0]) } ?? ""
         let mine = Set(own.map { $0.lowercased() })
+        let always = Dictionary(queryRows("SELECT address, kind FROM sender_kinds", []).map { (text($0[0]), text($0[1])) }, uniquingKeysWith: { a, _ in a })
         var added: [Int64] = []
         exec("BEGIN")
         for mail in incoming {
@@ -278,6 +296,7 @@ public final class MailStore: @unchecked Sendable {
                   mail.kind, fromMe ? 1 : 0, direct ? 1 : 0, json(mail.headers)])
             let id = sqlite3_last_insert_rowid(db)
             added.append(id)
+            if !fromMe, let kind = always[from] { run("UPDATE messages SET kind = ?, kind_by = 'sender' WHERE id = ?", [kind, id]) }
             if hasWordSearch {
                 let people = ([mail.from] + mail.to + mail.cc).map { $0.name + " " + $0.address }.joined(separator: " ")
                 run("INSERT INTO mail_words (rowid, subject, people, body) VALUES (?, ?, ?, '')", [id, mail.subject, people])
@@ -347,6 +366,127 @@ public final class MailStore: @unchecked Sendable {
         }
         exec("PRAGMA user_version = 1")
         exec("COMMIT")
+    }
+
+    /// Kea up to 0.2.0 took an answer in a talk about a login, or a webinar's passcode, for sign-in mail. Once:
+    /// every mail it sorted as a code or sign-in mail is read again with the rules of now, and a code or link
+    /// kept from mail that is not sign-in mail is dropped.
+    /// - Parameter trusted: for an account, the names its provider signs its sender checks with.
+    /// - Returns: how many mails changed.
+    @discardableResult
+    public func sortCodesAgain(own: [String], trusted: (String) -> [String] = { _ in [] }) -> Int {
+        lock.lock(); defer { lock.unlock() }
+        guard isOpen, (queryRows("PRAGMA user_version", []).first.map { int($0[0]) } ?? 0) < 2 else { return 0 }
+        var changed = 0
+        for old in rows("WHERE kind = 'code'", []) {
+            var kind = old.kind, code = old.code, link = old.link
+            if old.hasBody, let raw = raw(id: old.id) {
+                let facts = MailDigest.facts(raw, row: old, own: own, trusted: trusted(old.account))
+                kind = facts.kind ?? kind
+                code = facts.code
+                link = facts.link
+            } else {
+                // Only its headers are here: they are enough to tell an answer from a mail a machine sent.
+                var headers = old.headers.map { MailHeader($0.key, $0.value) }
+                if !old.inReplyTo.isEmpty { headers.append(MailHeader("In-Reply-To", old.inReplyTo)) }
+                let facts = MailFacts(headers: headers, from: old.from, to: old.to, cc: old.cc, subject: old.subject, date: old.date, mine: own)
+                kind = MailSort.kind(of: facts).kind.rawValue
+                if kind != "code" { code = ""; link = "" }
+            }
+            guard kind != old.kind || code != old.code || link != old.link else { continue }
+            run("UPDATE messages SET kind = ?, code = ?, link = ? WHERE id = ?", [kind, code, link, old.id])
+            changed += 1
+        }
+        exec("PRAGMA user_version = 2")
+        return changed
+    }
+
+    // MARK: Held back for Undo
+
+    /// Hides conversations from every list and count, without moving them. The move itself comes when Undo's time
+    /// is over; until then nothing is told to the server and nothing is lost.
+    public func hold(_ threads: [(account: String, thread: String)]) {
+        lock.lock(); defer { lock.unlock() }
+        for item in threads { run("INSERT OR IGNORE INTO held (account, thread) VALUES (?, ?)", [item.account, item.thread]) }
+        holding = (queryRows("SELECT COUNT(*) FROM held", []).first.map { int($0[0]) } ?? 0) > 0
+    }
+
+    /// Shows held conversations again: Undo, or just before they really move.
+    public func release(_ threads: [(account: String, thread: String)]) {
+        lock.lock(); defer { lock.unlock() }
+        for item in threads { run("DELETE FROM held WHERE account = ? AND thread = ?", [item.account, item.thread]) }
+        holding = (queryRows("SELECT COUNT(*) FROM held", []).first.map { int($0[0]) } ?? 0) > 0
+    }
+
+    public var heldCount: Int {
+        lock.lock(); defer { lock.unlock() }
+        return queryRows("SELECT COUNT(*) FROM held", []).first.map { Int(int($0[0])) } ?? 0
+    }
+
+    // MARK: Who sorted a mail
+
+    /// Inbox mail the rules only guessed about and nobody looked at since, newest first.
+    public func unsorted(since: Date, limit: Int) -> [MailRow] {
+        lock.lock(); defer { lock.unlock() }
+        return rows("WHERE role = 'inbox' AND mine = 0 AND has_body = 1 AND kind_by = '' AND date > ? ORDER BY date DESC LIMIT ?", [since.timeIntervalSince1970, limit])
+    }
+
+    /// How much inbox mail still waits for a second look.
+    public func unsortedCount(since: Date) -> Int {
+        lock.lock(); defer { lock.unlock() }
+        return queryRows("SELECT COUNT(*) FROM messages WHERE role = 'inbox' AND mine = 0 AND has_body = 1 AND kind_by = '' AND date > ?",
+                         [since.timeIntervalSince1970]).first.map { Int(int($0[0])) } ?? 0
+    }
+
+    /// Sets the kind of mail and notes who decided: "rule", "model", "you" or "sender". Mail that stops being
+    /// sign-in mail loses its code and link, so neither is ever offered to a page.
+    public func setKind(_ kind: String, by: String, ids: [Int64]) {
+        lock.lock(); defer { lock.unlock() }
+        guard MailKind(rawValue: kind) != nil else { return }
+        for id in ids {
+            run("UPDATE messages SET kind = ?, kind_by = ? WHERE id = ?", [kind, by, id])
+            if kind != "code" { run("UPDATE messages SET code = '', link = '' WHERE id = ?", [id]) }
+        }
+    }
+
+    /// Who decided the kind of a mail.
+    public func kindBy(_ id: Int64) -> String {
+        lock.lock(); defer { lock.unlock() }
+        return queryRows("SELECT kind_by FROM messages WHERE id = ?", [id]).first.map { text($0[0]) } ?? ""
+    }
+
+    /// The person's own rules: mail from a sender always gets one kind.
+    public func senderKinds() -> [(address: String, kind: String)] {
+        lock.lock(); defer { lock.unlock() }
+        return queryRows("SELECT address, kind FROM sender_kinds ORDER BY address", []).map { (text($0[0]), text($0[1])) }
+    }
+
+    public func senderKind(_ address: String) -> String? {
+        lock.lock(); defer { lock.unlock() }
+        return queryRows("SELECT kind FROM sender_kinds WHERE address = ?", [address.lowercased()]).first.map { text($0[0]) }
+    }
+
+    /// Makes or removes the rule for a sender. A new rule also moves the sender's mail that is here already.
+    /// Removing it leaves that mail where it is and gives it back to the rules for the next look.
+    public func setSenderKind(_ address: String, kind: String?) {
+        lock.lock(); defer { lock.unlock() }
+        let address = address.lowercased()
+        guard !address.isEmpty else { return }
+        guard let kind, MailKind(rawValue: kind) != nil else {
+            run("DELETE FROM sender_kinds WHERE address = ?", [address])
+            run("UPDATE messages SET kind_by = '' WHERE from_addr = ? AND kind_by = 'sender'", [address])
+            return
+        }
+        run("INSERT INTO sender_kinds (address, kind) VALUES (?, ?) ON CONFLICT (address) DO UPDATE SET kind = excluded.kind", [address, kind])
+        run("UPDATE messages SET kind = ?, kind_by = 'sender' WHERE from_addr = ? AND mine = 0", [kind, address])
+        if kind != "code" { run("UPDATE messages SET code = '', link = '' WHERE from_addr = ? AND mine = 0", [address]) }
+    }
+
+    /// For tests of the step above: a mail marked as sign-in mail, the way an older Kea could leave it.
+    func asAnOlderKeaSortedIt(ids: [Int64], code: String) {
+        lock.lock(); defer { lock.unlock() }
+        for id in ids { run("UPDATE messages SET kind = 'code', code = ? WHERE id = ?", [code, id]) }
+        exec("PRAGMA user_version = 1")
     }
 
     /// For tests of the step above: marks saved mail the way an older Kea did, which believed every From line.
@@ -452,7 +592,7 @@ public final class MailStore: @unchecked Sendable {
         if hasWordSearch { run("DELETE FROM mail_words WHERE rowid IN (SELECT id FROM messages WHERE account = ?)", [account]) }
         for table in ["group_mail", "group_judged"] { run("DELETE FROM \(table) WHERE message IN (SELECT id FROM messages WHERE account = ?)", [account]) }
         run("DELETE FROM mail_meaning WHERE id IN (SELECT id FROM messages WHERE account = ?)", [account])
-        for table in ["messages", "mailboxes", "thread_ids", "snoozes", "outbox", "pending", "pop_mail"] { run("DELETE FROM \(table) WHERE account = ?", [account]) }
+        for table in ["messages", "mailboxes", "thread_ids", "snoozes", "outbox", "pending", "pop_mail", "followups"] { run("DELETE FROM \(table) WHERE account = ?", [account]) }
         exec("COMMIT")
         try? FileManager.default.removeItem(at: folder.appendingPathComponent("raw").appendingPathComponent(Self.safe(account)))
     }
@@ -485,8 +625,12 @@ public final class MailStore: @unchecked Sendable {
         public var code: String
         public var link: String
         public var hasAttachments: Bool?
+        /// True when the rules were sure of the kind. False leaves the mail for a model to look at.
+        public var kindSure: Bool
 
-        public init(text: String, snippet: String, kind: String? = nil, asks: Bool = false, code: String = "", link: String = "", hasAttachments: Bool? = nil) {
+        public init(text: String, snippet: String, kind: String? = nil, asks: Bool = false, code: String = "", link: String = "", hasAttachments: Bool? = nil,
+                    kindSure: Bool = false) {
+            self.kindSure = kindSure
             self.text = text
             self.snippet = snippet
             self.kind = kind
@@ -509,7 +653,12 @@ public final class MailStore: @unchecked Sendable {
         try? FileManager.default.removeItem(at: oldRawFile(id: id, account: account))
         run("UPDATE messages SET has_body = 1, snippet = ?, asks = ?, code = ?, link = ? WHERE id = ?",
             [facts.snippet, facts.asks ? 1 : 0, facts.code, facts.link, id])
-        if let kind = facts.kind { run("UPDATE messages SET kind = ? WHERE id = ?", [kind, id]) }
+        // The rules do not undo what the person, their rule for a sender, or a model decided.
+        if let kind = facts.kind {
+            run("UPDATE messages SET kind = ?, kind_by = ? WHERE id = ? AND kind_by IN ('', 'rule')", [kind, facts.kindSure ? "rule" : "", id])
+        }
+        // A code or a link stays only with sign-in mail.
+        run("UPDATE messages SET code = '', link = '' WHERE id = ? AND kind != 'code'", [id])
         if let attach = facts.hasAttachments { run("UPDATE messages SET attach = ? WHERE id = ?", [attach ? 1 : 0, id]) }
         if hasWordSearch {
             let people = ([MailPerson(name: text(row[2]), address: text(row[3]))] + people(text(row[4])) + people(text(row[5])))
@@ -600,7 +749,15 @@ public final class MailStore: @unchecked Sendable {
         return rows("WHERE account = ? AND message_id = ?", [mail.account, mail.messageID])
     }
 
+    /// What a list holds. Conversations that are held back (filed a moment ago, and Undo can still bring them back)
+    /// are in no list and no count.
     private func scope(_ query: MailListQuery, now: Double) -> (sql: String, args: [Any]) {
+        let (sql, args) = wholeScope(query, now: now)
+        guard holding else { return (sql, args) }
+        return ("(\(sql)) AND NOT EXISTS (SELECT 1 FROM held h WHERE h.account = m.account AND h.thread = m.thread)", args)
+    }
+
+    private func wholeScope(_ query: MailListQuery, now: Double) -> (sql: String, args: [Any]) {
         let notSnoozed = "NOT EXISTS (SELECT 1 FROM snoozes s WHERE s.account = m.account AND s.thread = m.thread AND s.until > \(now))"
         let notRefused = "m.from_addr NOT IN (SELECT address FROM senders WHERE verdict = 'no')"
         func ofAccount(_ account: String?) -> (String, [Any]) { account.map { (" AND m.account = ?", [$0 as Any]) } ?? ("", []) }
@@ -662,6 +819,39 @@ public final class MailStore: @unchecked Sendable {
                 } else {
                     sql += " AND (m.subject LIKE ? OR m.from_name LIKE ? OR m.from_addr LIKE ? OR m.snippet LIKE ?)"
                     all += Array(repeating: "%" + words + "%" as Any, count: 4)
+                }
+            }
+            return (sql, all)
+        case .find(let plan):
+            var sql = "m.role NOT IN ('trash', 'junk')"
+            var all: [Any] = []
+            for name in plan.who {
+                sql += " AND (m.from_addr LIKE ? OR m.from_name LIKE ?)"
+                all += Array(repeating: "%" + name + "%" as Any, count: 2)
+            }
+            for name in plan.to {
+                sql += " AND (m.to_json LIKE ? OR m.cc_json LIKE ?)"
+                all += Array(repeating: "%" + name + "%" as Any, count: 2)
+            }
+            if plan.mine { sql += " AND m.mine = 1" }
+            if let after = plan.after { sql += " AND m.date >= ?"; all.append(after.timeIntervalSince1970) }
+            if let before = plan.before { sql += " AND m.date < ?"; all.append(before.timeIntervalSince1970) }
+            if plan.unread { sql += " AND m.seen = 0" }
+            if plan.files { sql += " AND m.attach = 1" }
+            if plan.flagged { sql += " AND m.flagged = 1" }
+            if !plan.kind.isEmpty { sql += " AND m.kind = ?"; all.append(plan.kind) }
+            let words = plan.words.map { String($0.unicodeScalars.filter { CharacterSet.alphanumerics.contains($0) || $0 == "@" || $0 == "." || $0 == "-" || $0 == "_" }) }
+                .filter { !$0.isEmpty }
+            if !words.isEmpty {
+                if hasWordSearch {
+                    // Each word may be the start of a longer one: "invoice" finds "invoices" too.
+                    sql += " AND m.id IN (SELECT rowid FROM mail_words WHERE mail_words MATCH ?)"
+                    all.append(words.map { "\"" + $0.replacingOccurrences(of: "\"", with: "\"\"") + "\"*" }.joined(separator: " "))
+                } else {
+                    for word in words {
+                        sql += " AND (m.subject LIKE ? OR m.snippet LIKE ?)"
+                        all += Array(repeating: "%" + word + "%" as Any, count: 2)
+                    }
                 }
             }
             return (sql, all)
@@ -753,6 +943,20 @@ public final class MailStore: @unchecked Sendable {
     public func newest(limit: Int, unreadOnly: Bool = false) -> [MailRow] {
         lock.lock(); defer { lock.unlock() }
         return rows("WHERE role = 'inbox' \(unreadOnly ? "AND seen = 0 " : "")AND from_addr NOT IN (SELECT address FROM senders WHERE verdict = 'no') ORDER BY date DESC LIMIT ?", [limit])
+    }
+
+    /// Unread inbox mail that came since a time, newest first: what the morning brief counts.
+    public func unreadSince(_ date: Date, limit: Int = 200) -> [MailRow] {
+        lock.lock(); defer { lock.unlock() }
+        return rows("WHERE role = 'inbox' AND seen = 0 AND mine = 0 AND date >= ? AND from_addr NOT IN (SELECT address FROM senders WHERE verdict = 'no') ORDER BY date DESC LIMIT ?",
+                    [date.timeIntervalSince1970, limit])
+    }
+
+    /// How many snoozed conversations come back in a stretch of time.
+    public func snoozesEnding(from: Date, to: Date) -> Int {
+        lock.lock(); defer { lock.unlock() }
+        return queryRows("SELECT COUNT(*) FROM snoozes WHERE until > ? AND until <= ?", [from.timeIntervalSince1970, to.timeIntervalSince1970])
+            .first.map { Int(int($0[0])) } ?? 0
     }
 
     /// Mail you sent, newest first: what "write like me" learns from.
@@ -1063,6 +1267,108 @@ public final class MailStore: @unchecked Sendable {
     public func nextSnooze() -> Date? {
         lock.lock(); defer { lock.unlock() }
         return queryRows("SELECT MIN(until) FROM snoozes", []).first.flatMap { $0[0].map { Date(timeIntervalSince1970: real($0)) } }
+    }
+
+    // MARK: Invites
+
+    /// Remembers what you answered to an invite, and which waiting mail carries the answer.
+    public func setInviteAnswer(uid: String, answer: String, out: String) {
+        lock.lock(); defer { lock.unlock() }
+        guard !uid.isEmpty else { return }
+        run("INSERT OR REPLACE INTO invite_answers (uid, answer, out, at) VALUES (?, ?, ?, ?)", [uid, answer, out, Date().timeIntervalSince1970])
+        // Old answers are let go: nobody looks at last year's invites.
+        run("DELETE FROM invite_answers WHERE uid NOT IN (SELECT uid FROM invite_answers ORDER BY at DESC LIMIT 500)", [])
+    }
+
+    /// "ACCEPTED", "TENTATIVE", "DECLINED", or "" when you did not answer.
+    public func inviteAnswer(uid: String) -> String {
+        lock.lock(); defer { lock.unlock() }
+        return queryRows("SELECT answer FROM invite_answers WHERE uid = ?", [uid]).first.map { text($0[0]) } ?? ""
+    }
+
+    /// The answer was taken back before it left: it is as if you never answered.
+    public func removeInviteAnswer(out: String) {
+        lock.lock(); defer { lock.unlock() }
+        run("DELETE FROM invite_answers WHERE out = ?", [out])
+    }
+
+    // MARK: Follow-up reminders
+
+    /// Notes the wish to be reminded about a mail that waits to be sent. Nothing counts down before it has gone.
+    public func planFollowUp(id: String, account: String, messageID: String, people: [String], subject: String, days: Int) {
+        lock.lock(); defer { lock.unlock() }
+        guard days > 0 else { run("DELETE FROM followups WHERE id = ? AND state = 'queued'", [id]); return }
+        run("INSERT OR REPLACE INTO followups (id, account, message_id, people, subject, days, state) VALUES (?, ?, ?, ?, ?, ?, 'queued')",
+            [id, account, Self.bareID(messageID), people.joined(separator: "\n"), subject, Int64(days)])
+    }
+
+    /// The days asked for on a mail that has not gone yet. 0 when no reminder was asked for.
+    public func plannedFollowUp(id: String) -> Int {
+        lock.lock(); defer { lock.unlock() }
+        return queryRows("SELECT days FROM followups WHERE id = ? AND state = 'queued'", [id]).first.map { Int(int($0[0])) } ?? 0
+    }
+
+    /// The mail has gone: the days start to count.
+    public func startFollowUp(id: String, sent: Date = Date()) {
+        lock.lock(); defer { lock.unlock() }
+        run("UPDATE followups SET state = 'waiting', sent = ?, due = ? + days * 86400.0 WHERE id = ? AND state = 'queued'",
+            [sent.timeIntervalSince1970, sent.timeIntervalSince1970, id])
+    }
+
+    public func removeFollowUp(id: String) {
+        lock.lock(); defer { lock.unlock() }
+        run("DELETE FROM followups WHERE id = ?", [id])
+    }
+
+    /// A new day for a reminder. One that was due waits again.
+    public func setFollowUp(id: String, due: Date) {
+        lock.lock(); defer { lock.unlock() }
+        run("UPDATE followups SET due = ?, state = 'waiting' WHERE id = ? AND state != 'queued'", [due.timeIntervalSince1970, id])
+    }
+
+    /// Every reminder for a mail that has gone: the ones that are due first, then the next to come.
+    public func followUps() -> [MailFollowUp] {
+        lock.lock(); defer { lock.unlock() }
+        return queryRows("SELECT id, account, message_id, people, subject, sent, due, state FROM followups WHERE state != 'queued' ORDER BY state = 'due' DESC, due", [])
+            .map(followUp)
+    }
+
+    private func followUp(_ row: [Any?]) -> MailFollowUp {
+        MailFollowUp(id: text(row[0]), account: text(row[1]), messageID: text(row[2]),
+                     people: text(row[3]).split(separator: "\n").map(String.init), subject: text(row[4]),
+                     sent: Date(timeIntervalSince1970: real(row[5])), due: Date(timeIntervalSince1970: real(row[6])), state: text(row[7]))
+    }
+
+    /// Takes away the reminders whose mail got an answer from someone else, and tells how many.
+    @discardableResult
+    public func dropAnsweredFollowUps() -> Int {
+        lock.lock(); defer { lock.unlock() }
+        let answered = queryRows("""
+        SELECT f.id FROM followups f WHERE f.state != 'queued' AND f.message_id != '' AND EXISTS (
+            SELECT 1 FROM messages m WHERE m.account = f.account AND m.mine = 0 AND m.date >= f.sent - 60
+                AND (instr(m.in_reply_to, f.message_id) > 0 OR instr(m.refs, f.message_id) > 0))
+        """, []).map { text($0[0]) }
+        for id in answered { run("DELETE FROM followups WHERE id = ?", [id]) }
+        return answered.count
+    }
+
+    /// Reminders whose day has come: they turn to "due" and are handed back once, so a notice can be shown.
+    public func dueFollowUps(now: Date = Date()) -> [MailFollowUp] {
+        lock.lock(); defer { lock.unlock() }
+        let due = queryRows("SELECT id, account, message_id, people, subject, sent, due, state FROM followups WHERE state = 'waiting' AND due <= ?",
+                            [now.timeIntervalSince1970]).map(followUp)
+        for one in due { run("UPDATE followups SET state = 'due' WHERE id = ?", [one.id]) }
+        return due.map { var d = $0; d.state = "due"; return d }
+    }
+
+    public func followUpsDue() -> Int {
+        lock.lock(); defer { lock.unlock() }
+        return queryRows("SELECT COUNT(*) FROM followups WHERE state = 'due'", []).first.map { Int(int($0[0])) } ?? 0
+    }
+
+    /// A Message-ID without its angle brackets, as it is looked for in other mails.
+    static func bareID(_ id: String) -> String {
+        id.trimmingCharacters(in: CharacterSet(charactersIn: "<> \t\r\n"))
     }
 
     // MARK: Senders and people

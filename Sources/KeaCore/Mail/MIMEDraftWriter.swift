@@ -309,6 +309,13 @@ enum MIMEDraftWriter {
             }
             main = box("alternative", [main, page])
         }
+        if let invite = draft.invite {
+            // Calendar programs look for the answer as one more form of the message, with its method named in the type.
+            let method = (draft.inviteMethod ?? "REPLY").uppercased().filter { ("A"..."Z").contains($0) }
+            let part = Body(headers: "Content-Type: text/calendar; charset=utf-8; method=\(method.isEmpty ? "REPLY" : method)\r\nContent-Transfer-Encoding: base64\r\n",
+                            content: MIMECoding.base64Lines(Data(invite.utf8)))
+            main = draft.html == nil ? box("alternative", [main, part]) : box("mixed", [main, part])
+        }
         if !files.isEmpty { main = box("mixed", [main] + files.map { filePart($0, inline: false) }) }
         return main
     }

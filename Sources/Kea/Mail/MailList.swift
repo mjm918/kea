@@ -70,8 +70,38 @@ struct MailList: View {
                 Rectangle().fill(Color.primary.opacity(0.06)).frame(height: 1)
             }
 
+            // A filter that is on is said in words: a list that looks the same with it must not look broken.
+            if mail.filter != .all, mail.place != .sendLater, mail.place != .followUps {
+                HStack(spacing: 8) {
+                    Image(systemName: "line.3.horizontal.decrease.circle.fill").font(.system(size: 12, weight: .medium)).foregroundStyle(Color.accentColor)
+                    Text(mail.filter.words).font(.system(size: 13)).foregroundStyle(.primary).lineLimit(1)
+                    Text("\(mail.threads.count) of \(mail.unfiltered)").font(.system(size: 13)).monospacedDigit().foregroundStyle(.secondary).lineLimit(1)
+                    Spacer(minLength: 4)
+                    Button("Show All") { mail.filter = .all }
+                        .buttonStyle(.plain).font(.system(size: 13)).foregroundStyle(Color.accentColor)
+                }
+                .padding(.horizontal, 16)
+                .frame(height: 38)
+                .accessibilityElement(children: .combine)
+                Rectangle().fill(Color.primary.opacity(0.06)).frame(height: 1)
+            }
+
+            if !mail.selection.isEmpty {
+                MailSelectionBar()
+                Rectangle().fill(Color.primary.opacity(0.06)).frame(height: 1)
+            } else if mail.place == .search, mail.found != nil {
+                MailFoundLine()
+                Rectangle().fill(Color.primary.opacity(0.06)).frame(height: 1)
+            }
+
+            if case .inbox = mail.place, let brief = mail.brief, mail.selection.isEmpty {
+                MailBriefCard(brief: brief)
+            }
+
             if mail.place == .sendLater {
                 MailOutboxList()
+            } else if mail.place == .followUps {
+                MailFollowUpList()
             } else if mail.threads.isEmpty && !(mail.place == .role("drafts") && !mail.localDrafts.isEmpty) {
                 emptyNote
             } else {
@@ -84,7 +114,7 @@ struct MailList: View {
                             ForEach(groups) { group in
                                 MailListHeader(title: group.title, account: group.account, unread: group.rows.reduce(0) { $0 + ($1.unread > 0 ? 1 : 0) })
                                 ForEach(group.rows) { row in
-                                    MailListRow(row: row, selected: row.id == mail.openID && mail.composer == nil,
+                                    MailListRow(row: row, selected: mail.selection.isEmpty ? row.id == mail.openID && mail.composer == nil : mail.selection.contains(row.id),
                                                 compact: mail.prefs.listSize == "compact", showsAccount: mail.rowsNameAccount)
                                         .id(row.id)
                                 }
@@ -101,8 +131,16 @@ struct MailList: View {
         .focusable()
         .focusEffectDisabled()
         .focused($focused)
-        .onKeyPress(.downArrow) { mail.selectNext(1); return .handled }
-        .onKeyPress(.upArrow) { mail.selectNext(-1); return .handled }
+        .onKeyPress(keys: [.downArrow, .upArrow]) { press in
+            let step = press.key == .downArrow ? 1 : -1
+            if press.modifiers.contains(.shift) { mail.extendSelection(step) } else { mail.clearSelection(); mail.selectNext(step) }
+            return .handled
+        }
+        .onKeyPress(.escape) {
+            guard !mail.selection.isEmpty else { return .ignored }
+            mail.clearSelection()
+            return .handled
+        }
         .onKeyPress(characters: .init(charactersIn: "jk")) { press in mail.selectNext(press.characters == "j" ? 1 : -1); return .handled }
         .onKeyPress(.delete) { MailActions.trash(); return .handled }
         .onKeyPress(.deleteForward) { MailActions.trash(); return .handled }
@@ -111,14 +149,26 @@ struct MailList: View {
     }
 
     private var emptyNote: some View {
+        let pop = !mail.accounts.isEmpty && mail.accounts.allSatisfy(\.isPOP)
         let (title, text): (String, String) = switch mail.place {
-        case .inbox: ("No mail here", mail.unreadOnly ? "Nothing unread. Click the filter to show all mail." : "New mail shows here as it comes in.")
+        case _ where mail.filter != .all && mail.unfiltered > 0:
+            (mail.filter == .unread ? "Nothing unread" : "Nothing fits the filter", "Click Show All to see every mail in this list.")
+        case .inbox: ("No mail here", "New mail shows here as it comes in.")
+        case .role("sent"):
+            ("No sent mail here yet", pop ? "This account uses POP, so the server keeps only the inbox. Mail you send from Kea shows here."
+                                         : "Mail you send shows here.")
+        case .role("archive"):
+            ("Nothing is archived yet", pop ? "Archive a conversation (⌃⌘A) and it moves here, out of the inbox. With POP the archive is kept on this Mac."
+                                            : "Archive a conversation (⌃⌘A) and it moves here, out of the inbox.")
+        case .role("drafts"): ("No drafts", "A mail you start and close without sending waits here.")
+        case .role("trash"): ("Trash is empty", "")
+        case .role("junk"): ("No junk", "")
         case .needsReply: ("Nothing waits for you", "When a person asks you something, it shows here until you answer.")
         case .waiting: ("Nobody owes you an answer", "A question you sent shows here when \(mail.prefs.waitingDays) days pass with no reply.")
         case .snoozed: ("Nothing is snoozed", "Snooze a conversation and it leaves the inbox until the time you pick.")
         case .screener: ("No new senders", "The first mail from someone new waits here for a yes or no.")
         case .screenedOut: ("Nobody is screened out", "")
-        case .search: ("Nothing found", "Try fewer words, or from:name, subject:word, has:attachment.")
+        case .search: ("Nothing found", "Try fewer words, or say it plainly: “invoices from northwind last month”. Press Return and Kea reads it again.")
         default: ("No mail here", "")
         }
         return VStack(spacing: 6) {
@@ -202,8 +252,7 @@ struct MailListRow: View {
         let subject = latest.subject.isEmpty ? "(no subject)" : latest.subject
         let lit = MailNoticeBoard.shared.lit.contains(latest.id)
         Button {
-            mail.composer = nil
-            mail.openID = row.id
+            mail.click(row, flags: NSApp.currentEvent?.modifierFlags ?? [])
         } label: {
             HStack(alignment: .top, spacing: 0) {
                 Circle().fill(unread ? Color.accentColor : .clear).frame(width: 8, height: 8)
@@ -279,7 +328,10 @@ struct MailListRow: View {
         .padding(.horizontal, 6)
         .onHover { pointed = $0 }
         .animation(.easeOut(duration: 0.12), value: hovering)
-        .contextMenu { MailRowMenu(row: row) }
+        .contextMenu {
+            // A right-click on one of several picked rows is about all of them.
+            if mail.selection.count > 1, mail.selection.contains(row.id) { MailBatchMenu(rows: mail.selectedRows) } else { MailRowMenu(row: row) }
+        }
         .accessibilityElement(children: .combine)
         .accessibilityLabel("\(unread ? "Unread. " : "")\(who). \(subject). \(latest.snippet)")
         .accessibilityAddTraits(selected ? .isSelected : [])
@@ -356,6 +408,7 @@ struct MailRowMenu: View {
         Button(row.latest.role == "trash" ? "Delete for Good…" : "Move to Trash") { mail.trash(row) }
         if !row.latest.mine {
             Divider()
+            MailSortMenu(rows: [row])
             Button("Keep \(row.latest.from.shown) Out of the Inbox") { mail.screen(row.latest.from.address, yes: false) }
             Button("Show Mail from \(row.latest.from.domain)") { mail.searchText = "from:" + row.latest.from.domain }
         }

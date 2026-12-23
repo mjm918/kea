@@ -94,6 +94,10 @@ public struct MailBody: Equatable, Sendable {
     public var unsubscribe: MailUnsubscribe?
     /// A sign-in code the mail itself names, to copy by hand.
     public var code: String?
+    /// A meeting invite that came in the mail.
+    public var invite: MailInvite?
+    /// Days and times the mail speaks of, to put in the calendar.
+    public var dates: [MailFoundDate] = []
     /// Set when the mail's text could not be shown, with why.
     public var missing: String?
 
@@ -202,13 +206,26 @@ public struct MailBody: Equatable, Sendable {
             }
             let unsubscribe = MailUnsubscribe.parse(facts)
             if unsubscribe.found { body.unsubscribe = unsubscribe }
-            if let code = MailSigns.code(in: facts) { body.code = code.code }
+            // Only sign-in mail shows a code to copy: a number in a talk between people is not one.
+            if mail.kind == "code", let code = MailSigns.code(in: facts) { body.code = code.code }
             body.cards = cards(MailCards.find(in: facts))
         }
 
         body.files = message.attachments.enumerated().compactMap { index, file in
             file.isInline && file.contentID != nil && body.html.contains("data:") && file.contentType.lowercased().hasPrefix("image/")
                 ? nil : MailBodyFile(index: index, rawName: file.name, type: file.contentType, size: file.size)
+        }
+        if let part = message.attachments.first(where: { $0.contentType.lowercased() == "text/calendar" || $0.name.lowercased().hasSuffix(".ics") }),
+           part.size <= MailInviteReader.most {
+            body.invite = MailInviteReader.read(String(decoding: part.data, as: UTF8.self))
+        }
+        // The card over the mail stands for the invite: its file is not listed once more under the mail.
+        if body.invite != nil {
+            body.files.removeAll { $0.type.lowercased() == "text/calendar" || $0.name.lowercased().hasSuffix(".ics") }
+        }
+        // Only a mail a person wrote you is looked through for a day to plan: a receipt's date is not a meeting.
+        if body.invite == nil, mail.kind == "person", !mail.mine {
+            body.dates = MailInviteReader.dates(in: body.text, mailDate: mail.date)
         }
         // A calendar invite is often sent twice in one mail, as a part to read and as a file. One is enough.
         if body.files.contains(where: { $0.type.lowercased() != "text/calendar" && $0.name.lowercased().hasSuffix(".ics") }) {

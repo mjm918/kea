@@ -177,8 +177,9 @@ struct Island: ViewModifier {
             content
                 .frame(height: 28)
                 .glassEffect(.regular, in: .rect(cornerRadius: radius, style: .continuous))
+                .noWindowDrag()
         } else {
-            content.frame(height: 28)
+            content.frame(height: 28).noWindowDrag()
         }
     }
 }

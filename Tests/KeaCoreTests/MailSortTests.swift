@@ -7,7 +7,7 @@ final class MailSortTests: XCTestCase {
     func testPerson() {
         let facts = Sample.mail(from: "Dana Reyes <dana@fernhill.example>", subject: "Lunch on Friday?",
                                 text: "Hi Sam,\n\nAre you free for lunch on Friday? My treat.\n\nDana")
-        XCTAssertEqual(MailSort.kind(of: facts), MailSorted(kind: .person, reason: "no bulk signs"))
+        XCTAssertEqual(MailSort.kind(of: facts), MailSorted(kind: .person, reason: "no bulk signs", sure: false))
     }
 
     func testPersonTalkingAboutMoneyStaysAPerson() {
@@ -65,10 +65,112 @@ final class MailSortTests: XCTestCase {
         XCTAssertEqual(MailSort.kind(of: Sample.mail(subject: "Sign in to Fernhill", html: html)), MailSorted(kind: .code, reason: "sign-in link"))
     }
 
+    // MARK: Codes and sign-ins are machine mail only
+
+    func testAnswerAboutALoginIsNotACodeMail() {
+        let facts = Sample.mail(from: "Harbor Hosting <support@harbor.example>", subject: "Re: Case #20417 - portal login",
+                                text: "Hello Sam,\n\nI believe you are now able to login to your account. Your verification code is 482913 if it asks.\n\nMira")
+        XCTAssertEqual(MailSort.kind(of: facts).kind, .person)
+    }
+
+    func testAnswerBehindAFilterTagIsNotACodeMail() {
+        for subject in ["SPAM-LOW: Re: Case #20417 - portal login", "RE: SPAM-LOW: RE: Request public IP for the API", "[EXTERNAL] Fwd: sign in to the panel",
+                        "FWD: RE: SPAM-LOW: RE: Request public IP for the API"] {
+            let facts = Sample.mail(from: "Harbor Hosting <no-reply@harbor.example>", subject: subject,
+                                    text: "Use this link to sign in:\nhttps://harbor.example/login?t=9f2c\nYour login code is 482913. It expires in 10 minutes.")
+            XCTAssertNotEqual(MailSort.kind(of: facts).kind, .code, subject)
+        }
+    }
+
+    func testMailThatAnswersAnotherIsNotACodeMail() {
+        let facts = Sample.mail(from: "Mira Osei <mira@harbor.example>", subject: "Portal login",
+                                text: "Your verification code is 482913.", headers: [("In-Reply-To", "<a1@harborlight.example>")])
+        XCTAssertEqual(MailSort.kind(of: facts).kind, .person)
+    }
+
+    func testMailToSeveralReadersIsNotACodeMail() {
+        let facts = Sample.mail(from: "Fernhill <no-reply@fernhill.example>", to: [Sample.me, "chen@harborlight.example"],
+                                subject: "Your Fernhill verification code", text: "Your verification code is 482913.")
+        XCTAssertNotEqual(MailSort.kind(of: facts).kind, .code)
+    }
+
+    func testMailThatQuotesAnotherIsNotACodeMail() {
+        let facts = Sample.mail(from: "Jon Park <jon@fernhill.example>", subject: "Door",
+                                text: "The door code is 4821.\n\nOn Mon, 21 Dec 2026 at 09:12, Sam wrote:\n> What is the code for the door?\n> Thanks")
+        XCTAssertEqual(MailSort.kind(of: facts).kind, .person)
+    }
+
+    func testAPersonAskingForALoginIsNotACodeMail() {
+        let facts = Sample.mail(from: "Chen Wei <chen@fernhill.example>", subject: "Request 2nd user login for the billing panel",
+                                text: "Hi Tom,\n\nFor https://billing.harbor.example/panel/login we need a second user. Please log in and add one:\nhttps://billing.harbor.example/panel/login\n\nThanks,\nChen")
+        XCTAssertEqual(MailSort.kind(of: facts).kind, .person)
+    }
+
+    func testAFileSentAlongIsAPersonsDoing() {
+        let facts = Sample.mail(from: "Chen Wei <chen@fernhill.example>", subject: "Login form",
+                                text: "Your verification code is 482913. It expires in 10 minutes.",
+                                headers: [("Content-Type", "multipart/mixed; boundary=\"x\"")])
+        XCTAssertEqual(MailSort.kind(of: facts).kind, .person)
+    }
+
+    func testWebinarPasscodeIsNotACodeMail() {
+        let facts = Sample.mail(from: "Fernhill Events <no-reply@events.fernhill.example>", subject: "Approval workflow with the accounting API",
+                                text: "Hello Sam,\n\nThank you for registering for Approval workflow with the accounting API.\n\nJoin the webinar: https://events.fernhill.example/j/88213\nWebinar ID: 882 1345 9921\nPasscode: 482913\n\nAdd to calendar")
+        XCTAssertNotEqual(MailSort.kind(of: facts).kind, .code)
+    }
+
+    func testInvitationWithAVerifyLinkIsNotACodeMail() {
+        let facts = Sample.mail(from: "Fernhill <no-reply@fernhill.example>", subject: "Invitation: planning meeting on Friday",
+                                text: "", html: "<p>You are invited. This link expires in 7 days.</p><a href=\"https://fernhill.example/v?t=1\" style=\"background:#06c;padding:12px\">Confirm your email</a>")
+        XCTAssertNotEqual(MailSort.kind(of: facts).kind, .code)
+    }
+
+    func testCodeFromASenderWithNoMachineNameStillCounts() {
+        let named = Sample.mail(from: "Fernhill <accounts@fernhill.example>", subject: "Your Fernhill code", text: "Your verification code is 482913.")
+        XCTAssertEqual(MailSort.kind(of: named).kind, .code)
+        let expiring = Sample.mail(from: "Fernhill <hello@fernhill.example>", subject: "Welcome back", text: "Your verification code is 482913. It expires in 10 minutes.")
+        XCTAssertEqual(MailSort.kind(of: expiring).kind, .code)
+    }
+
+    func testSignInLinkFromASenderWithNoMachineNameStillCounts() {
+        let facts = Sample.mail(from: "Fernhill <hello@fernhill.example>", subject: "Sign in to Fernhill",
+                                text: "Click the link below to sign in:\nhttps://fernhill.example/magic?t=9f2c\nThis link expires in 15 minutes.")
+        XCTAssertEqual(MailSort.kind(of: facts), MailSorted(kind: .code, reason: "sign-in link"))
+    }
+
+    func testOldWrongCodeMailIsSortedAgainOnce() throws {
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent("kea-sort-" + UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let store = MailStore(folder: folder, key: MailSeal.newKey())
+        store.saveMailboxes(account: "work", [MailBox(account: "work", path: "INBOX", name: "Inbox", role: "inbox")])
+        func source(_ from: String, _ subject: String, _ text: String) -> Data {
+            Data("From: \(from)\r\nTo: \(Sample.me)\r\nSubject: \(subject)\r\nMessage-ID: <\(UUID().uuidString)@x.example>\r\nContent-Type: text/plain\r\n\r\n\(text)\r\n".utf8)
+        }
+        let answer = source("Harbor Hosting <no-reply@harbor.example>", "Re: portal login", "Your verification code is 482913.")
+        let real = source("Fernhill <no-reply@fernhill.example>", "Your Fernhill verification code", "Your verification code is 771204.")
+        let ids = try [answer, real].map { raw in
+            try XCTUnwrap(store.addLocal(MailDigest.incoming(source: raw, own: [Sample.me]), raw: raw, account: "work", mailbox: "INBOX", own: [Sample.me]))
+        }
+        // The rules of now already keep the answer out, and feed no code from it to a page.
+        XCTAssertEqual(store.message(id: ids[0])?.kind, "notification")
+        XCTAssertEqual(store.message(id: ids[0])?.code, "")
+        XCTAssertEqual(store.message(id: ids[1])?.kind, "code")
+        XCTAssertEqual(store.message(id: ids[1])?.code, "771204")
+
+        store.asAnOlderKeaSortedIt(ids: [ids[0]], code: "482913")
+        XCTAssertEqual(store.count(.kind("code", account: nil)), 2)
+        XCTAssertEqual(store.sortCodesAgain(own: [Sample.me]), 1)
+        XCTAssertEqual(store.message(id: ids[0])?.kind, "notification")
+        XCTAssertEqual(store.message(id: ids[0])?.code, "")
+        XCTAssertEqual(store.message(id: ids[1])?.kind, "code", "real sign-in mail stays")
+        XCTAssertEqual(store.message(id: ids[1])?.code, "771204")
+        XCTAssertEqual(store.sortCodesAgain(own: [Sample.me]), 0, "once only")
+    }
+
     func testNotificationFromNoReply() {
         let facts = Sample.mail(from: "Fernhill <no-reply@fernhill.example>", subject: "Dana commented on your document",
                                 text: "Dana Reyes left a comment on \"Plan for Q1\".")
-        XCTAssertEqual(MailSort.kind(of: facts), MailSorted(kind: .notification, reason: "sender is no-reply"))
+        XCTAssertEqual(MailSort.kind(of: facts), MailSorted(kind: .notification, reason: "sender is no-reply", sure: false))
     }
 
     func testNotificationWithListHeaders() {
@@ -92,7 +194,7 @@ final class MailSortTests: XCTestCase {
     func testPrecedenceBulkWithoutOtherSigns() {
         let facts = Sample.mail(from: "Fernhill Team <team@fernhill.example>", subject: "Changes to our terms", text: "We updated our terms.",
                                 headers: [("PRECEDENCE", "Bulk")])
-        XCTAssertEqual(MailSort.kind(of: facts), MailSorted(kind: .newsletter, reason: "Precedence: bulk"))
+        XCTAssertEqual(MailSort.kind(of: facts), MailSorted(kind: .newsletter, reason: "Precedence: bulk", sure: false))
     }
 
     func testSaleMailWithPricesIsNotAReceipt() {

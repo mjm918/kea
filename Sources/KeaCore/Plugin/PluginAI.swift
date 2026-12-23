@@ -6,6 +6,8 @@ import Foundation
 public final class PluginAI {
     public enum Source: Sendable {
         case claude(ClaudeConfig)
+        /// Another provider the user picked for the Assistant, on a server that speaks the OpenAI style.
+        case other(provider: String, base: String, key: String, model: String)
         /// Apple's model on this Mac: words in, words out, no tools.
         case mac
         /// Nothing can answer, and why.
@@ -42,6 +44,7 @@ public final class PluginAI {
     public func info() -> JSONValue {
         switch source() {
         case .claude(let config): return ["provider": "claude", "model": .string(config.model), "tools": true]
+        case .other(let provider, _, _, let model): return ["provider": .string(provider), "model": .string(model), "tools": true]
         case .mac: return ["provider": "mac", "model": "Apple's model on this Mac", "tools": false]
         case .none(let why): return ["provider": "none", "tools": false, "why": .string(why)]
         }
@@ -121,11 +124,21 @@ public final class PluginAI {
         case .none(let why):
             throw ScriptError(message: why)
 
-        case .claude(var config):
-            if let effort = a["effort"]?.stringValue, ["low", "medium", "high"].contains(effort) { config.effort = effort }
+        case .claude, .other:
             // The model thinks inside this limit too, so a very small one would leave no room for the answer.
             let limit = min(max(a["maxTokens"]?.intValue ?? 8000, 1024), 32_000)
-            let client = ClaudeClient(config: config, transport: transport)
+            let client: any ChatModel
+            var provider = "claude"
+            switch source() {
+            case .claude(var config):
+                if let effort = a["effort"]?.stringValue, ["low", "medium", "high"].contains(effort) { config.effort = effort }
+                client = ClaudeClient(config: config, transport: transport)
+            case .other(let name, let base, let key, let model):
+                provider = name
+                client = OpenAIChatClient(base: base, key: key, model: model, transport: transport)
+            default:
+                throw ScriptError(message: "No model is set up in Kea.")
+            }
             let soFar = TextSoFar()
             let reply = try await client.send(system: system, tools: tools, messages: messages, maxTokens: limit,
                                               onText: onText.map { tell in { piece in
@@ -139,7 +152,7 @@ public final class PluginAI {
                     : "the model gave no answer")
             }
             messages.append(["role": "assistant", "content": .array(ClaudeHistory.echo(reply.content))])
-            answer = ["text": .string(reply.text), "stop": .string(reply.stopReason), "provider": "claude", "model": .string(reply.model),
+            answer = ["text": .string(reply.text), "stop": .string(reply.stopReason), "provider": .string(provider), "model": .string(reply.model),
                       "calls": .array(reply.toolUses.map { ["id": .string($0.id), "name": .string($0.name), "input": $0.input] }),
                       "usage": ["input": .number(Double(reply.inputTokens)), "output": .number(Double(reply.outputTokens))]]
 

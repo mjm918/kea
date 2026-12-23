@@ -110,6 +110,32 @@ final class CastSession {
     var volume: Double?
     /// The TV took the video. From here the page's own copy stays paused.
     var started = false
+    /// The TV says where the video is and takes pause, play and seek. Not yet known for a video the TV's own
+    /// YouTube app plays, until that app says so.
+    var hasRemote = true
+    /// The video plays in the TV's own YouTube app. The TV fetches it; nothing of it comes through this Mac.
+    @ObservationIgnored var youtube = false
+    /// The app on the TV that plays it.
+    @ObservationIgnored var appID = CastTalk.player
+    /// Waits for the TV's YouTube app to say which screen it is.
+    @ObservationIgnored var screen: CheckedContinuation<String, Error>?
+    /// The TV's own door to its YouTube app, when the video went in that way, and the part that names the running app.
+    @ObservationIgnored var door: URL?
+    @ObservationIgnored var run = "run"
+    /// The talk with the TV's YouTube app, for pause and play.
+    @ObservationIgnored var lounge: Lounge?
+    /// Pause and play can be said to the TV's YouTube app, though it does not say how far the video is.
+    var canPause = false
+    /// Kea opened the app through the TV's door, so Stop closes it again.
+    @ObservationIgnored var opened = false
+
+    struct Lounge {
+        var pass: String
+        var talk: YouTubeCast.Session
+        /// The number of the next thing asked, and how many things were said so far.
+        var request: Int
+        var said: Int
+    }
 
     @ObservationIgnored var link: CastLink?
     @ObservationIgnored var relay: CastRelay?
@@ -144,6 +170,8 @@ final class CastSession {
         poll = nil
         launch?.resume(throwing: CastProblem.unreachable)
         launch = nil
+        screen?.resume(throwing: CastProblem.unreachable)
+        screen = nil
         link?.onMessage = nil
         link?.onClosed = nil
         link?.close()
@@ -155,7 +183,7 @@ final class CastSession {
     }
 }
 
-enum CastProblem: Error { case locked, hidden, unreachable, refused }
+enum CastProblem: Error { case locked, hidden, unreachable, refused, noYouTube, youtube, asleep }
 
 /// Sending a page's video to a TV: the saved TVs, and the one cast that runs at a time.
 @MainActor @Observable
@@ -251,12 +279,21 @@ final class Casting {
 
     private func start(_ tab: WebTab, on device: CastDevice) async {
         if session != nil { await stop() }
+        // YouTube's player hides the video's address from everyone but YouTube. So the video is handed to the
+        // TV's own YouTube app, the way a phone does it.
+        if let id = YouTubeCast.videoID(of: tab.url) {
+            await startYouTube(tab, video: id, on: device)
+            return
+        }
         var video: CastSource.Video
         switch await CastSource.find(in: tab) {
         case .video(let found): video = found
         case .none: AppModel.shared.toast("There is no video on this page to send."); return
-        case .locked: AppModel.shared.toast(Self.text(.locked, device)); return
-        case .hidden: AppModel.shared.toast(Self.text(.hidden, device)); return
+        case .locked, .hidden:
+            // Kea cannot fetch this video for the TV. The Mac's own AirPlay may still take it.
+            AppModel.shared.toast("Kea can’t send this site’s video itself. Pick your TV under AirPlay.")
+            await Devices.cast(tab)
+            return
         }
         let new = CastSession(device: device, tab: tab, title: video.title, position: video.position)
         new.duration = video.duration
@@ -322,6 +359,227 @@ final class Casting {
         }
     }
 
+    // MARK: YouTube, in the TV's own app
+
+    /// Asks YouTube without any of the user's cookies: it learns a video's id and nothing about who asks.
+    private static let youTubeWeb: URLSession = {
+        let config = URLSessionConfiguration.ephemeral
+        config.httpCookieStorage = nil
+        config.httpShouldSetCookies = false
+        config.urlCache = nil
+        config.timeoutIntervalForRequest = 10
+        return URLSession(configuration: config)
+    }()
+
+    private static func askYouTube(_ url: URL, _ body: String, pass: String? = nil) async throws -> Data {
+        var url = url
+        #if DEBUG
+        // Tests talk to a stand-in for YouTube on this Mac.
+        if let standIn = ProcessInfo.processInfo.environment["KEA_TEST_YOUTUBE"], let base = URL(string: standIn),
+           var parts = URLComponents(url: url, resolvingAgainstBaseURL: false) {
+            parts.scheme = base.scheme
+            parts.host = base.host
+            parts.port = base.port
+            url = parts.url ?? url
+        }
+        #endif
+        var request = URLRequest(url: url)
+        request.httpMethod = "POST"
+        request.httpBody = Data(body.utf8)
+        request.setValue("application/x-www-form-urlencoded", forHTTPHeaderField: "Content-Type")
+        request.setValue("https://www.youtube.com/", forHTTPHeaderField: "Origin")
+        if let pass { request.setValue(pass, forHTTPHeaderField: "X-YouTube-LoungeId-Token") }
+        guard let (data, response) = try? await youTubeWeb.data(for: request), (response as? HTTPURLResponse)?.statusCode == 200 else {
+            throw CastProblem.youtube
+        }
+        return data
+    }
+
+    /// Hands a YouTube video to the YouTube app on the TV, from where the page's own copy is.
+    private func startYouTube(_ tab: WebTab, video id: String, on device: CastDevice) async {
+        let page = await tab.webView.run(CastSource.youTubeScript)
+        let title = page["title"]?.stringValue.flatMap { $0.isEmpty ? nil : $0 } ?? tab.title
+        let new = CastSession(device: device, tab: tab, title: title, position: page["time"]?.doubleValue ?? 0)
+        new.youtube = true
+        new.hasRemote = false
+        new.appID = YouTubeCast.app
+        new.live = page["live"]?.boolValue ?? false
+        if let length = page["duration"]?.doubleValue, length > 0 { new.duration = length }
+        session = new
+        // The page's own copy stops at once. A TV that has to wake first takes a while, and the video should
+        // not run on here in the meantime. It plays on if the TV does not take it.
+        let wasPlaying = page["playing"]?.boolValue ?? false
+        _ = await tab.webView.run(CastSource.pauseScript)
+        do {
+            let link = CastLink(to: device.endpoint)
+            new.link = link
+            link.onMessage = { [weak self, weak new] message, json in
+                if let new { self?.heard(message, json, in: new) }
+            }
+            // The TV plays on by itself: a lost link only takes the remote away.
+            link.onClosed = { [weak self, weak new] in
+                guard let self, let new, self.session === new else { return }
+                // A TV that opened YouTube through its own door is watched through that door: it may drop this
+                // line while it wakes. Only the volume goes with the line.
+                if new.door != nil {
+                    new.link = nil
+                    new.volume = nil
+                    return
+                }
+                Task { await self.stop(tellTV: false, keepPlace: false) }
+            }
+            do { try await link.open() } catch { throw CastProblem.unreachable }
+            try alive(new)
+            let can = try? await link.ask(CastTalk.receiver, ["type": .string("GET_APP_AVAILABILITY"), "appId": .array([.string(YouTubeCast.app)])], wait: 6)
+            try alive(new)
+            let from = new.live ? 0 : new.now()
+            var screen: String?
+            if can?["availability"]?[YouTubeCast.app]?.stringValue == "APP_AVAILABLE" {
+                let app = try await launch(on: link, in: new)
+                try alive(new)
+                new.app = app
+                link.send(CastTalk.connect(to: app.transport))
+                screen = try await screenID(of: app, on: link, in: new)
+            } else {
+                // A TV that is no Chromecast opens YouTube through its own door, the way a phone does.
+                guard let host = link.remoteHost, let door = await DialDoor.youTube(on: host) else { throw CastProblem.noYouTube }
+                try alive(new)
+                new.door = door.url
+                screen = try await openYouTube(at: door, video: id, from: from, in: new)
+                // The TV's volume, for the bar.
+                link.tell(CastTalk.receiver, ["type": .string("GET_STATUS")])
+            }
+            try alive(new)
+
+            // With the screen's name, YouTube lets Kea say what to play, and pause it. A TV whose app never
+            // names its screen still plays the video it was opened on; then only Stop is left.
+            if let screen {
+                guard let pass = YouTubeCast.token(in: try await Self.askYouTube(YouTubeCast.tokenAddress, YouTubeCast.tokenBody(screen: screen))) else {
+                    throw CastProblem.youtube
+                }
+                try alive(new)
+                let opened = try await Self.askYouTube(YouTubeCast.bindAddress(nil, request: 0), YouTubeCast.openBody(id: "kea-" + UUID().uuidString.lowercased()), pass: pass)
+                let answer = String(decoding: opened, as: UTF8.self)
+                guard let talk = YouTubeCast.session(in: answer) else { throw CastProblem.youtube }
+                try alive(new)
+                var lounge = CastSession.Lounge(pass: pass, talk: talk, request: 1, said: 0)
+                // Opened through its door, the app is on the video already.
+                if YouTubeCast.nowPlaying(in: answer) != id {
+                    _ = try await Self.askYouTube(YouTubeCast.bindAddress(talk, request: lounge.request), YouTubeCast.playBody(video: id, at: from, said: lounge.said), pass: pass)
+                    lounge.request += 1
+                    lounge.said += 1
+                    try alive(new)
+                }
+                new.lounge = lounge
+                new.canPause = true
+            }
+
+            new.started = true
+            new.state = .playing
+            new.place(from)
+            _ = await tab.webView.run(CastSource.pauseScript)
+            if let door = new.door {
+                // The door says when YouTube on the TV was closed, or the TV switched off: then the bar goes too.
+                new.poll = Task { [weak self, weak new] in
+                    var silent = 0
+                    while !Task.isCancelled {
+                        try? await Task.sleep(for: .seconds(5))
+                        guard !Task.isCancelled, let self, let new, self.session === new else { return }
+                        let now = await DialDoor.state(of: door)
+                        silent = now == nil ? silent + 1 : 0
+                        guard !Task.isCancelled, self.session === new else { return }
+                        if now?.running == false || silent >= 4 {
+                            await self.stop(tellTV: false, keepPlace: false)
+                            return
+                        }
+                    }
+                }
+            }
+            // A Chromecast's YouTube is asked how far it is. When it answers, the bar gets its skip and place.
+            if let app = new.app {
+                new.poll = Task { [weak self, weak new] in
+                    while !Task.isCancelled {
+                        try? await Task.sleep(for: .seconds(3))
+                        guard !Task.isCancelled, let self, let new, self.session === new else { return }
+                        var ask: [String: JSONValue] = ["type": .string("GET_STATUS")]
+                        if let id = new.media { ask["mediaSessionId"] = .number(Double(id)) }
+                        new.link?.tell(CastTalk.media, to: app.transport, ask)
+                    }
+                }
+            }
+            if let index = devices.firstIndex(where: { $0.id == device.id }) {
+                devices[index].lastUsed = Date()
+                save()
+            }
+            AppModel.shared.toast("Playing in YouTube on \(device.name)")
+        } catch {
+            #if DEBUG
+            DebugState.castLog.append("youtube failed: \(error) door=\(new.door != nil) opened=\(new.opened)")
+            #endif
+            guard session === new else { return }
+            await stop(saying: Self.text(error as? CastProblem ?? .unreachable, device), tellTV: new.app != nil || new.opened, keepPlace: false)
+            if wasPlaying { _ = await tab.webView.run(CastSource.resumeScript) }
+        }
+    }
+
+    /// Opens YouTube on the TV through the TV's own door, on the video, and waits for the app to name its
+    /// screen. A TV that was off takes a while to come up. Nil when the app is up but names no screen.
+    private func openYouTube(at door: DialDoor.Door, video id: String, from seconds: Double, in new: CastSession) async throws -> String? {
+        let before = await DialDoor.state(of: door.url)
+        new.run = before?.run ?? "run"
+        // Already up: it is told what to play in the talk that follows.
+        if let before, before.running, let screen = before.screen { return screen }
+        let body = DialTV.youTubeBody(code: UUID().uuidString.lowercased(), video: id, at: seconds)
+        // A TV that sleeps answers questions but opens nothing. It is woken first, and gets the time it asks
+        // for and a little more.
+        let asked = Date()
+        DialDoor.wake(door)
+        var took = await DialDoor.start(door.url, body: body)
+        if took == nil, let wake = door.wake {
+            let until = asked.addingTimeInterval(Double(wake.seconds) + 8)
+            while took == nil, Date() < until {
+                try? await Task.sleep(for: .seconds(2))
+                try alive(new)
+                DialDoor.wake(door)
+                took = await DialDoor.start(door.url, body: body)
+            }
+        }
+        guard let took else { throw CastProblem.asleep }
+        guard took else { throw CastProblem.youtube }
+        new.opened = true
+        // Up to 40 seconds to come up, and once up a few more to name its screen.
+        var up = 0
+        for _ in 0..<40 where up < 8 {
+            try? await Task.sleep(for: .seconds(1))
+            try alive(new)
+            guard let now = await DialDoor.state(of: door.url) else { continue }
+            new.run = now.run
+            if now.running, let screen = now.screen { return screen }
+            if now.running { up += 1 }
+        }
+        guard up > 0 else { throw CastProblem.youtube }
+        return nil
+    }
+
+    /// Asks the YouTube app on the TV which screen it is. The app answers once it is up, so the question is
+    /// put again every two seconds for a while.
+    private func screenID(of app: CastReceiverStatus.App, on link: CastLink, in new: CastSession) async throws -> String {
+        let asking = Task { [weak new, weak link] in
+            for _ in 0..<8 {
+                guard !Task.isCancelled, let link else { return }
+                link.send(CastMessage(destination: app.transport, namespace: YouTubeCast.namespace, payload: YouTubeCast.askScreen))
+                try? await Task.sleep(for: .seconds(2))
+            }
+            guard !Task.isCancelled, let new, let waiting = new.screen else { return }
+            new.screen = nil
+            waiting.resume(throwing: CastProblem.youtube)
+        }
+        defer { asking.cancel() }
+        return try await withCheckedThrowingContinuation { continuation in
+            new.screen = continuation
+        }
+    }
+
     private func alive(_ new: CastSession) throws {
         guard session === new else { throw CancellationError() }
     }
@@ -332,6 +590,9 @@ final class Casting {
         case .hidden: return "This site’s video can’t be sent to a TV."
         case .unreachable: return "Kea could not reach \(device.name). Check that it is on."
         case .refused: return "\(device.name) could not play this video."
+        case .noYouTube: return "\(device.name) has no YouTube app that takes a video from a computer. Try File › AirPlay Video."
+        case .youtube: return "YouTube on \(device.name) did not take the video. Try again in a moment."
+        case .asleep: return "\(device.name) is off and did not wake up. Turn it on and try again."
         }
     }
 
@@ -346,17 +607,22 @@ final class Casting {
         defer { timeout.cancel() }
         return try await withCheckedThrowingContinuation { continuation in
             new.launch = continuation
-            link.tell(CastTalk.receiver, ["type": .string("LAUNCH"), "appId": .string(CastTalk.player)])
+            link.tell(CastTalk.receiver, ["type": .string("LAUNCH"), "appId": .string(new.appID)])
         }
     }
 
     private func heard(_ message: CastMessage, _ json: JSONValue, in current: CastSession) {
         let type = json["type"]?.stringValue
+        #if DEBUG
+        if DebugState.castLog.count < 400, type != "PONG", type != "PING" {
+            DebugState.castLog.append("\(message.namespace.split(separator: ".").last ?? "") \(String(message.payload.prefix(420)))")
+        }
+        #endif
         let name = current.device.name
         if let status = CastReceiverStatus(json) {
             if let level = status.volume { current.volume = level }
             if let waiting = current.launch {
-                if let app = status.apps.first(where: { $0.id == CastTalk.player }) {
+                if let app = status.apps.first(where: { $0.id == current.appID }) {
                     current.launch = nil
                     waiting.resume(returning: app)
                 }
@@ -367,9 +633,14 @@ final class Casting {
         } else if type == "LAUNCH_ERROR", let waiting = current.launch {
             current.launch = nil
             waiting.resume(throwing: CastProblem.refused)
+        } else if let screen = YouTubeCast.screenID(in: json) {
+            if let waiting = current.screen {
+                current.screen = nil
+                waiting.resume(returning: screen)
+            }
         } else if let status = CastMediaStatus(json) {
             took(status, in: current)
-        } else if type == "MEDIA_STATUS", current.started, json["status"]?.arrayValue?.isEmpty == true {
+        } else if type == "MEDIA_STATUS", current.started, !current.youtube, json["status"]?.arrayValue?.isEmpty == true {
             // The player let go of the video.
             Task { await stop(tellTV: true, keepPlace: false) }
         } else if type == "CLOSE", current.started, message.source == current.app?.transport {
@@ -378,6 +649,20 @@ final class Casting {
     }
 
     private func took(_ status: CastMediaStatus, in current: CastSession) {
+        if current.youtube {
+            // The TV's YouTube app says nothing until it plays, and gives each video a number of its own.
+            guard current.started else { return }
+            if status.state == .idle {
+                // It is idle between videos and while one loads. Only the end of the video ends the cast, and
+                // the TV keeps its YouTube open.
+                if status.idleReason == "FINISHED", current.media == status.session, session === current {
+                    Task { await stop(tellTV: false, keepPlace: false) }
+                }
+                return
+            }
+            current.media = status.session
+            if !current.hasRemote { current.hasRemote = true }
+        }
         guard current.media == nil || current.media == status.session else { return }
         if let length = status.duration, length > 0, !current.live { current.duration = length }
         switch status.state {
@@ -402,13 +687,16 @@ final class Casting {
         guard let old = session else { return }
         session = nil
         let place = old.now()
-        if tellTV, let link = old.link, link.isOpen, let app = old.app {
+        if tellTV, let door = old.door {
+            await DialDoor.stop(door, run: old.run)
+        } else if tellTV, let link = old.link, link.isOpen, let app = old.app {
             link.tell(CastTalk.receiver, ["type": .string("STOP"), "sessionId": .string(app.session)])
             // A moment for it to go out before the line closes.
             try? await Task.sleep(for: .milliseconds(200))
         }
         old.end()
-        if keepPlace, old.started, !old.live, let tab = old.tab {
+        // Without word from the TV on how far it got, the page's own copy stays where it was.
+        if keepPlace, old.started, old.hasRemote, !old.live, let tab = old.tab {
             _ = await tab.webView.run(CastSource.placeScript, ["t": place])
         }
         if let text { AppModel.shared.toast(text) }
@@ -417,9 +705,22 @@ final class Casting {
     // MARK: The remote
 
     func togglePlay() {
-        guard let current = session, let link = current.link, let app = current.app, let id = current.media else { return }
+        guard let current = session else { return }
         let pause = current.state == .playing || current.state == .buffering
-        link.tell(CastTalk.media, to: app.transport, ["type": .string(pause ? "PAUSE" : "PLAY"), "mediaSessionId": .number(Double(id))])
+        if let link = current.link, let app = current.app, let id = current.media {
+            link.tell(CastTalk.media, to: app.transport, ["type": .string(pause ? "PAUSE" : "PLAY"), "mediaSessionId": .number(Double(id))])
+        } else if var lounge = current.lounge {
+            // The TV's YouTube app takes the word through YouTube.
+            let address = YouTubeCast.bindAddress(lounge.talk, request: lounge.request)
+            let body = YouTubeCast.sayBody(pause ? "pause" : "play", said: lounge.said)
+            let pass = lounge.pass
+            lounge.request += 1
+            lounge.said += 1
+            current.lounge = lounge
+            Task { _ = try? await Self.askYouTube(address, body, pass: pass) }
+        } else {
+            return
+        }
         // The bar answers at once. The TV's own word follows.
         current.place(current.now())
         current.state = pause ? .paused : .playing
@@ -461,14 +762,16 @@ final class Casting {
     func left(_ tab: WebTab) {
         if waitingTab === tab { waitingTab = nil }
         guard let session, session.tab === tab else { return }
-        Task { await stop(keepPlace: false) }
+        // A video in the TV's own YouTube app plays on without the page.
+        Task { await stop(tellTV: !session.youtube, keepPlace: false) }
     }
 
     /// Kea is quitting. The video came through this Mac, so the TV is told to stop.
     func quit() {
         guard let old = session else { return }
         session = nil
-        if let link = old.link, link.isOpen, let app = old.app {
+        // A video in the TV's own YouTube app does not need this Mac: it plays on.
+        if !old.youtube, let link = old.link, link.isOpen, let app = old.app {
             link.tell(CastTalk.receiver, ["type": .string("STOP"), "sessionId": .string(app.session)])
             RunLoop.current.run(until: Date().addingTimeInterval(0.3))
         }
@@ -550,7 +853,19 @@ enum CastSource {
         return lists().length > 0;
         """
 
+    /// What a YouTube page plays now. While an ad runs the video itself has not begun.
+    static let youTubeScript = pick + """
+        if (!video) return {found: false};
+        globalThis.__keaCastVideo = video;
+        const player = document.querySelector('#movie_player');
+        const ad = !!(player && player.classList.contains('ad-showing'));
+        const title = document.title.replace(/^\\(\\d+\\)\\s*/, '').replace(/ - YouTube( Music)?$/, '');
+        return {found: true, time: ad ? 0 : (video.currentTime || 0), duration: ad || !isFinite(video.duration) ? 0 : video.duration,
+                live: !ad && video.duration === Infinity, title: title, playing: !video.paused};
+        """
+
     static let pauseScript = "const v = globalThis.__keaCastVideo; if (v && !v.paused) v.pause(); return true;"
+    static let resumeScript = "const v = globalThis.__keaCastVideo; if (v && v.paused) { const p = v.play(); if (p) p.catch(() => {}); } return true;"
     static let placeScript = "const v = globalThis.__keaCastVideo; if (v && isFinite(t)) { try { v.currentTime = t; } catch (e) {} } return true;"
 
     /// A quick answer for the tab's offer to cast. Nothing is fetched.

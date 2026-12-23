@@ -28,18 +28,18 @@ final class AssistantModel {
     }
 
     func send(_ text: String) {
-        let key = app.apiKey()
+        let ready = app.assistantReady
         let typed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         let images = attachments
         let message = typed.isEmpty && !images.isEmpty ? "Take a look at this." : text
         var hidden = note
         // With Mail on screen, questions are about your mail, and Mail's own rules say who may read it.
-        if images.isEmpty, MailAssist.takes(message, hasKey: !key.isEmpty) {
+        if images.isEmpty, MailAssist.takes(message, hasKey: ready) {
             note = nil
             MailAssist.send(message, run: run)
             return
         }
-        if app.onDevice.shouldAnswer(message, images: !images.isEmpty, hasKey: !key.isEmpty) {
+        if app.onDevice.shouldAnswer(message, images: !images.isEmpty, hasKey: ready) {
             attachments = []
             note = nil
             let tab = app.browser.tab
@@ -57,8 +57,8 @@ final class AssistantModel {
             }
             return
         }
-        guard !key.isEmpty else { return }
-        run.client.config = ClaudeConfig(apiKey: key, model: app.settings.model, effort: app.settings.effort)
+        guard let client = AIHub.shared.assistantClient() else { return }
+        run.client = client
         attachments = []
         note = nil
         run.send(message, images: images, hidden: hidden)

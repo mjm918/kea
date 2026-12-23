@@ -73,10 +73,17 @@ enum MailActions {
         forward(message)
     }
 
-    static func archive() { if let thread = mail.openThread { mail.archive(thread) } }
-    static func trash() { if let thread = mail.openThread { mail.trash(thread) } }
-    static func flag() { if let thread = mail.openThread { mail.toggleFlag(thread) } }
-    static func toggleRead() { if let thread = mail.openThread { mail.setRead(thread.unread > 0, thread: thread) } }
+    // These are about every picked conversation, or the open one when none is picked.
+    static func archive() { mail.file(mail.actingRows.filter { $0.latest.role == "inbox" }, to: "archive") }
+    static func trash() { mail.trash(mail.actingRows) }
+    static func flag() {
+        let rows = mail.actingRows
+        mail.setFlag(!rows.allSatisfy(\.flagged), rows: rows)
+    }
+    static func toggleRead() {
+        let rows = mail.actingRows
+        mail.setRead(rows.contains { $0.unread > 0 }, rows: rows)
+    }
 
     // MARK: Writing
 

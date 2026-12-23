@@ -341,6 +341,16 @@ public enum MailSigns: Sendable {
     private static let textCue = MailPattern(
         #"sign[ \-]?in|log[ \-]?in|login|verify your e-?mail|confirm your e-?mail|verify your account|confirm your account|activate your account|magic link"#)
 
+    private static let codeSubject = MailPattern(
+        #"(?<![a-z])(?:code|otp|passcode|one[ \-]time|2fa|two[ \-]factor|two[ \-]step|verification|verify|security key|kode|código|codice)(?![a-z])"#)
+
+    /// True when the text talks the way sign-in mail from a machine does: the code or link runs out, is for one
+    /// use, or can be ignored when you did not ask for it.
+    static func soundsAutomatic(_ words: String) -> Bool { signBody.has(words) }
+
+    /// True when a subject says the mail brings a code.
+    static func namesCode(_ subject: String) -> Bool { codeSubject.has(subject) }
+
     /// The main sign-in or verify link of a "magic link" mail, or nil.
     ///
     /// The link must be https, its text must say what it does ("Sign in", "Log in", "Verify your email",

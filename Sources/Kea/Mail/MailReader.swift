@@ -176,6 +176,7 @@ struct MailMessageCard: View {
                     .padding(.horizontal, 12).padding(.vertical, 8)
                     .mailBox(radius: 10)
                 }
+                if let invite = body.invite { MailInviteCard(invite: invite, message: message) }
                 if let missing = body.missing {
                     MailNote(symbol: "icloud.slash.fill", text: missing)
                 } else {
@@ -185,6 +186,7 @@ struct MailMessageCard: View {
                         .clipShape(RoundedRectangle(cornerRadius: body.isPlain ? 0 : 10, style: .continuous))
                 }
                 ForEach(body.cards) { card in MailCardView(card: card, account: message.account) }
+                ForEach(body.dates) { date in MailDateCard(date: date, message: message) }
                 if let unsubscribe = body.unsubscribe {
                     HStack(spacing: 6) {
                         Text("This is a mailing list.").font(.system(size: 12)).foregroundStyle(.secondary)

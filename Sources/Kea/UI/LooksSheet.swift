@@ -154,8 +154,8 @@ struct LooksContent: View {
     private func make() {
         let text = describe.trimmingCharacters(in: .whitespaces)
         guard !text.isEmpty else { return }
-        guard app.hasAPIKey, browser.panel(Builtins.assistantPanel) != nil else {
-            app.toast("Add a Claude key in Settings › Assistant to make looks.")
+        guard app.assistantReady, browser.panel(Builtins.assistantPanel) != nil else {
+            app.toast("Set up a model for the Assistant in Settings › AI to make looks.")
             return
         }
         browser.looksOpen = false

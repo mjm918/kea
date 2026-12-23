@@ -31,7 +31,7 @@ import SwiftUI
         browser.stripHeight = max(window.frame.height - window.contentLayoutRect.height, 36)
         // The window keeps the size the user gave it. Without this, a long message in a bar over the page
         // could push the window taller than the screen.
-        let root = NSHostingView(rootView: BrowserRoot().environment(\.browser, browser))
+        let root = KeaRootView(rootView: BrowserRoot().environment(\.browser, browser))
         root.sizingOptions = []
         window.contentView = root
         if let other {

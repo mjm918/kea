@@ -32,7 +32,8 @@ struct MailArea: View {
     /// Something is open beside the list: a mail being written, an answer, or a conversation.
     @MainActor static var detailOpen: Bool {
         let mail = MailModel.shared
-        return mail.composer != nil || MailSmartState.shared.answer != nil || (mail.openID != nil && !mail.messages.isEmpty)
+        // While conversations are being picked the list stays: in one column it is the only place to pick them.
+        return mail.composer != nil || MailSmartState.shared.answer != nil || (mail.openID != nil && !mail.messages.isEmpty && mail.selection.isEmpty)
     }
 
     var body: some View {
@@ -41,7 +42,14 @@ struct MailArea: View {
             content(MailFit(width: box.size.width))
                 .frame(width: box.size.width, height: box.size.height)
         }
-        .overlay(alignment: .bottom) { MailUndoBar().padding(.bottom, 22) }
+        .overlay(alignment: .bottom) {
+            VStack(spacing: 8) {
+                MailDoneBar()
+                MailUndoBar()
+            }
+            .padding(.bottom, 22)
+            .animation(reduceMotion ? nil : .spring(duration: 0.3, bounce: 0.1), value: mail.done == nil)
+        }
         .overlay {
             if let adding = mail.adding {
                 ZStack {
@@ -99,8 +107,15 @@ struct MailArea: View {
                             } else if let answer = MailSmartState.shared.answer {
                                 MailAnswerPane(answer: answer)
                                     .transition(.opacity)
+                            } else if !mail.selection.isEmpty {
+                                MailEmptyPane(symbol: "checklist.checked",
+                                              title: mail.selection.count == 1 ? "1 Conversation Selected" : "\(mail.selection.count) Conversations Selected",
+                                              text: "What you do now is done to all of them. ⌘-click adds or takes one, ⇧-click takes a run, Esc stops.")
                             } else if mail.place == .sendLater {
                                 MailEmptyPane(symbol: "clock.fill", title: "Send Later", text: "Mail you asked Kea to send later waits here. Nothing leaves before its time.")
+                            } else if mail.place == .followUps {
+                                MailEmptyPane(symbol: "bell.badge.fill", title: "Follow-ups",
+                                              text: "Mail you sent and want an answer to. When the answer comes, its reminder goes away by itself.")
                             } else if mail.openID != nil, !mail.messages.isEmpty {
                                 MailReader()
                                     .id(mail.openID)
@@ -287,7 +302,10 @@ struct MailToolbar: View {
 
     var body: some View {
         let ink = chrome.ink.opacity(0.86)
-        let thread = mail.composer == nil ? mail.openThread : nil
+        let picking = !mail.selection.isEmpty
+        // Answering is for one conversation. Filing works on everything that is picked.
+        let thread = mail.composer == nil && !picking ? mail.openThread : nil
+        let acting = mail.actingRows
         // In one column an open conversation takes the band: a way back, then what you can do with it.
         let reading = fit.single && detail && !bare
         HStack(spacing: 8) {
@@ -298,6 +316,7 @@ struct MailToolbar: View {
                         .buttonStyle(IconButtonStyle(tint: ink, size: 28, iconSize: 13))
                         .help("Back to the list")
                         .accessibilityLabel("Back to the list")
+                        .noWindowDrag()
                 }
                 .padding(.leading, lightsOverlap ? browser.windowButtonsRoom - 8 : 4)
             } else {
@@ -317,11 +336,7 @@ struct MailToolbar: View {
                         if isWorking {
                             ProgressView().controlSize(.small).scaleEffect(0.7).frame(width: 16, height: 16).help("Getting new mail")
                         }
-                        Button { mail.unreadOnly.toggle() } label: {
-                            Image(systemName: mail.unreadOnly ? "line.3.horizontal.decrease.circle.fill" : "line.3.horizontal.decrease")
-                        }
-                        .buttonStyle(IconButtonStyle(tint: mail.unreadOnly ? theme.accent : ink, size: 28, iconSize: 13))
-                        .help(mail.unreadOnly ? "Showing unread mail only. Click to show all (⇧⌘U)" : "Show unread mail only (⇧⌘U)")
+                        MailFilterMenu(tint: ink)
                     }
                 }
                 .padding(.leading, lightsOverlap ? browser.windowButtonsRoom - 8 : 16)
@@ -338,14 +353,14 @@ struct MailToolbar: View {
                 .padding(.horizontal, 1)
                 .island()
                 HStack(spacing: 0) {
-                    tool("archivebox.fill", "Archive (⌃⌘A)", on: thread != nil) { MailActions.archive() }
-                    MailSnoozeMenu(thread: thread, tint: ink)
-                    tool("trash.fill", "Move to Trash (⌘⌫)", on: thread != nil) { MailActions.trash() }
+                    tool("archivebox.fill", "Archive (⌃⌘A)", on: !acting.isEmpty) { MailActions.archive() }
+                    MailSnoozeMenu(thread: acting.first, tint: ink, rows: acting)
+                    tool("trash.fill", "Move to Trash (⌘⌫)", on: !acting.isEmpty) { MailActions.trash() }
                 }
                 .padding(.horizontal, 1)
                 .island()
                 HStack(spacing: 0) {
-                    tool(thread?.flagged == true ? "flag.fill" : "flag", thread?.flagged == true ? "Remove the Flag (⇧⌘L)" : "Flag (⇧⌘L)", on: thread != nil) { MailActions.flag() }
+                    tool(acting.first?.flagged == true ? "flag.fill" : "flag", acting.first?.flagged == true ? "Remove the Flag (⇧⌘L)" : "Flag (⇧⌘L)", on: !acting.isEmpty) { MailActions.flag() }
                     tool("sparkle", "Summarise or ask about this conversation", on: thread != nil) { MailSmartPanel.toggle() }
                 }
                 .padding(.horizontal, 1)
@@ -360,6 +375,7 @@ struct MailToolbar: View {
                     .buttonStyle(IconButtonStyle(tint: ink, size: 28, iconSize: 13))
                     .help("Search or ask your mail (⌘F)")
                     .accessibilityLabel("Search or ask your mail")
+                    .noWindowDrag()
             } else if !bare {
                 HStack(spacing: 6) {
                     Image(systemName: "magnifyingglass").font(.system(size: 12, weight: .medium)).foregroundStyle(chrome.ink.opacity(0.55))
@@ -367,7 +383,7 @@ struct MailToolbar: View {
                         .textFieldStyle(.plain)
                         .font(theme.font())
                         .focused($searching)
-                        .onSubmit { MailSmartPanel.askIfQuestion(mail.searchText) }
+                        .onSubmit { if !MailSmartPanel.askIfQuestion(mail.searchText) { mail.findWithModel() } }
                         .onExitCommand { mail.searchText = ""; searching = false }
                     if mail.searchText.isEmpty {
                         Text("⌘F").font(theme.font(-2)).foregroundStyle(chrome.ink.opacity(0.45)).fixedSize()
@@ -384,7 +400,8 @@ struct MailToolbar: View {
                 .overlay {
                     if searching { RoundedRectangle(cornerRadius: 8, style: .continuous).strokeBorder(theme.accent.opacity(0.7), lineWidth: 1.5) }
                 }
-                .help("Search every account. from:, to:, subject:, has:attachment and is:unread narrow it down.")
+                .help("Search every account. Say it plainly: “unread invoices from northwind last month”. from:, subject: and is:unread work too.")
+                .noWindowDrag()
             }
         }
         .padding(.leading, 8)
@@ -417,11 +434,44 @@ struct MailToolbar: View {
     }
 }
 
+/// The filter over the list: all mail, or only the unread, the mail with files, or the mail from people.
+/// While one is on the button stays lit, and the list says which.
+struct MailFilterMenu: View {
+    let tint: Color
+    @Environment(\.theme) private var theme
+    private let mail = MailModel.shared
+
+    var body: some View {
+        let on = mail.filter != .all
+        Menu {
+            ForEach(MailFilter.allCases, id: \.self) { filter in
+                Toggle(filter.title + (filter == .unread ? "    ⇧⌘U" : ""), isOn: Binding(get: { mail.filter == filter }, set: { _ in mail.filter = filter }))
+                if filter == .all { Divider() }
+            }
+        } label: {
+            Image(systemName: on ? "line.3.horizontal.decrease.circle.fill" : "line.3.horizontal.decrease")
+                .font(.system(size: 13, weight: .medium)).foregroundStyle(on ? theme.accent : tint)
+                .frame(width: 28, height: 28).contentShape(Rectangle())
+        }
+        .menuStyle(.button)
+        .buttonStyle(.plain)
+        .menuIndicator(.hidden)
+        .fixedSize()
+        .help(on ? "Showing: \(mail.filter.words.lowercased()). Click to change" : "Filter the list: unread, with files, from people")
+        .noWindowDrag()
+        .accessibilityLabel(on ? "Filter, \(mail.filter.words)" : "Filter")
+    }
+}
+
 /// Snooze: the moon in the toolbar, with the usual times.
 struct MailSnoozeMenu: View {
     let thread: MailThreadRow?
     let tint: Color
+    /// Everything the snooze is for. Empty: the one conversation above.
+    var rows: [MailThreadRow] = []
     private let mail = MailModel.shared
+
+    private var all: [MailThreadRow] { rows.isEmpty ? (thread.map { [$0] } ?? []) : rows }
     @State private var picking = false
     @State private var picked = Date().addingTimeInterval(86400)
 
@@ -429,11 +479,11 @@ struct MailSnoozeMenu: View {
         Menu {
             if let thread {
                 if thread.snoozedUntil != nil {
-                    Button("Bring Back Now") { mail.snooze(thread, until: nil) }
+                    Button("Bring Back Now") { mail.snooze(all, until: nil) }
                     Divider()
                 }
                 ForEach(MailSnooze.choices(), id: \.title) { choice in
-                    Button { mail.snooze(thread, until: choice.date) } label: { Text(choice.title + "    " + choice.note) }
+                    Button { mail.snooze(all, until: choice.date) } label: { Text(choice.title + "    " + choice.note) }
                 }
                 Divider()
                 Button("Pick a Date and Time…") { picking = true }
@@ -456,7 +506,7 @@ struct MailSnoozeMenu: View {
                 HStack {
                     Spacer()
                     Button("Cancel") { picking = false }
-                    Button("Snooze") { if let thread { mail.snooze(thread, until: picked) }; picking = false }.keyboardShortcut(.defaultAction)
+                    Button("Snooze") { mail.snooze(all, until: picked); picking = false }.keyboardShortcut(.defaultAction)
                 }
             }
             .padding(14)
@@ -548,6 +598,8 @@ struct MailTitleMenu: View {
                 }
                 .pickerStyle(.inline)
             }
+            Button("Add Account…") { mail.adding = MailAddModel() }
+            Divider()
             Picker("Rows", selection: $mail.prefs.listSize) {
                 Text("Roomy").tag("roomy")
                 Text("Compact").tag("compact")
@@ -566,6 +618,7 @@ struct MailTitleMenu: View {
         .menuIndicator(.hidden)
         .fixedSize()
         .help("Pick an inbox, and how the list is shown")
+        .noWindowDrag()
         .accessibilityLabel("\(mail.place.title). List options")
     }
 

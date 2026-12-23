@@ -107,7 +107,7 @@ public final class AgentRun {
     /// A short line for the take-over bar: what is happening right now.
     public private(set) var currentActivity = ""
 
-    @ObservationIgnored public var client: ClaudeClient
+    @ObservationIgnored public var client: any ChatModel
     @ObservationIgnored public var tools: () -> [ToolSpec]
     @ObservationIgnored public var system: () -> String
     /// Plain words for a tool call, for the steps list ("Click Publish").
@@ -121,7 +121,7 @@ public final class AgentRun {
     @ObservationIgnored private var resumeWaiters: [CheckedContinuation<Void, Never>] = []
     @ObservationIgnored private var pendingNote: String?
 
-    public init(client: ClaudeClient, tools: @escaping () -> [ToolSpec], system: @escaping () -> String) {
+    public init(client: any ChatModel, tools: @escaping () -> [ToolSpec], system: @escaping () -> String) {
         self.client = client; self.tools = tools; self.system = system
     }
 
@@ -230,7 +230,7 @@ public final class AgentRun {
                 currentActivity = "Thinking"
                 let textID = newID()
                 let shown = TextBuffer()
-                let reply = try await client.send(system: system(), tools: tools(), messages: messages) { [weak self] piece in
+                let reply = try await client.send(system: system(), tools: tools(), messages: messages, maxTokens: 64000) { [weak self] piece in
                     Task { @MainActor in
                         guard let self, self.state.isActive else { return }
                         shown.text += piece
@@ -253,7 +253,7 @@ public final class AgentRun {
                 case "refusal":
                     // Never run tools from a declined turn.
                     closeOpenToolCalls(with: "This step was not run.")
-                    return finish(.failed("Claude declined this request."))
+                    return finish(.failed(client is ClaudeClient ? "Claude declined this request." : "The model declined this request."))
                 case "max_tokens":
                     closeOpenToolCalls(with: "This step was not run: the reply was cut off.")
                     return finish(.failed("The reply was cut off before it ended. Ask again in smaller parts."))

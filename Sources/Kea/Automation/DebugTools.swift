@@ -123,7 +123,7 @@ enum DebugTools {
                 app.host.ai.source = { .claude(ClaudeConfig(apiKey: "test-key")) }
                 app.host.ai.transport = CannedModel(tool: parts[1], input: parts[2], answer: parts[3])
             default:
-                app.host.ai.source = { .none("No model can answer yet. Add a Claude key in Settings › Assistant, or turn on Apple Intelligence on this Mac.") }
+                app.host.ai.source = { .none("No model can answer yet. Add a Claude key in Settings › AI, or turn on Apple Intelligence on this Mac.") }
             }
             return ToolOutput("info=\(app.host.ai.info().serialized())")
         case "plugin_sheets":  // the sheets plugins have open; "close" shuts the top one
@@ -366,6 +366,54 @@ enum DebugTools {
                     }
                 }
             }
+        case "drag_asks":
+            // Every time since the last look that the Mac asked a view whether a press may move the window.
+            var counts: [String: Int] = [:]
+            for ask in DebugState.dragAsks { counts[ask, default: 0] += 1 }
+            DebugState.dragAsks = []
+            return ToolOutput(counts.map { "\($0.key) x\($0.value)" }.sorted().joined(separator: " | "))
+        case "press_at":
+            // A press put in the app's own queue at a point in the window (from its top left), so the Mac treats it
+            // as it treats a real one: it asks the views whether the press may move the window. The answers
+            // come back. The button is let go right after.
+            let parts = value.split(separator: ",").compactMap { Double($0) }
+            guard parts.count == 2, let window = app.browser.window else { return .error("x,y") }
+            DebugState.dragAsks = []
+            let point = NSPoint(x: parts[0], y: window.frame.height - parts[1])
+            for type in [NSEvent.EventType.leftMouseDown, .leftMouseUp] {
+                if let event = NSEvent.mouseEvent(with: type, location: point, modifierFlags: [], timestamp: ProcessInfo.processInfo.systemUptime,
+                                                  windowNumber: window.windowNumber, context: nil, eventNumber: 0, clickCount: 1, pressure: 1) {
+                    NSApp.postEvent(event, atStart: false)
+                }
+            }
+            try? await Task.sleep(nanoseconds: 400_000_000)
+            return ToolOutput("asks=\(DebugState.dragAsks) covered=\(WindowDragBlock.BlockView.covers(point, in: window)) blocks=\(WindowDragBlock.BlockView.all.allObjects.count)")
+        case "front":
+            // The test window, on the screen the user looks at and in front, for a moment: a real pointer press
+            // can only be tried on a window that is there. "back" puts it away again.
+            guard let window = app.browser.window else { return .error("No window") }
+            if value == "back" {
+                window.orderBack(nil)
+                NSApp.hide(nil)
+            } else {
+                window.collectionBehavior.insert([.moveToActiveSpace, .fullScreenAuxiliary])
+                // A number moves the window's left edge there, to get clear of another app's see-through panel.
+                if let x = Double(value) { window.setFrameOrigin(NSPoint(x: x, y: window.frame.minY)) }
+                NSApp.unhide(nil)
+                NSApp.activate(ignoringOtherApps: true)
+                window.orderFrontRegardless()
+            }
+            return ToolOutput("frame=\(Int(window.frame.minX)),\(Int(window.frame.minY)) \(Int(window.frame.width))x\(Int(window.frame.height)) key=\(window.isKeyWindow)")
+        case "hit_at":
+            // What a real press at a point in the window (from its top left) lands on, and whether the window
+            // would take it as a drag. A click sent with click_at cannot show this: nothing holds the button down.
+            let parts = value.split(separator: ",").compactMap { Double($0) }
+            guard parts.count == 2, let window = app.browser.window, let frame = window.contentView?.superview else { return .error("x,y") }
+            guard let hit = frame.hitTest(NSPoint(x: parts[0], y: window.frame.height - parts[1])) else { return ToolOutput("nothing") }
+            var chain: [String] = []
+            var next: NSView? = hit
+            while let view = next, chain.count < 6 { chain.append("\(type(of: view))"); next = view.superview }
+            return ToolOutput("hit=\(type(of: hit)) movesWindow=\(hit.mouseDownCanMoveWindow) chain=\(chain.joined(separator: " < "))")
         case "drop":
             // "dragged>target:zone", tabs found by words in their title or address.
             let parts = value.split(separator: ":").map(String.init)
@@ -597,6 +645,80 @@ enum DebugTools {
                 let problem = casting.addProblem?.text ?? "-"
                 if saved { casting.remove(device) }
                 return ToolOutput("check \(device.name): ok=\(saved) problem=\(problem)")
+            case "peek":
+                // Asks a TV on the network what it shows now. Nothing changes on the TV.
+                CastFinder.shared.start()
+                try? await Task.sleep(for: .seconds(3))
+                defer { CastFinder.shared.stop() }
+                guard let device = CastFinder.shared.found.first(where: { $0.name.contains(String(rest.split(separator: "|").first ?? "")) }) else { return ToolOutput("not found") }
+                let link = CastLink(to: device.endpoint)
+                do {
+                    try await link.open()
+                    let answer = try await link.ask(CastTalk.receiver, ["type": .string("GET_STATUS")], wait: 6)
+                    let can = try await link.ask(CastTalk.receiver, ["type": .string("GET_APP_AVAILABILITY"), "appId": .array([.string(YouTubeCast.app)])], wait: 6)
+                    // The TV's address goes to a file the test reads, not into the answer.
+                    if rest.contains("|"), let host = link.remoteHost { try? host.write(toFile: String(rest.split(separator: "|")[1]), atomically: true, encoding: .utf8) }
+                    link.close()
+                    let status = answer["status"]
+                    let apps = (status?["applications"]?.arrayValue ?? []).map { "\($0["displayName"]?.stringValue ?? "?")(idle=\($0["isIdleScreen"]?.boolValue ?? false))" }
+                    return ToolOutput("apps=\(apps) standby=\(status?["isStandBy"]?.boolValue.map { "\($0)" } ?? "-") activeInput=\(status?["isActiveInput"]?.boolValue.map { "\($0)" } ?? "-") volume=\(status?["volume"]?["level"]?.doubleValue ?? -1) muted=\(status?["volume"]?["muted"]?.boolValue ?? false) youtube=\(can["availability"]?[YouTubeCast.app]?.stringValue ?? "-")")
+                } catch {
+                    link.close()
+                    return ToolOutput("peek failed: \(error)")
+                }
+            case "dial":
+                // Asks a TV's own door about its YouTube app. The TV's address is read from a file. Nothing changes on the TV.
+                guard let host = (try? String(contentsOfFile: rest, encoding: .utf8))?.trimmingCharacters(in: .whitespacesAndNewlines) else { return ToolOutput("no host file") }
+                var notes: [String] = ["dotted=\(host.split(separator: ".").count == 4)"]
+                if let url = URL(string: "http://\(host):8080/ws/apps/YouTube") {
+                    do {
+                        let (data, response) = try await URLSession.shared.data(from: url)
+                        notes.append("plain get: \((response as? HTTPURLResponse)?.statusCode ?? 0) bytes=\(data.count)")
+                    } catch {
+                        notes.append("plain get failed: \((error as NSError).domain) \((error as NSError).code)")
+                    }
+                }
+                let said = await Task.detached { DialDoor.search(for: host) }.value ?? ""
+                let names = said.split(whereSeparator: \.isNewline).compactMap { $0.split(separator: ":").first.map { String($0).uppercased() } }
+                notes.append("search answer lines=\(names)")
+                let door = await DialDoor.youTube(on: host)
+                notes.append("door=\(door == nil ? "none" : "found path=" + (door?.url.path ?? "")) wake=\(door?.wake.map { "read, \($0.seconds)s" } ?? "none")")
+                if let door, let state = await DialDoor.state(of: door.url) { notes.append("running=\(state.running) canStop=\(state.canStop) screen=\(state.screen == nil ? "no" : "yes")") }
+                return ToolOutput(notes.joined(separator: " | "))
+            case "yt":
+                // The real thing, on a real TV, for a test the user said yes to: hands the open YouTube tab to
+                // the TV's YouTube app with the TV's sound off, waits, says what the TV answered, then stops it
+                // and puts the sound back. "yt:<part of the TV's name>|<seconds>".
+                let parts = rest.split(separator: "|").map(String.init)
+                guard let tab = app.browser.tab, YouTubeCast.videoID(of: tab.url) != nil else { return ToolOutput("Open a YouTube video first") }
+                CastFinder.shared.start()
+                try? await Task.sleep(for: .seconds(3))
+                defer { CastFinder.shared.stop() }
+                guard let device = CastFinder.shared.found.first(where: { $0.name.contains(parts.first ?? "") }) else { return ToolOutput("not found") }
+                DebugState.castLog = []
+                casting.addForTest(device)
+                defer { casting.remove(device) }
+                // The sound goes off first, on a line of its own, and comes back the same way.
+                let quiet = CastLink(to: device.endpoint)
+                var wasMuted = false
+                if (try? await quiet.open()) != nil, let before = try? await quiet.ask(CastTalk.receiver, ["type": .string("GET_STATUS")], wait: 6) {
+                    wasMuted = before["status"]?["volume"]?["muted"]?.boolValue ?? false
+                    quiet.tell(CastTalk.receiver, ["type": .string("SET_VOLUME"), "volume": .object(["muted": .bool(true)])])
+                }
+                casting.cast(tab, to: device)
+                var seen: [String] = []
+                for _ in 0..<Int(Double(parts.count > 1 ? parts[1] : "") ?? 30) {
+                    try? await Task.sleep(for: .seconds(1))
+                    let now = casting.session.map { "\($0.state) started=\($0.started) remote=\($0.hasRemote) at=\(Int($0.now())) length=\($0.duration.map { String(Int($0)) } ?? "-")" } ?? "no session"
+                    if seen.last != now { seen.append(now) }
+                }
+                let toast = app.browser.toast ?? "-"
+                await casting.stop()
+                try? await Task.sleep(for: .seconds(1))
+                if !wasMuted { quiet.tell(CastTalk.receiver, ["type": .string("SET_VOLUME"), "volume": .object(["muted": .bool(false)])]) }
+                try? await Task.sleep(for: .milliseconds(400))
+                quiet.close()
+                return ToolOutput("states=\(seen)\ntoast=\(toast)\nlog=\n" + DebugState.castLog.joined(separator: "\n"))
             case "go":
                 guard let tab = app.browser.tab else { return ToolOutput("No tab") }
                 guard let device = casting.preferred, ["127.0.0.1", "localhost"].contains(device.host ?? "") else { return ToolOutput("Refused: test runs cast only to a stand-in TV on this Mac") }
@@ -1331,6 +1453,37 @@ enum DebugTools {
             return ToolOutput("\(note)isKept=\(PDFSignature.isKept) mark=\(app.settings.signatureKept) oldFile=\(FileManager.default.fileExists(atPath: old.path)) vault=\(Vault.shared.state) inVault=\(Vault.shared.signature != nil) toast=\(app.browser.toast ?? "-")")
         case "mail":
             return await mailHook(value)
+        case "ai":
+            // "state" · "find" · "connect|kind|key|address" · "model|kind|id" · "job|sort|auto" · "try|kind" · "remove|kind" ·
+            // "open|kind" (which provider's set-up shows in Settings) · "claude_key|text"
+            let hub = AIHub.shared
+            let parts = value.split(separator: "|", omittingEmptySubsequences: false).map(String.init)
+            func part(_ i: Int) -> String { parts.count > i ? parts[i] : "" }
+            let kind = AIKind(rawValue: part(1))
+            var note = ""
+            switch part(0) {
+            case "find": note = "found=\(await hub.findLocal()) "
+            case "connect": if let kind { note = "ok=\(await hub.connect(kind, key: part(2).isEmpty ? nil : part(2), address: part(3))) " }
+            case "model": if let kind { hub.setModel(part(2), for: kind) }
+            case "job": if let job = AIJob(rawValue: part(1)) { hub.choose(AIChoice(parts.dropFirst(2).joined(separator: "|")), for: job) }
+            case "try": if let kind { note = "try=\(await hub.test(kind) ?? "answered") " }
+            case "assistant":  // ai "assistant|local" puts the Assistant on that provider; ai "assistant|claude" puts it back
+                app.settings.assistantWith = part(1) == "claude" ? "" : part(1)
+                app.save()
+                note = "assistant=\(hub.assistantName) pick=\(hub.assistantPick) ready=\(app.assistantReady) "
+            case "remove": if let kind { hub.remove(kind) }
+            case "open": DebugState.aiOpen = kind
+            case "claude_key": Keychain.write("anthropic-api-key", part(1)); app.refreshAPIKeyState()
+            default: break
+            }
+            let saved = app.settings.aiProviders.map { "\($0.kind.rawValue)[\($0.address) model=\($0.model) models=\($0.models.count) here=\($0.onThisMac)]" }.joined(separator: " ")
+            let jobs = AIJob.allCases.map { job -> String in
+                let short = hub.pick(job: job, length: 100, outsideAllowed: false).map { "\($0.provider):\($0.model)" } ?? "-"
+                let long = hub.pick(job: job, length: 30_000, outsideAllowed: true).map { "\($0.provider):\($0.model)" } ?? "-"
+                return "\(job.rawValue)=\(hub.choice(for: job).saved) short,private→\(short) long,allowed→\(long)"
+            }.joined(separator: " | ")
+            let problems = hub.problems.map { "\($0.key.rawValue): \($0.value)" }.joined(separator: "; ")
+            return ToolOutput("\(note)providers: \(saved) | keyed=\(hub.keyed.map(\.rawValue).sorted()) outside=\(hub.hasOutside) mac=\(app.onDevice.ready) claudeKey=\(app.hasAPIKey)\njobs: \(jobs)\nproblems: \(problems)")
         case "render":
             // The window drawn by Kea itself into a file, for when the screen is locked and cannot be captured.
             // Glass and blur do not show this way; text, layout and web content do.
@@ -1452,8 +1605,73 @@ enum DebugTools {
                                       signature: "Ana", trustedServers: ["mx.fernhill.example", "127.0.0.1"])
             mail.add(account, secret: MailSecret(password: part(3)))
         case "remove": if let account = mail.accounts.first(where: { $0.name == part(1) }) { mail.remove(account) }
+        case "rule":
+            // rule|add|<words>   rule|read|<words>   rule|list   rule|clear
+            switch part(1) {
+            case "add": return ToolOutput(mail.addRule(part(2)) ? "added" : "not read")
+            case "read":
+                guard let rule = mail.readRule(part(2)) else {
+                    let read = MailRuleReader.read(part(2))
+                    return ToolOutput("not read | when: \(read.when.words) | acts: \(read.acts.joined(separator: ","))")
+                }
+                return ToolOutput(rule.when.words + " -> " + mail.does(rule))
+            case "clear": mail.prefs.rules = []
+            default:
+                let lines = mail.prefs.rules.map { rule -> String in
+                    let state = rule.on ? "on" : "off"
+                    return "\(state) | \(rule.said) | \(rule.when.words) -> \(mail.does(rule))"
+                }
+                return ToolOutput(lines.joined(separator: "\n"))
+            }
+        case "brief":
+            // brief|show (make it now, whatever the hour)   brief|close   brief
+            if part(1) == "show" { mail.refreshBrief(force: true) } else if part(1) == "close" { mail.closeBrief() }
+            guard let brief = mail.brief else { return ToolOutput("no card") }
+            let asks = brief.asks.map { "\($0.from.shown): \($0.subject)" }.joined(separator: " ; ")
+            return ToolOutput("\(brief.greeting)\n\(brief.counts)\n\(asks)\n\(brief.also)")
+        case "followups":
+            // followups   followups|check   followups|due|<subject> (make its day come now)   followups|again|<subject>   followups|delete|<subject>
+            let all = mail.store.followUps()
+            let one = all.first { $0.subject.contains(part(2)) }
+            switch part(1) {
+            case "check": mail.checkFollowUps()
+            case "due": if let one { mail.store.setFollowUp(id: one.id, due: Date().addingTimeInterval(-1)); mail.checkFollowUps() }
+            case "later": if let one { mail.moveFollowUp(one, to: Date().addingTimeInterval(3 * 86400)) }
+            case "again": if let one { mail.writeAgain(one) }
+            case "delete": if let one { mail.removeFollowUp(one) }
+            default: break
+            }
+            let lines = mail.store.followUps().map { one -> String in
+                let people = one.people.joined(separator: ",")
+                return "\(one.state) | \(people) | \(one.subject) | due \(MailFormat.when(one.due))"
+            }
+            return ToolOutput(lines.joined(separator: "\n"))
+        case "remind":
+            // remind|3   sets the reminder on the open mail being written
+            mail.composer?.remindDays = Int(part(1)) ?? 0
+            return ToolOutput("remind \(mail.composer?.remindDays ?? -1)")
+        case "reply_save":
+            // reply_save|name|text
+            MailReplies.save(MailSavedReply(name: part(1), text: part(2)))
+            return ToolOutput(mail.prefs.replies.map(\.name).joined(separator: ", "))
+        case "reply_use":
+            guard let composer = mail.composer, let reply = mail.prefs.replies.first(where: { $0.name == part(1) }) else { return ToolOutput("no mail open or no such reply") }
+            composer.insert(reply)
+            return ToolOutput(composer.text)
+        case "invite":
+            // invite   invite|ACCEPTED   invite|add     for the open mail
+            guard let message = mail.messages.last, let invite = mail.bodies[message.id]?.invite else { return ToolOutput("no invite in the open mail") }
+            if part(1) == "add" { MailCalendar.add(invite) } else if !part(1).isEmpty { MailCalendar.answer(invite, in: message, with: part(1)) }
+            let given = mail.store.inviteAnswer(uid: invite.uid)
+            let from = invite.organizer?.address ?? ""
+            return ToolOutput("\(invite.method) | \(invite.title) | \(invite.when()) | \(invite.place) | \(from) | answer: \(given)")
+        case "dates":
+            guard let message = mail.messages.last, let body = mail.bodies[message.id] else { return ToolOutput("no mail open") }
+            if part(1) == "add", let date = body.dates.first { MailCalendar.add(date, from: message) }
+            let lines = body.dates.map { "\($0.shown()) <- \($0.words)" }
+            return ToolOutput(lines.joined(separator: "\n"))
         case "place":
-            let places: [String: MailPlace] = ["inbox": .inbox(nil), "needsReply": .needsReply, "waiting": .waiting, "snoozed": .snoozed, "sendLater": .sendLater,
+            let places: [String: MailPlace] = ["inbox": .inbox(nil), "needsReply": .needsReply, "waiting": .waiting, "snoozed": .snoozed, "sendLater": .sendLater, "followUps": .followUps,
                                                "screener": .screener, "drafts": .role("drafts"), "sent": .role("sent"), "archive": .role("archive"),
                                                "trash": .role("trash"), "junk": .role("junk")]
             if let place = places[part(1)] { mail.place = place } else if let account = mail.accounts.first(where: { $0.name == part(1) }) {
@@ -1479,6 +1697,7 @@ enum DebugTools {
             guard let composer = mail.composer, let out = composer.outgoing(sendAt: Date().addingTimeInterval(Double(part(1)) ?? Double(mail.prefs.undoSeconds))) else {
                 return .error("No mail is being written, or it has no one to go to.")
             }
+            mail.planFollowUp(for: out, days: composer.remindDays)
             mail.send(out, later: false)
         case "reply": if let last = MailActions.target() { MailActions.sendReply(to: last, text: part(1)) }
         case "reply_open": MailActions.reply(all: part(1) == "all")
@@ -1491,6 +1710,11 @@ enum DebugTools {
         case "snooze": if let thread = mail.openThread { mail.snooze(thread, until: Date().addingTimeInterval(Double(part(1)) ?? 3600)) }
         case "search": mail.searchText = part(1)
         case "refresh": mail.refresh()
+        case "filter": mail.filter = MailFilter(rawValue: part(1)) ?? .all
+        // Empties Trash or Junk without the question, which would wait for a click nobody makes.
+        case "empty": mail.empty(.role(part(1)), asking: false)
+        case "mark_all": mail.markAllRead(part(1) == "inbox" ? .inbox(nil) : .role(part(1)))
+        case "edit_account": if let first = mail.accounts.first { mail.editing = first.id; (NSApp.delegate as? AppDelegate)?.showSettings(pane: "mail") }
         case "codes": return ToolOutput(MailBrowserTies.codes(for: part(1)).map(MailBrowserTies.codeTitle).joined(separator: " | "))
         case "ask": MailSmart.askMail(part(1))
         case "ask_more": MailSmart.askMail(part(1), after: MailSmartState.shared.answer)
@@ -1536,6 +1760,8 @@ enum DebugTools {
                 default: note += "unknown \(kv[0]) "
                 }
             }
+        case "outside":  // "outside|1": the first account lets AI outside this Mac read its mail
+            if var first = mail.accounts.first { first.claude = part(1) == "1"; mail.update(first) }
         case "form_go": mail.adding?.go()
         case "form_find": mail.adding?.findSettings()
         case "form_trust": if let shown = mail.adding?.report?.certificate { mail.adding?.trust(shown) } else { note = "no certificate shown\n" }
@@ -1577,6 +1803,48 @@ enum DebugTools {
             default: return .error("Unknown")
             }
         case "group_log": note = DebugState.mailJudgeLog.suffix(40).joined(separator: "\n")
+        case "pick":  // "pick|subject,subject" picks rows as ⌘-clicks would; "pick|*" is ⌘A; "pick|" clears; "pick|a>b" is click a, ⇧-click b
+            if part(1) == "*" { mail.selectAll() } else if part(1).isEmpty { mail.clearSelection() } else if part(1).contains(">") {
+                let ends = part(1).components(separatedBy: ">")
+                if let a = mail.threads.first(where: { $0.latest.subject.localizedCaseInsensitiveContains(ends[0]) }) { mail.click(a, flags: []) }
+                if let b = mail.threads.first(where: { $0.latest.subject.localizedCaseInsensitiveContains(ends[1]) }) { mail.click(b, flags: .shift) }
+            } else {
+                for name in part(1).components(separatedBy: ",") {
+                    if let row = mail.threads.first(where: { $0.latest.subject.localizedCaseInsensitiveContains(name) }) { mail.click(row, flags: .command) }
+                }
+            }
+        case "many":  // "many|archive", "trash", "read", "unread", "inbox", "snooze", "flag", "group|receipt"
+            DebugState.mailSkipAsk = true
+            let rows = mail.actingRows
+            switch part(1) {
+            case "archive": MailActions.archive()
+            case "trash": MailActions.trash()
+            case "read": mail.setRead(true, rows: rows)
+            case "unread": mail.setRead(false, rows: rows)
+            case "inbox": mail.file(rows, to: "inbox")
+            case "snooze": mail.snooze(rows, until: Date().addingTimeInterval(86400))
+            case "flag": MailActions.flag()
+            case "group": mail.sort(rows, as: part(2)); mail.clearSelection()
+            default: note = "unknown\n"
+            }
+        case "undo_done": mail.undoDone()
+        case "settle_done": mail.settleDone()
+        case "find_model": mail.findWithModel()
+        case "picked":
+            let found = mail.found.map { "said=\($0.said) count=\($0.count) note=\($0.note) byModel=\($0.byModel) busy=\($0.busy)" } ?? "-"
+            return ToolOutput("picked=\(mail.selectedRows.map(\.latest.subject)) acting=\(mail.actingRows.count) done=\(mail.done?.words ?? "-") left=\(mail.doneSecondsLeft) held=\(mail.store.heldCount) place=\(mail.place.title) list=\(mail.threads.map(\.latest.subject))\nfound: \(found)")
+        case "sort_log":
+            let by = mail.store.inboxMail(limit: 60).map { "\($0.subject.prefix(34)) = \($0.kind) by '\(mail.store.kindBy($0.id))'" }.joined(separator: "\n")
+            note = "running=\(mail.sorting != nil) waiting=\(mail.store.unsortedCount(since: .distantPast))\n" + DebugState.mailSortLog.suffix(40).joined(separator: "\n") + "\n--\n" + by + "\n"
+        case "sort_again":  // every mail a model sorted is looked at once more
+            let ids = mail.store.inboxMail(limit: 400).filter { mail.store.kindBy($0.id) == "model" }
+            for row in ids { mail.store.setKind(row.kind, by: "", ids: [row.id]) }
+            DebugState.mailSortLog = []
+            mail.sortSoon()
+        case "sort_as":  // "sort_as|subject|kind"
+            if let row = mail.threads.first(where: { $0.latest.subject.localizedCaseInsensitiveContains(part(1)) }) { mail.sort([row], as: part(2)) }
+        case "sort_sender":  // "sort_sender|subject|kind" ("" ends the rule)
+            if let row = mail.threads.first(where: { $0.latest.subject.localizedCaseInsensitiveContains(part(1)) }) { mail.sortSender(row.latest.from, as: part(2).isEmpty ? nil : part(2)) }
         case "group_state":
             var lines = mail.prefs.groups.map { group in
                 "\(group.name) [\(group.symbol)] holds=\(mail.store.count(.group(group.id))) asked=\(mail.store.judgedCount(group.id)) unread=\(mail.counts[.group(group.id)] ?? 0) out=\(group.keepOut) notice=\(group.notice) rule=\(group.rule.words)"
@@ -1789,6 +2057,12 @@ final class CannedModel: LineTransport, @unchecked Sendable {
     /// Where a test drag is held, button still down.
     static var dragAt: (x: Double, y: Double)?
     #if DEBUG
+    /// The provider whose set-up shows in Settings › AI, for a picture of it.
+    static var aiOpen: AIKind?
+    /// What a TV said during a cast, in order.
+    static var castLog: [String] = []
+    /// Each time the Mac asked a view whether a press may move the window, and the answer.
+    static var dragAsks: [String] = []
     /// The app that was in front before a test drag took the front, to hand it back.
     static var frontBefore: NSRunningApplication?
     /// The open desk's tabs in order, the open one marked.
@@ -1813,6 +2087,10 @@ final class CannedModel: LineTransport, @unchecked Sendable {
     static var mailGroupAnswer: String?
     /// What the Mac's model said about each mail it sorted, for looking at in a test run.
     static var mailJudgeLog: [String] = []
+    /// Tests answer "yes" to Mail's "are you sure" questions, which would stop a test in its tracks.
+    static var mailSkipAsk = false
+    /// What the second look at the sorting found, mail by mail.
+    static var mailSortLog: [String] = []
     /// Notifications plugins asked for, as "plugin | title | body | tag click".
     static var pluginNotes: [String] = []
     #if DEBUG

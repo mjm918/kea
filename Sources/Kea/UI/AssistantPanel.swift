@@ -94,10 +94,12 @@ struct AssistantPanel: View {
         // With Mail on screen the help on offer is about mail: the conversation, the mail being written, or the lists.
         let inMail = MailAssist.on
         let hint: String? = inMail ? MailAssist.promise
-            : (app.hasAPIKey ? nil : "Answers come from Apple's model, on this Mac. Add a Claude key in Settings so the Assistant can also do jobs on pages.")
+            : (app.assistantReady ? nil : (AIHub.shared.assistantOthers.isEmpty
+                ? "Answers come from Apple's model, on this Mac. Add a Claude key or another provider in Settings › AI so the Assistant can also do jobs on pages."
+                : "Answers come from Apple's model, on this Mac. Pick a model for “Assistant in pages” in Settings › AI so the Assistant can also do jobs on pages."))
         let ideas = inMail ? MailAssist.ideas : ["Sum up this page", "What are the key numbers here?", "Find the contact details on this site"]
         return VStack(alignment: .leading, spacing: 4) {
-            Text(inMail ? MailAssist.headline : (app.hasAPIKey ? "Ask about this page, or hand over a task." : "Ask about this page."))
+            Text(inMail ? MailAssist.headline : (app.assistantReady ? "Ask about this page, or hand over a task." : "Ask about this page."))
                 .font(theme.font()).foregroundStyle(theme.ink2).padding(.bottom, hint == nil ? 8 : 2).padding(.horizontal, 8)
                 .fixedSize(horizontal: false, vertical: true)
             if let hint {
@@ -159,7 +161,7 @@ struct AssistantPanel: View {
                 .font(theme.font(-2)).foregroundStyle(theme.ink2)
             }
             HStack(alignment: .bottom, spacing: 6) {
-                TextField(MailAssist.on ? MailAssist.placeholder : (app.hasAPIKey ? "Ask or give a task" : "Ask about this page"), text: $model.draft, axis: .vertical)
+                TextField(MailAssist.on ? MailAssist.placeholder : (app.assistantReady ? "Ask or give a task" : "Ask about this page"), text: $model.draft, axis: .vertical)
                     .textFieldStyle(.plain)
                     .font(theme.font())
                     .lineLimit(1...6)

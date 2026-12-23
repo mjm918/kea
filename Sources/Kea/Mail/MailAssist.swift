@@ -74,7 +74,7 @@ enum MailAssist {
         }
     }
 
-    static let promise = "Answers are made on this Mac. Mail text goes to Claude only for accounts where you turned that on. Nothing is sent without your click."
+    static let promise = "Answers are made on this Mac. Mail text goes to AI outside this Mac only for accounts where you turned that on. Nothing is sent without your click."
 
     // MARK: Who gets a message
 
@@ -176,25 +176,25 @@ enum MailAssist {
     }
 
     /// Who may read mail of these accounts for the Assistant. "Always Claude" in the Assistant's settings counts here
-    /// too, but only where Claude was turned on for the account.
+    /// too, but only where a model outside this Mac was turned on for the account.
     private static func maker(accounts: Set<String>, length: Int) -> MailSmart.Maker? {
-        let pick = MailSmart.maker(accounts: accounts, length: length)
-        if pick == .mac, app.settings.answerWith == "claude", app.hasAPIKey, !accounts.isEmpty,
-           accounts.allSatisfy({ mail.account($0)?.claude == true }) { return .claude }
+        let pick = MailSmart.maker(.ask, accounts: accounts, length: length)
+        if pick == .mac, app.settings.answerWith == "claude", app.hasAPIKey, MailSmart.outsideAllowed(accounts) {
+            return MailSmart.Maker(pick: AIPick(provider: AIKind.claude.rawValue, kind: .claude, model: AIPlanner.claudeMiddle, outside: true))
+        }
         return pick
     }
 
     private static func notice(_ maker: MailSmart.Maker) -> String {
-        maker == .mac ? "Answered on this Mac by Apple's model." : "Answered by Claude, which you turned on for this account."
+        if maker.isMac { return "Answered on this Mac by Apple's model." }
+        return maker.here ? "Answered on this Mac by your local model." : "Answered by \(maker.pick.kind.short), which you turned on for this account."
     }
 
     private static func make(_ prompt: String, instructions: String, maker: MailSmart.Maker, update: @escaping Update) async throws -> String {
-        switch maker {
-        case .mac:
+        if maker.isMac {
             return try await app.onDevice.write(String(prompt.prefix(MailSmart.macRoom + 1500)), instructions: instructions + MailSmart.guardLine, update: update)
-        case .claude:
-            return try await MailSmart.run(prompt, instructions: instructions + MailSmart.guardLine, maker: .claude)
         }
+        return try await MailSmart.run(prompt, instructions: instructions + MailSmart.guardLine, maker: maker)
     }
 
     /// A question about the conversation on screen.
@@ -208,7 +208,7 @@ enum MailAssist {
         }
         prompt += "\n\nNow the user asks: " + question
         let instructions = "You help the user with a mail conversation they have open. Answer what they ask, using only what the mails say. Plain, simple English, and short: a few sentences or a short list. Speak to the user as “you”. If the mails do not say, say so."
-        return Plan(notice: notice(maker), activity: maker == .mac ? "Reading the conversation on this Mac" : "Asking Claude") { _, update in
+        return Plan(notice: notice(maker), activity: maker.here ? "Reading the conversation on this Mac" : "Asking \(maker.pick.kind.short)") { _, update in
             let made = try await make(prompt, instructions: instructions, maker: maker, update: update)
             update(made)
             last = (key, question, made)
@@ -220,7 +220,7 @@ enum MailAssist {
     private static func answering(_ job: MailSmart.Job) -> Plan {
         if let text = job.fixed { return fixed(text) }
         guard let maker = maker(accounts: job.accounts, length: job.prompt.count) else { return fixed(MailSmart.whyNot) }
-        return Plan(notice: notice(maker), activity: maker == .mac ? "Reading your mail on this Mac" : "Asking Claude") { run, update in
+        return Plan(notice: notice(maker), activity: maker.here ? "Reading your mail on this Mac" : "Asking \(maker.pick.kind.short)") { run, update in
             let made = try await MailSmart.run(job.prompt, instructions: job.instructions + MailSmart.guardLine, maker: maker)
             let lines = MailAnswerLines.parse(made, count: job.sources.count)
             @MainActor func row(_ number: Int) -> AgentRun.Pick? {

@@ -22,10 +22,13 @@ public enum MailKind: String, Sendable, CaseIterable {
 public struct MailSorted: Equatable, Sendable {
     public var kind: MailKind
     public var reason: String
+    /// False when the rules only guess, so a model may read the mail and decide.
+    public var sure: Bool
 
-    public init(kind: MailKind, reason: String) {
+    public init(kind: MailKind, reason: String, sure: Bool = true) {
         self.kind = kind
         self.reason = reason
+        self.sure = sure
     }
 }
 
@@ -61,38 +64,54 @@ public enum MailSort: Sendable {
         let listMail = hasListId || hasUnsubscribe || bulk
         let automated = listMail || autoSent || machine || shopSender.has(mailbox)
 
-        // 1. Codes and sign-in links come first: they are the reason the mail exists.
-        if let code = MailSigns.code(in: facts), code.sure == .strong || automated {
-            return MailSorted(kind: .code, reason: "one-time code")
+        // 1. Codes and sign-in links come first: they are the reason the mail exists. That is only ever true of
+        // mail a machine sent for that one thing. A talk between people is never it, whatever words and numbers
+        // it holds: an answer, a forward, a mail to several readers, a mail that quotes an older one. Nor is an
+        // invitation: its "passcode" opens a meeting.
+        let talk = isTalk(facts, subject: subject, words: words)
+        if !talk, !eventSubject.has(subject), !eventBody.has(words) {
+            // A sender with no machine's name must at least write like one: say the code or link runs out, or
+            // name the code in the subject. A file sent along is a person's doing.
+            let files = (facts.header("Content-Type") ?? "").lowercased().contains("multipart/mixed")
+            let machineLike = automated || (!files && MailSigns.soundsAutomatic(words))
+            if let code = MailSigns.code(in: facts),
+               automated || (code.sure == .strong && !files && (machineLike || MailSigns.namesCode(subject))) {
+                return MailSorted(kind: .code, reason: "one-time code")
+            }
+            if machineLike, MailSigns.signInLink(in: facts) != nil { return MailSorted(kind: .code, reason: "sign-in link") }
         }
-        if MailSigns.signInLink(in: facts) != nil { return MailSorted(kind: .code, reason: "sign-in link") }
 
         // 2. Trips, then receipts. A trip mail often has a total too, so trips go first.
         let travelInSubject = travelWords.has(subject)
         let travelInBody = Set(travelWords.all(in: words).map { $0[0].lowercased() }).count
         if automated, travelInSubject || travelInBody >= 2, !promoWords.has(subject) {
-            return MailSorted(kind: .travel, reason: "flight or booking words")
+            return MailSorted(kind: .travel, reason: "flight or booking words", sure: travelInSubject && travelInBody >= 2)
         }
         let hasAmount = amount.has(words) || amount.has(subject)
         if hasAmount, !promoWords.has(subject), receiptWords.has(subject) || (automated && receiptWords.has(words)) {
-            return MailSorted(kind: .receipt, reason: "receipt words with an amount")
+            return MailSorted(kind: .receipt, reason: "receipt words with an amount", sure: automated && receiptWords.has(subject))
         }
 
         // 3. List mail: selling, telling, or just reporting.
         if listMail {
             let why = hasUnsubscribe ? "has List-Unsubscribe" : hasListId ? "has List-Id" : "Precedence: \(precedence)"
-            if promoWords.has(subject) || promoWords.all(in: words).count >= 2 {
-                return MailSorted(kind: .promotion, reason: "\(why), sale words")
+            // List mail is where the words fool the rules most: what sells, what tells and what only reports
+            // look alike. Only the plain cases are final.
+            let sales = promoWords.all(in: words).count
+            if promoWords.has(subject) || sales >= 2 {
+                return MailSorted(kind: .promotion, reason: "\(why), sale words", sure: promoWords.has(subject) && sales >= 2)
             }
             let newsy = newsWords.has(subject) || newsWords.has(facts.from.name) || newsWords.has(mailbox)
-            if machine, !newsy { return MailSorted(kind: .notification, reason: "\(why), sender is \(mailbox)") }
-            return MailSorted(kind: .newsletter, reason: why)
+            if machine, !newsy { return MailSorted(kind: .notification, reason: "\(why), sender is \(mailbox)", sure: false) }
+            return MailSorted(kind: .newsletter, reason: why, sure: newsy)
         }
 
         // 4. Other machine mail.
         if autoSent { return MailSorted(kind: .notification, reason: "Auto-Submitted: \(auto)") }
-        if machine { return MailSorted(kind: .notification, reason: "sender is \(mailbox)") }
-        return MailSorted(kind: .person, reason: "no bulk signs")
+        if machine { return MailSorted(kind: .notification, reason: "sender is \(mailbox)", sure: false) }
+        // No sign of a machine is not yet a sign of a person: plenty of shops and services send plain mail. An
+        // answer, a forward or a mail to several readers is a talk between people.
+        return MailSorted(kind: .person, reason: "no bulk signs", sure: talk)
     }
 
     // MARK: Threads
@@ -118,6 +137,29 @@ public enum MailSort: Sendable {
         var best: MailFacts?
         for message in thread where best == nil || message.date >= best!.date { best = message }
         return best
+    }
+
+    /// An answer or a forward, also behind what a mail filter put in front ("SPAM-LOW: Re: …", "[EXTERNAL] Fwd: …").
+    private static let answerSubject = MailPattern(
+        #"^\s*(?:(?:\[[^\]]{1,40}\]|[\p{L}\p{N}][\p{L}\p{N} \-_]{0,24}:)\s*){0,3}(?:re|aw|sv|antw|fw|fwd|tr|wg|rv|回复|答复)\s*[：:]"#)
+    /// The line a mail program puts over the mail it quotes.
+    private static let quoteHead = MailPattern(
+        #"(?m)^\s*(?:On .{5,200} wrote:|Am .{5,200} schrieb .{0,80}:|Le .{5,200} a écrit\s*:|El .{5,200} escribió:|Il .{5,200} ha scritto:|Pada .{5,200} menulis:|-{2,}\s*(?:Original|Forwarded) Message\s*-{2,}|From:\s.+\n\s*(?:Sent|Date|To):\s.+)\s*$"#)
+    private static let quotedLine = MailPattern(#"(?m)^\s*>[ >]?\S"#)
+    private static let eventSubject = MailPattern(
+        #"(?<![a-z])(?:webinar|seminar|workshop|conference|meeting|invitation|invited?|rsvp|event|calendar)(?![a-z])"#)
+    private static let eventBody = MailPattern(
+        #"(?<![a-z])(?:webinar id|meeting id|join (?:the |this |our |your )?(?:webinar|meeting|event)|add to (?:your )?calendar|(?:registering|registered|registration) for (?:the |this |our |your )?[^.\n]{0,80}?(?:webinar|event|meeting|workshop|conference|seminar|training))(?![a-z])"#)
+
+    /// True for mail that is part of a talk between people: an answer, a forward, a mail to several readers, or
+    /// one that quotes an older mail.
+    static func isTalk(_ facts: MailFacts, subject: String, words: String) -> Bool {
+        if answerSubject.has(subject) { return true }
+        for name in ["In-Reply-To", "References"] {
+            if let value = facts.header(name), !value.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { return true }
+        }
+        if facts.to.count + facts.cc.count > 1 { return true }
+        return quoteHead.has(words) || quotedLine.all(in: words).count >= 2
     }
 
     private static let quoteStart = MailPattern(

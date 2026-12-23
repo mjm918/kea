@@ -35,6 +35,7 @@ extension MailModel {
 
     /// Mail that came in, or got its text, since the last look joins the groups it fits. Cheap: it runs on every reload.
     func groupNewMail() {
+        sortSoon()
         guard !prefs.groups.isEmpty else { return }
         let stamp = store.groupStamp()
         guard stamp != groupStamp else { return }
@@ -153,6 +154,60 @@ extension MailModel {
         }
         let moved = fileAll(in: place, to: "trash")
         AppModel.shared.toast(moved == 1 ? "Moved 1 conversation to Trash" : "Moved \(moved) conversations to Trash")
+    }
+
+    /// Deletes everything in Trash or Junk for good. Asks first, with the number.
+    func empty(_ place: MailPlace, asking: Bool = true) {
+        guard case .role(let role) = place, role == "trash" || role == "junk", let query = query(for: place) else { return }
+        let gone = store.mails(query).filter { $0.role == role }
+        let count = store.count(query)
+        guard !gone.isEmpty else { AppModel.shared.toast("\(place.title) is already empty"); return }
+        let touched = Set(gone.map(\.account))
+        let here = touched.filter { keepsFoldersHere($0) }
+        if asking {
+            let alert = NSAlert()
+            alert.messageText = count == 1 ? "Delete the 1 conversation in \(place.title) for good?" : "Delete all \(count) conversations in \(place.title) for good?"
+            if here.isEmpty {
+                alert.informativeText = "They are removed from the server too. This cannot be undone."
+            } else if here.count == touched.count {
+                alert.informativeText = here.contains { account($0)?.popRemoveDeleted == true }
+                    ? "They are deleted from this Mac, and their copies on the server are removed too. This cannot be undone."
+                    : "They are deleted from this Mac. This cannot be undone. Copies that are still on the server stay there."
+            } else {
+                alert.informativeText = "This cannot be undone."
+            }
+            alert.addButton(withTitle: role == "trash" ? "Empty Trash" : "Empty Junk")
+            alert.addButton(withTitle: "Cancel")
+            alert.buttons.first?.hasDestructiveAction = true
+            guard alert.runModal() == .alertFirstButtonReturn else { return }
+        }
+        for id in touched {
+            let mails = gone.filter { $0.account == id }
+            if keepsFoldersHere(id) {
+                if account(id)?.popRemoveDeleted == true { store.popDoom(messages: mails.map(\.id)) }
+            } else {
+                for mail in mails { store.addPending(account: id, mailbox: mail.mailbox, uid: mail.uid, kind: "delete") }
+            }
+        }
+        store.removeNow(ids: gone.map(\.id))
+        for id in touched { push(id) }
+        if let openID, !store.threads(query, limit: 400).contains(where: { $0.id == openID }), case .role(role) = self.place { self.openID = nil }
+        reload()
+        AppModel.shared.toast(role == "trash" ? "Trash is empty" : "Junk is empty")
+    }
+
+    /// Asks, then takes an account out of Kea. Its mail stays on the server.
+    func askToRemove(_ account: MailAccount) {
+        let alert = NSAlert()
+        alert.messageText = "Remove \(account.name) from Kea?"
+        alert.informativeText = account.isPOP
+            ? "Its mail leaves this Mac. Mail that is still on the server stays there. Sent mail, folders and drafts that only exist in Kea are deleted."
+            : "Its mail leaves this Mac and stays on the server. Drafts that only exist in Kea are deleted."
+        alert.addButton(withTitle: "Remove")
+        alert.addButton(withTitle: "Cancel")
+        alert.buttons.first?.hasDestructiveAction = true
+        guard alert.runModal() == .alertFirstButtonReturn else { return }
+        remove(account)
     }
 
     // MARK: Groups the Mac's model fills
@@ -278,23 +333,16 @@ final class MailGroupDraft {
         }
     }
 
-    /// The Mac's model reads the wish. Claude does only when there is a key and an account that lets Claude help
-    /// with mail. Only the wish is sent, never a mail.
+    /// A model reads the wish: the one for sorting mail. Only the wish is sent, never a mail.
     private static func ask(_ prompt: String) async -> (String?, String) {
-        let app = AppModel.shared
         #if DEBUG
         if let canned = DebugState.mailGroupAnswer { return (canned.isEmpty ? nil : canned, "mac") }
         #endif
-        if app.onDevice.ready, let text = try? await app.onDevice.rewrite(prompt, instructions: MailGroupReader.instructions) {
-            return (text, "mac")
-        }
-        if app.hasAPIKey, MailModel.shared.accounts.contains(where: \.claude) {
-            let client = ClaudeClient(config: ClaudeConfig(apiKey: app.apiKey(), model: app.settings.model, effort: "low"))
-            if let reply = try? await client.send(system: MailGroupReader.instructions, tools: [], messages: [["role": "user", "content": .string(prompt)]]) {
-                return (reply.text, "claude")
-            }
-        }
-        return (nil, "words")
+        // The model for sorting reads it. One outside this Mac only where an account lets such a model help with mail.
+        let outside = MailModel.shared.accounts.contains(where: \.claude)
+        guard let pick = AIHub.shared.pick(job: .sort, length: prompt.count, outsideAllowed: outside),
+              let text = try? await AIHub.shared.run(pick, system: MailGroupReader.instructions, prompt: prompt) else { return (nil, "words") }
+        return (text, pick.isApple ? "mac" : (pick.outside ? pick.kind.short : "local"))
     }
 
     /// Counts the inbox mail the rule takes, and keeps the newest three to show.
@@ -473,8 +521,9 @@ struct MailGroupCard: View {
     private var readerWords: String {
         switch model.reader {
         case "mac": "Read on this Mac"
-        case "claude": "Read by Claude"
-        default: ""
+        case "local": "Read on this Mac, by your local model"
+        case "words", "": ""
+        default: "Read by \(model.reader)"
         }
     }
 
@@ -500,6 +549,63 @@ struct MailGroupCard: View {
 }
 
 /// The right-click menu of a group in the sidebar: the five Kea knows, and the ones you made.
+/// What a right click on an inbox offers. With one account "Inbox" stands for that account.
+struct MailInboxMenu: View {
+    /// Nil for All Inboxes.
+    let account: String?
+    private let mail = MailModel.shared
+
+    var body: some View {
+        let place = MailPlace.inbox(account)
+        // The one account this row stands for.
+        let one = account.flatMap { mail.account($0) } ?? (mail.accounts.count == 1 ? mail.accounts[0] : nil)
+        Button("Mark All as Read") { mail.markAllRead(place) }
+        Button("Get New Mail Now") { mail.refresh(account) }
+        if let one {
+            Button("New Message from This Account") { mail.compose(MailComposer(account: one.id)) }
+        }
+        Toggle("Show Unread Only", isOn: Binding(get: { mail.place == place && mail.filter == .unread }, set: { on in
+            if !mail.searchText.isEmpty { mail.searchText = "" }
+            mail.place = place
+            mail.filter = on ? .unread : .all
+        }))
+        if let one {
+            Divider()
+            Picker("Tell Me About New Mail", selection: Binding(get: { one.quiet }, set: { quiet in
+                var changed = one
+                changed.quiet = quiet
+                mail.update(changed)
+            })) {
+                Text("As Usual").tag(false)
+                Text("Never").tag(true)
+            }
+            Divider()
+            Button("Edit Account…") {
+                mail.editing = one.id
+                (NSApp.delegate as? AppDelegate)?.showSettings(pane: "mail")
+            }
+            Button("Remove Account…") { mail.askToRemove(one) }
+        }
+        Divider()
+        Button("Add Account…") { mail.adding = MailAddModel() }
+    }
+}
+
+/// What a right click on Sent, Archive, Junk or Trash offers.
+struct MailFolderMenu: View {
+    let role: String
+    private let mail = MailModel.shared
+
+    var body: some View {
+        let place = MailPlace.role(role)
+        Button("Mark All as Read") { mail.markAllRead(place) }
+        if role == "trash" || role == "junk" {
+            Divider()
+            Button(role == "trash" ? "Empty Trash…" : "Empty Junk…") { mail.empty(place) }
+        }
+    }
+}
+
 struct MailGroupMenu: View {
     let place: MailPlace
     /// Starts renaming, in the row itself.

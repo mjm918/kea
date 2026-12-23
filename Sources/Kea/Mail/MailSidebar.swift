@@ -38,16 +38,29 @@ struct MailSidebarPage: View {
                 LazyVStack(alignment: .leading, spacing: 1) {
                     SidebarHeader(text: "Inboxes", first: true)
                     if mail.accounts.count > 1 {
-                        row(.inbox(nil))
-                        ForEach(mail.accounts) { account in row(.inbox(account.id)) }
+                        row(.inbox(nil)).contextMenu { MailInboxMenu(account: nil) }
+                        ForEach(mail.accounts) { account in
+                            row(.inbox(account.id)).contextMenu { MailInboxMenu(account: account.id) }
+                        }
                     } else {
-                        row(.inbox(nil), title: "Inbox", symbol: "tray.fill")
+                        row(.inbox(nil), title: "Inbox", symbol: "tray.fill").contextMenu { MailInboxMenu(account: nil) }
                     }
+                    Button { mail.adding = MailAddModel() } label: {
+                        HStack(spacing: 8) {
+                            Image(systemName: "plus").font(.system(size: 12, weight: .semibold)).frame(width: 16)
+                            Text("Add Account").font(theme.font())
+                            Spacer(minLength: 0)
+                        }
+                        .foregroundStyle(theme.ink.opacity(0.6))
+                    }
+                    .buttonStyle(RowButtonStyle())
+                    .help("Add another mail address. Gmail, Outlook, iCloud, or any IMAP or POP server.")
                     SidebarHeader(text: "Smart")
                     row(.needsReply)
                     row(.waiting)
                     row(.snoozed)
                     row(.sendLater)
+                    row(.followUps)
                     SidebarHeader(text: "Sorted for you")
                     ForEach(MailModel.builtInKinds.filter { !mail.prefs.kindsHidden.contains($0) }, id: \.self) { kind in
                         row(.kind(kind)).contextMenu { MailGroupMenu(place: .kind(kind)) }
@@ -80,10 +93,9 @@ struct MailSidebarPage: View {
                     }
                     SidebarHeader(text: "More")
                     row(.role("drafts"))
-                    row(.role("sent"))
-                    row(.role("archive"))
-                    row(.role("junk"))
-                    row(.role("trash"))
+                    ForEach(["sent", "archive", "junk", "trash"], id: \.self) { role in
+                        row(.role(role)).contextMenu { MailFolderMenu(role: role) }
+                    }
                 }
                 .padding(.horizontal, 10)
                 .padding(.top, 1)

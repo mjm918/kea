@@ -32,6 +32,7 @@ struct MailButton: View {
             .accessibilityLabel(unread > 0 ? "Mail, \(unread) unread" : "Mail")
             .accessibilityAddTraits(on ? .isSelected : [])
             .anchorPreference(key: MailButtonPlace.self, value: .bounds) { $0 }
+            .noWindowDrag()
         }
     }
 }

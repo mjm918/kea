@@ -1,137 +1,211 @@
 import XCTest
 @testable import KeaCore
 
-/// Find Settings: which server is picked when several of the usual names answer.
+/// Search in plain words, and conversations held back for Undo.
 final class MailFindTests: XCTestCase {
-    /// What sits behind one "host:port" of a pretend network.
-    private enum Kind {
-        case ssl
-        case pop(stls: Bool)
-        case smtp(startTLS: Bool)
-        /// Something answers, but it is no mail server.
-        case noise
+    private var calendar: Calendar {
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = TimeZone(identifier: "UTC")!
+        calendar.firstWeekday = 2
+        return calendar
+    }
+    /// Wednesday, 23 December 2026.
+    private var now: Date { calendar.date(from: DateComponents(year: 2026, month: 12, day: 23, hour: 10))! }
+    private func day(_ year: Int, _ month: Int, _ day: Int) -> Date { calendar.date(from: DateComponents(year: year, month: month, day: day))! }
+    private func read(_ typed: String) -> MailFindPlan? { MailFind.read(typed, now: now, calendar: calendar) }
+
+    // MARK: Reading
+
+    func testWhoWhenAndWhat() throws {
+        let plan = try XCTUnwrap(read("invoices from northwind last month"))
+        XCTAssertEqual(plan.who, ["northwind"])
+        XCTAssertEqual(plan.words, ["invoice"])
+        XCTAssertEqual(plan.after, day(2026, 11, 1))
+        XCTAssertEqual(plan.before, day(2026, 12, 1))
+        XCTAssertTrue(plan.hasShape)
+        XCTAssertEqual(plan.said(), ["From Northwind", "Last month", "About “invoice”"])
     }
 
-    private func maker(_ table: [String: Kind]) -> MailSession.LinkMaker {
-        { host, port, wire, use in
-            XCTAssertEqual(use, .probe, "finding settings only knocks")
-            guard let kind = table["\(host):\(port)"] else { throw MailLinkError("\(host) (port \(port)) did not answer in time.") }
-            switch kind {
-            case .ssl:
-                guard wire == .tls else { throw MailLinkError("\(host) closed the line.") }
-                return SMTPScriptedLink([])
-            case .pop(let stls):
-                guard wire == .open else { throw MailLinkError("Could not set up encryption with \(host).") }
-                let server = FakePOPServer()
-                server.capa = ["TOP", "UIDL", "USER"] + (stls ? ["STLS"] : [])
-                return server.visit()
-            case .smtp(let startTLS):
-                guard wire == .open else { throw MailLinkError("Could not set up encryption with \(host).") }
-                return SMTPScriptedLink([.greeting, .ehlo, .says(startTLS ? ["250-mx.test.example", "250-STARTTLS", "250 SIZE 1000"] : ["250-mx.test.example", "250 SIZE 1000"])])
-            case .noise:
-                guard wire == .open else { throw MailLinkError("Could not set up encryption with \(host).") }
-                return SMTPScriptedLink([.says("SSH-2.0-OpenSSH_9.6")])
-            }
+    func testSortsOfMail() throws {
+        XCTAssertEqual(try XCTUnwrap(read("unread newsletters")).kind, "newsletter")
+        XCTAssertTrue(try XCTUnwrap(read("unread newsletters")).unread)
+        XCTAssertEqual(try XCTUnwrap(read("receipts this year")).kind, "receipt")
+        XCTAssertEqual(try XCTUnwrap(read("offers from harbor")).kind, "promotion")
+        let files = try XCTUnwrap(read("mail from jon park with a file"))
+        XCTAssertTrue(files.files)
+        XCTAssertEqual(files.who, ["jon park"])
+        XCTAssertEqual(files.words, [])
+        XCTAssertTrue(try XCTUnwrap(read("flagged mail from mira")).flagged)
+    }
+
+    func testOneReceiptIsAWordNotASort() throws {
+        // "receipts" names the group. One "receipt" is looked for as a word: people send receipts too.
+        let plan = try XCTUnwrap(read("receipt from northwind"))
+        XCTAssertEqual(plan.kind, "")
+        XCTAssertEqual(plan.words, ["receipt"])
+    }
+
+    func testMailYouSent() throws {
+        let plan = try XCTUnwrap(read("what i sent to mira about the keys"))
+        XCTAssertTrue(plan.mine)
+        XCTAssertEqual(plan.to, ["mira"])
+        XCTAssertEqual(plan.who, [])
+        XCTAssertEqual(plan.words, ["key"])
+        XCTAssertEqual(plan.said().first, "Sent by you to Mira")
+    }
+
+    func testANameBeforeAWordForWritingIsTheSender() throws {
+        let plan = try XCTUnwrap(read("that thing mira wrote me about the keys"))
+        XCTAssertEqual(plan.who, ["mira"])
+        XCTAssertEqual(plan.words, ["key"])
+        let other = try XCTUnwrap(read("anything tom sent with the contract draft"))
+        XCTAssertEqual(other.who, ["tom"])
+        XCTAssertEqual(other.words, ["contract", "draft"])
+        XCTAssertFalse(other.mine)
+        // "I sent" is about your own mail, not a sender called "i".
+        XCTAssertEqual(try XCTUnwrap(read("the offer i sent last week")).who, [])
+    }
+
+    func testAModelMayOnlyNarrowBySomethingThatWasTyped() throws {
+        // A small model fills what it is shown: today's date, a sort of mail nobody named.
+        let answer = #"{"from":["tom"],"to":[],"words":["contract"],"after":"2026-12-23","before":"","unread":true,"files":true,"flagged":false,"kind":"promotion","mine":true}"#
+        let plan = try XCTUnwrap(MailFind.plan(fromModel: answer, typed: "what tom had to say on the contract", calendar: calendar))
+        XCTAssertEqual(plan.who, ["tom"])
+        XCTAssertEqual(plan.words, ["contract"])
+        XCTAssertNil(plan.after)
+        XCTAssertFalse(plan.unread)
+        XCTAssertFalse(plan.files)
+        XCTAssertFalse(plan.mine)
+        XCTAssertEqual(plan.kind, "")
+        let timed = try XCTUnwrap(MailFind.plan(fromModel: answer, typed: "unread pdf offers tom sent since yesterday", calendar: calendar))
+        XCTAssertNotNil(timed.after)
+        XCTAssertTrue(timed.unread)
+        XCTAssertTrue(timed.files)
+        XCTAssertEqual(timed.kind, "promotion")
+    }
+
+    func testBareWordsHaveNoShape() throws {
+        let plan = try XCTUnwrap(read("production api key"))
+        XCTAssertFalse(plan.hasShape, "bare words stay an ordinary search")
+        XCTAssertEqual(plan.words, ["production", "api", "key"])
+    }
+
+    func testTheSearchsOwnShortWordsAreLeftAlone() {
+        XCTAssertNil(read("from:mira is:unread keys"))
+        XCTAssertNil(read("has:attachment invoice"))
+    }
+
+    func testWordsAreLookedForByTheirStart() {
+        XCTAssertEqual(MailFind.stem("invoices"), "invoice")
+        XCTAssertEqual(MailFind.stem("keys"), "key")
+        XCTAssertEqual(MailFind.stem("boxes"), "box")
+        XCTAssertEqual(MailFind.stem("addresses"), "address")
+        XCTAssertEqual(MailFind.stem("status"), "status")
+        XCTAssertEqual(MailFind.stem("bus"), "bus")
+        XCTAssertEqual(MailFind.stem("kea-214"), "kea-214")
+    }
+
+    // MARK: A model's help
+
+    func testAModelsAnswerIsReadWithCare() throws {
+        let plan = try XCTUnwrap(MailFind.plan(fromModel: """
+        Here you go: {"from":["Mira"],"to":[],"words":["keys"],"after":"2026-12-01","before":"","unread":false,"files":true,"flagged":false,"kind":"","mine":false}
+        """, calendar: calendar))
+        XCTAssertEqual(plan.who, ["mira"])
+        XCTAssertEqual(plan.words, ["key"])
+        XCTAssertTrue(plan.files)
+        XCTAssertEqual(plan.after, day(2026, 12, 1))
+        XCTAssertEqual(plan.when, "since 1 Dec 2026")
+    }
+
+    func testAModelCannotAskForWhatTheSearchDoesNotKnow() {
+        XCTAssertNil(MailFind.plan(fromModel: "I am not sure what you mean."))
+        XCTAssertNil(MailFind.plan(fromModel: "{}"))
+        // A sort that is not one, a date that is not one, a name that would widen the search: all dropped.
+        let plan = MailFind.plan(fromModel: #"{"from":["%"],"words":["plan"],"kind":"code","after":"soon","before":"2026-13-40"}"#, calendar: calendar)
+        XCTAssertEqual(plan?.who, [])
+        XCTAssertEqual(plan?.kind, "")
+        XCTAssertNil(plan?.after)
+        XCTAssertNil(plan?.before)
+        XCTAssertEqual(plan?.words, ["plan"])
+    }
+
+    func testTheModelIsToldTheDateAndGivenNoMail() {
+        let text = MailFind.instructions(now: now, calendar: calendar)
+        XCTAssertTrue(text.contains("2026-12-23, Wednesday"))
+        XCTAssertTrue(text.contains(#""from":[]"#))
+    }
+
+    // MARK: In the store
+
+    private func filled() throws -> (MailStore, [Int64], URL) {
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent("kea-find-" + UUID().uuidString)
+        let store = MailStore(folder: folder, key: MailSeal.newKey())
+        store.saveMailboxes(account: "work", [MailBox(account: "work", path: "INBOX", name: "Inbox", role: "inbox"),
+                                              MailBox(account: "work", path: "Archive", name: "Archive", role: "archive")])
+        func source(_ from: String, _ subject: String, _ text: String, _ date: String) -> Data {
+            Data("From: \(from)\r\nTo: \(Sample.me)\r\nSubject: \(subject)\r\nDate: \(date)\r\nMessage-ID: <\(UUID().uuidString)@x.example>\r\nContent-Type: text/plain\r\n\r\n\(text)\r\n".utf8)
         }
+        let mails = [
+            source("Northwind Supply <billing@northwind.example>", "Your invoice 20417", "The invoice total is 1,240.00.", "Tue, 10 Nov 2026 09:00:00 +0000"),
+            source("Northwind Supply <billing@northwind.example>", "Invoices for October", "Two invoices are attached.", "Fri, 20 Nov 2026 09:00:00 +0000"),
+            source("Northwind Supply <billing@northwind.example>", "Your invoice 20533", "The invoice total is 310.00.", "Thu, 10 Dec 2026 09:00:00 +0000"),
+            source("Mira Osei <mira@northwind.example>", "Lunch next week?", "Are you free on Tuesday?", "Thu, 12 Nov 2026 09:00:00 +0000"),
+            source("Harbor Hosting <billing@harbor.example>", "Your invoice H-88", "The invoice total is 12.00.", "Sat, 14 Nov 2026 09:00:00 +0000"),
+        ]
+        let ids = try mails.map { raw in
+            try XCTUnwrap(store.addLocal(MailDigest.incoming(source: raw, own: [Sample.me]), raw: raw, account: "work", mailbox: "INBOX", own: [Sample.me]))
+        }
+        return (store, ids, folder)
     }
 
-    func testSSLWinsAndAmongEqualsTheFirstUsualName() async {
-        let found = await MailCheck.find(domain: "Fernhill.example ", pop: true, link: maker([
-            "mail.fernhill.example:995": .ssl, "pop.fernhill.example:995": .ssl, "mail.fernhill.example:110": .pop(stls: true),
-            "mail.fernhill.example:465": .ssl, "smtp.fernhill.example:465": .ssl, "mail.fernhill.example:587": .smtp(startTLS: true),
-        ]))
-        XCTAssertEqual(found.incoming, MailCheck.FoundServer(host: "pop.fernhill.example", port: 995, wire: .tls))
-        XCTAssertEqual(found.outgoing, MailCheck.FoundServer(host: "smtp.fernhill.example", port: 465, wire: .tls))
-        XCTAssertEqual(found.words(pop: true), "Found POP at pop.fernhill.example on 995 with SSL, and sending at smtp.fernhill.example on 465 with SSL.")
+    func testAPlanFindsItsMail() throws {
+        let (store, ids, folder) = try filled()
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let plan = try XCTUnwrap(read("invoices from northwind last month"))
+        let found = store.allThreads(.find(plan)).map(\.latest.id)
+        XCTAssertEqual(Set(found), [ids[0], ids[1]], "the December invoice, the lunch and the other firm's invoice are left out")
+        XCTAssertEqual(store.count(.find(plan)), 2)
+
+        XCTAssertEqual(store.allThreads(.find(MailFindPlan(who: ["northwind"]))).count, 4)
+        XCTAssertEqual(store.allThreads(.find(MailFindPlan(who: ["mira osei"]))).map(\.latest.id), [ids[3]])
+        store.setFlag("\\Seen", on: true, ids: [ids[0], ids[1], ids[2], ids[3]])
+        XCTAssertEqual(store.allThreads(.find(MailFindPlan(unread: true))).map(\.latest.id), [ids[4]])
+        XCTAssertTrue(store.allThreads(.find(MailFindPlan(who: ["%"], words: ["nothing-like-this"]))).isEmpty)
     }
 
-    func testAServerWithNoEncryptionIsTakenOnlyWhenNothingBetterAnswers() async {
-        // The business server this was built for: POP on 110 and sending on 25, nothing encrypted.
-        let bare = await MailCheck.find(domain: "fernhill.example", pop: true, link: maker([
-            "mail.fernhill.example:110": .pop(stls: false), "mail.fernhill.example:25": .smtp(startTLS: false),
-        ]))
-        XCTAssertEqual(bare.incoming, MailCheck.FoundServer(host: "mail.fernhill.example", port: 110, wire: .open))
-        XCTAssertEqual(bare.outgoing, MailCheck.FoundServer(host: "mail.fernhill.example", port: 25, wire: .open))
-        XCTAssertTrue(bare.words(pop: true).contains("with no encryption"), bare.words(pop: true))
+    func testHeldConversationsAreInNoListUntilTheyComeBack() throws {
+        let (store, ids, folder) = try filled()
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let rows = store.allThreads(.inbox(account: nil))
+        XCTAssertEqual(rows.count, 5)
+        let two = rows.filter { [ids[0], ids[4]].contains($0.latest.id) }.map { (account: $0.latest.account, thread: $0.latest.thread) }
+        store.hold(two)
+        XCTAssertEqual(store.heldCount, 2)
+        XCTAssertEqual(store.allThreads(.inbox(account: nil)).count, 3)
+        XCTAssertEqual(store.count(.inbox(account: nil)), 3)
+        XCTAssertEqual(store.count(.inbox(account: nil), unreadOnly: true), 3)
+        XCTAssertEqual(store.allThreads(.search("invoice")).count, 2, "a search does not find them either")
+        XCTAssertNotNil(store.message(id: ids[0]), "the mail itself is untouched")
 
-        // A later name that can encrypt comes before an earlier one that cannot.
-        let better = await MailCheck.find(domain: "fernhill.example", pop: true, link: maker([
-            "mail.fernhill.example:110": .pop(stls: false), "fernhill.example:110": .pop(stls: true),
-            "smtp.fernhill.example:25": .smtp(startTLS: false), "mail.fernhill.example:587": .smtp(startTLS: true),
-        ]))
-        XCTAssertEqual(better.incoming, MailCheck.FoundServer(host: "fernhill.example", port: 110, wire: .startTLS))
-        XCTAssertEqual(better.outgoing, MailCheck.FoundServer(host: "mail.fernhill.example", port: 587, wire: .startTLS))
+        store.release(two)
+        XCTAssertEqual(store.heldCount, 0)
+        XCTAssertEqual(store.allThreads(.inbox(account: nil)).count, 5)
     }
 
-    func testIMAPLooksOnItsOwnNamesAndPorts() async {
-        let found = await MailCheck.find(domain: "fernhill.example", pop: false, link: maker([
-            "imap.fernhill.example:993": .ssl, "pop.fernhill.example:995": .ssl,
-        ]))
-        XCTAssertEqual(found.incoming, MailCheck.FoundServer(host: "imap.fernhill.example", port: 993, wire: .tls))
-        XCTAssertNil(found.outgoing)
-        XCTAssertTrue(found.words(pop: false).hasPrefix("Found IMAP at imap.fernhill.example on 993 with SSL."), found.words(pop: false))
-    }
-
-    func testSomethingThatIsNoMailServerIsNotTaken() async {
-        let found = await MailCheck.find(domain: "fernhill.example", pop: true, link: maker([
-            "mail.fernhill.example:110": .noise, "mail.fernhill.example:25": .noise,
-        ]))
-        XCTAssertNil(found.incoming)
-        XCTAssertNil(found.outgoing)
-        XCTAssertTrue(found.words(pop: true).hasPrefix("No mail server answered"), found.words(pop: true))
-    }
-
-    func testANameThatIsNoDomainIsNotLookedUp() async {
-        let found = await MailCheck.find(domain: "localhost", pop: true, link: { _, _, _, _ in
-            XCTFail("nothing may be opened")
-            throw MailLinkError("no")
-        })
-        XCTAssertEqual(found, MailCheck.FoundSettings())
-    }
-
-    // MARK: Certificates a person chose to trust
-
-    func testAPinIsKeptPerServerAndPort() {
-        let trust = MailTrust()
-        trust.setPins(["Mail.Fernhill.example:995": "AB12"])
-        XCTAssertNil(trust.pin(host: "mail.fernhill.example", port: 995), "keys are compared as they are saved by MailTrust.key")
-        trust.setPins([MailTrust.key(host: "Mail.Fernhill.example", port: 995): "AB12"])
-        XCTAssertEqual(trust.pin(host: "mail.fernhill.example", port: 995), "ab12")
-        XCTAssertNil(trust.pin(host: "mail.fernhill.example", port: 465), "another port is another server")
-        trust.add("CD34", for: MailTrust.key(host: "mail.fernhill.example", port: 465))
-        XCTAssertEqual(trust.pin(host: "MAIL.fernhill.example", port: 465), "cd34")
-        trust.setPins([:])
-        XCTAssertNil(trust.pin(host: "mail.fernhill.example", port: 465), "a pin of an account that was not saved is gone")
-    }
-
-    func testARefusedCertificateIsHandedOutOnce() {
-        let trust = MailTrust()
-        let shown = MailCertificate(host: "mail.fernhill.example", port: 995, name: "mail.hostcompany.net", until: nil,
-                                    fingerprint: "4f2a9c11aabbccddeeff00112233445566778899aabbccddeeff0011d807aa01", why: "It was made for another server name.")
-        trust.noteRefused(shown)
-        XCTAssertNil(trust.takeRefused(host: "mail.fernhill.example", port: 465))
-        XCTAssertEqual(trust.takeRefused(host: "Mail.Fernhill.example", port: 995), shown)
-        XCTAssertNil(trust.takeRefused(host: "mail.fernhill.example", port: 995))
-        XCTAssertEqual(shown.shortFingerprint, "4F:2A:9C:11 … D8:07:AA:01")
-        XCTAssertEqual(shown.longFingerprint.count, 32 * 3 - 1)
-    }
-
-    func testOldAccountsLoadWithTheNewChoices() throws {
-        let old = """
-        {"id":"a1","name":"Work","address":"ana@fernhill.example","displayName":"Ana Reyes","provider":"other","user":"ana@fernhill.example","signIn":"password",
-         "imapHost":"mail.fernhill.example","imapPort":110,"imapWire":"open","smtpHost":"mail.fernhill.example","smtpPort":25,"smtpWire":"open","server":"pop"}
-        """
-        var account = try JSONDecoder().decode(MailAccount.self, from: Data(old.utf8))
-        XCTAssertEqual(account.popEveryMinutes, 5)
-        XCTAssertFalse(account.quiet)
-        XCTAssertTrue(account.pinned.isEmpty)
-        XCTAssertEqual(POPSession.visitEvery(account), 300)
-        account.popEveryMinutes = 0
-        XCTAssertEqual(POPSession.visitEvery(account), 60, "never faster than once a minute")
-        account.popEveryMinutes = 30
-        account.quiet = true
-        account.pinned = [MailTrust.key(host: "mail.fernhill.example", port: 995): "ab12"]
-        XCTAssertEqual(try JSONDecoder().decode(MailAccount.self, from: JSONEncoder().encode(account)), account)
-        XCTAssertEqual(POPSession.visitEvery(account), 1800)
+    func testAKeaThatQuitWhileHoldingShowsTheMailAgain() throws {
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent("kea-held-" + UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let key = MailSeal.newKey()
+        var store: MailStore? = MailStore(folder: folder, key: key)
+        store?.saveMailboxes(account: "work", [MailBox(account: "work", path: "INBOX", name: "Inbox", role: "inbox")])
+        let raw = Data("From: Mira Osei <mira@northwind.example>\r\nTo: \(Sample.me)\r\nSubject: Hello\r\nMessage-ID: <h1@x.example>\r\nContent-Type: text/plain\r\n\r\nHi.\r\n".utf8)
+        _ = try XCTUnwrap(store?.addLocal(MailDigest.incoming(source: raw, own: [Sample.me]), raw: raw, account: "work", mailbox: "INBOX", own: [Sample.me]))
+        let row = try XCTUnwrap(store?.allThreads(.inbox(account: nil)).first)
+        store?.hold([(account: row.latest.account, thread: row.latest.thread)])
+        XCTAssertEqual(store?.allThreads(.inbox(account: nil)).count, 0)
+        store = nil
+        let again = MailStore(folder: folder, key: key)
+        XCTAssertEqual(again.allThreads(.inbox(account: nil)).count, 1)
     }
 }

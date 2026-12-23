@@ -25,7 +25,7 @@ enum SettingsWindow {
         Pane(id: "looks", title: "Looks", symbol: "paintbrush.fill", words: "theme look glass colour color dark light"),
         Pane(id: "plugins", title: "Plugins", symbol: "puzzlepiece.extension.fill", words: "features history go back remove"),
         Pane(id: "agents", title: "Agents", symbol: "point.3.filled.connected.trianglepath.dotted", words: "mcp claude code codex cursor connect disconnect terminal"),
-        Pane(id: "assistant", title: "Assistant", symbol: "sparkle", words: "claude api key model effort opus sonnet haiku"),
+        Pane(id: "assistant", title: "AI", symbol: "sparkle", words: "assistant claude api key model effort opus sonnet haiku providers openai gemini google openrouter ollama lm studio local custom server jobs"),
         Pane(id: "passwords", title: "Passwords", symbol: "key.fill", words: "passwords logins sign in accounts keychain import csv"),
         Pane(id: "privacy", title: "Privacy", symbol: "hand.raised.fill", words: "cookies site data website data clear browsing history cache sign out"),
         Pane(id: "blocking", title: "Ad Blocking", symbol: "shield.fill", words: "ads trackers easylist easyprivacy blocker sites"),
@@ -52,7 +52,7 @@ enum SettingsWindow {
 
     static func select(_ pane: String, in window: NSWindow?) {
         // Older names still open the right pane.
-        let id = ["models": "assistant"][pane] ?? pane
+        let id = ["models": "assistant", "ai": "assistant"][pane] ?? pane
         if panes.contains(where: { $0.id == id }) { SettingsNav.shared.pane = id }
     }
 }
@@ -82,7 +82,7 @@ private struct SettingsRoot: View {
                 case "looks": LooksPane()
                 case "plugins": PluginsPane()
                 case "agents": AgentsPane()
-                case "assistant": ModelsPane()
+                case "assistant": AIPane()
                 case "blocking": BlockingPane()
                 case "sites": SitesPane()
                 case "casting": CastPane()
@@ -520,7 +520,8 @@ private struct AgentsPane: View {
                         IconTile(symbol: "sparkle")
                         VStack(alignment: .leading, spacing: 2) {
                             Text("Assistant")
-                            Text(app.hasAPIKey ? "Built in · uses your Claude account" : "Built in · add a Claude key to use it")
+                            Text(AIHub.shared.assistantProvider != nil ? "Built in · uses the model you picked in Settings › AI"
+                                 : (app.hasAPIKey ? "Built in · uses your Claude account" : "Built in · add a Claude key to use it"))
                                 .font(.callout).foregroundStyle(.secondary)
                         }
                         Spacer()
@@ -560,83 +561,6 @@ private struct AgentsPane: View {
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
-    }
-}
-
-private struct ModelsPane: View {
-    private let app = AppModel.shared
-    @State private var key = ""
-    @State private var saved = false
-
-    static let models: [(id: String, name: String)] = [
-        ("claude-opus-5-5", "Claude Opus 5.5"),
-        ("claude-sonnet-5-5", "Claude Sonnet 5.5"),
-        ("claude-haiku-5-5", "Claude Haiku 5.5"),
-        ("claude-fable-5-2", "Claude Fable 5.2"),
-    ]
-
-    var body: some View {
-        @Bindable var app = app
-        Form {
-            Section {
-                SecureField("Claude API key", text: $key, prompt: Text(app.hasAPIKey ? "A key is saved" : "sk-ant-…"))
-                HStack {
-                    Button("Save Key") {
-                        saved = Keychain.write("anthropic-api-key", key.trimmingCharacters(in: .whitespacesAndNewlines))
-                        key = ""
-                        app.refreshAPIKeyState()
-                    }
-                    .disabled(key.trimmingCharacters(in: .whitespaces).isEmpty)
-                    if app.hasAPIKey {
-                        Button("Remove Key") {
-                            Keychain.write("anthropic-api-key", "")
-                            saved = false
-                            app.refreshAPIKeyState()
-                        }
-                    }
-                    if saved { Text("Saved in your Keychain").font(.caption).foregroundStyle(.secondary) }
-                }
-            } footer: {
-                Text("Make a key at platform.claude.com. It stays in your Mac's Keychain. What you ask the Assistant, and the pages it reads for you, are sent to Claude with this key, and usage is billed to that account.")
-            }
-
-            Section {
-                Picker("Answer with", selection: $app.settings.answerWith) {
-                    Text("Automatic").tag("auto")
-                    Text("Claude").tag("claude")
-                    Text("This Mac only").tag("mac")
-                }
-                LabeledContent("Apple's model on this Mac") {
-                    switch app.onDevice.status {
-                    case .ready: Label("Ready", systemImage: "checkmark.circle.fill").foregroundStyle(.green)
-                    case .off(let why): Text(why).foregroundStyle(.secondary).multilineTextAlignment(.trailing)
-                    }
-                }
-            } header: {
-                Text("Who answers")
-            } footer: {
-                Text("Automatic: questions about a page are answered on this Mac by Apple's model, free and private. Jobs to do on pages, and pictures, go to Claude. Without a Claude key, every question stays on this Mac.")
-            }
-            .onAppear { app.onDevice.refresh() }
-
-            Section {
-                Picker("Model", selection: $app.settings.model) {
-                    ForEach(ModelsPane.models, id: \.id) { Text($0.name).tag($0.id) }
-                }
-                Picker("Effort", selection: $app.settings.effort) {
-                    Text("Low").tag("low")
-                    Text("Medium").tag("medium")
-                    Text("High").tag("high")
-                    Text("Extra high").tag("xhigh")
-                }
-            } footer: {
-                Text("More effort thinks longer and costs more. If the chosen model declines a request, Claude may answer with another of its models instead.")
-            }
-        }
-        .formStyle(.grouped)
-        .onChange(of: app.settings.model) { _, _ in app.save() }
-        .onChange(of: app.settings.effort) { _, _ in app.save() }
-        .onChange(of: app.settings.answerWith) { _, _ in app.save() }
     }
 }
 
