@@ -127,7 +127,11 @@ enum MailAssist {
         last = nil
         madeFrom = [:]
         inHistory = []
+        talk += 1
     }
+
+    /// Counts the talks, so a note about an answer of the last talk is not put on an answer of this one.
+    private static var talk = 0
 
     /// Which accounts' mail each answer in the talk was made from. Text highlighted in such an answer is mail text:
     /// it may go to a model outside this Mac only where those accounts allow it.
@@ -149,16 +153,31 @@ enum MailAssist {
     static func marking(_ accounts: Set<String>, in run: AgentRun, work: () async throws -> Void) async rethrows {
         let before = Set(run.entries.map(\.id))
         defer {
-            if !accounts.isEmpty {
-                for entry in run.entries where !before.contains(entry.id) { if case .assistant = entry { madeFrom[entry.id] = accounts } }
-            }
+            // Noted also when it is no mail at all: then the answer is known to be free of it.
+            for entry in run.entries where !before.contains(entry.id) { if case .assistant = entry { madeFrom[entry.id] = accounts } }
         }
         try await work()
     }
 
+    /// The same for answers the chosen model is about to write on its own: each one made from now until the run
+    /// rests had this mail text in front of it, in the quote or in the talk's history.
+    static func markComing(_ accounts: Set<String>, in run: AgentRun) {
+        let before = Set(run.entries.map(\.id))
+        let mine = talk
+        Task { @MainActor in
+            while run.state.isActive { try? await Task.sleep(nanoseconds: 300_000_000) }
+            guard mine == talk else { return }
+            for entry in run.entries where !before.contains(entry.id) {
+                if case .assistant = entry { madeFrom[entry.id] = (madeFrom[entry.id] ?? []).union(accounts) }
+            }
+        }
+    }
+
     static func accounts(of quote: AgentRun.Quote?) -> Set<String> {
         guard let quote, quote.fromAssistant else { return [] }
-        return madeFrom[quote.source] ?? []
+        // An answer nothing was noted about (it is still being written, say) counts as made from all the mail in
+        // this talk: when in doubt, the text stays where the mail's own rule keeps it.
+        return madeFrom[quote.source] ?? inHistory
     }
 
     private typealias Update = @MainActor (String) -> Void

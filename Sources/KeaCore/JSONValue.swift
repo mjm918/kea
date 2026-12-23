@@ -62,7 +62,8 @@ public enum JSONValue: Equatable, Sendable {
 
     public var stringValue: String? { if case .string(let s) = self { return s }; return nil }
     public var doubleValue: Double? { if case .number(let n) = self { return n }; return nil }
-    public var intValue: Int? { if case .number(let n) = self, n.rounded() == n { return Int(n) }; return nil }
+    /// A whole number that fits. Nil for 1.5, and for what no Int can hold (1e300, infinity): that used to stop Kea.
+    public var intValue: Int? { if case .number(let n) = self { return Int(exactly: n) }; return nil }
     public var boolValue: Bool? { if case .bool(let b) = self { return b }; return nil }
     public var arrayValue: [JSONValue]? { if case .array(let a) = self { return a }; return nil }
     public var objectValue: [String: JSONValue]? { if case .object(let o) = self { return o }; return nil }

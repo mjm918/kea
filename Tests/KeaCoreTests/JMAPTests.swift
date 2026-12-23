@@ -586,6 +586,17 @@ final class JMAPTests: XCTestCase {
         XCTAssertEqual(row.headers["list-id"], "<news.example.org> second line", "a header is found whatever name the server answers it under")
     }
 
+    func testANumberNoIntCanHoldIsNoNumber() {
+        XCTAssertEqual(JSONValue.number(42).intValue, 42)
+        XCTAssertEqual(JSONValue.number(-7).intValue, -7)
+        XCTAssertNil(JSONValue.number(1.5).intValue)
+        XCTAssertNil(JSONValue.number(1e300).intValue, "this used to stop Kea")
+        XCTAssertNil(JSONValue.number(-1e300).intValue)
+        XCTAssertNil(JSONValue.number(.infinity).intValue)
+        XCTAssertNil(JSONValue.number(.nan).intValue)
+        XCTAssertNil(JSONValue.string("42").intValue)
+    }
+
     func testEachMailGetsOneNumberThatStays() {
         let store = mailStore()
         let first = store.jmapNumbers(account: "a", [("m1", "b1"), ("m2", "b2")])
@@ -596,6 +607,16 @@ final class JMAPTests: XCTestCase {
         store.jmapForget(account: "a", emails: ["m2"])
         XCTAssertNil(store.jmapMail(account: "a", uid: 2))
         XCTAssertEqual(store.jmapNumbers(account: "a", [("m4", "b4")]), ["m4": 4], "a number is not handed out twice while a later one is in use")
+        // The newest mail goes, with something still waiting to be told to the server about it. Its number is
+        // not given to the next mail, and what waited is gone: it cannot be done to the wrong mail.
+        store.addPending(account: "a", mailbox: "INBOX", uid: 4, kind: "flag", argument: "+\\Seen")
+        store.addPending(account: "a", mailbox: "INBOX", uid: 3, kind: "flag", argument: "+\\Seen")
+        store.jmapForget(account: "a", emails: ["m4"])
+        XCTAssertEqual(store.pending(account: "a").map(\.uid), [3])
+        XCTAssertEqual(store.jmapNumbers(account: "a", [("m5", "b5")]), ["m5": 5], "a number is never handed out twice")
+        store.jmapForget(account: "a", emails: ["m5", "m3", "m1"])
+        XCTAssertEqual(store.jmapNumbers(account: "a", [("m6", "b6")]), ["m6": 6], "also when every mail is gone")
+        XCTAssertNil(store.jmapState(account: "a", kind: "Email"), "the note of the next number is no state of the server")
         store.setJMAPState(account: "a", kind: "Email", "s9")
         XCTAssertEqual(store.jmapState(account: "a", kind: "Email"), "s9")
         store.forget(account: "a")

@@ -358,9 +358,10 @@ public actor JMAPClient {
         info.username = said["username"]?.stringValue ?? ""
         info.state = said["state"]?.stringValue ?? ""
         let limits = said["capabilities"]?[core]
-        if let most = limits?["maxObjectsInGet"]?.intValue, most > 0 { info.mostInGet = most }
-        if let most = limits?["maxObjectsInSet"]?.intValue, most > 0 { info.mostInSet = most }
-        if let most = limits?["maxSizeUpload"]?.intValue, most > 0 { info.mostUpload = most }
+        // A server may ask for less than Kea's own limits, never for more.
+        if let most = limits?["maxObjectsInGet"]?.intValue, most > 0 { info.mostInGet = min(most, info.mostInGet) }
+        if let most = limits?["maxObjectsInSet"]?.intValue, most > 0 { info.mostInSet = min(most, info.mostInSet) }
+        if let most = limits?["maxSizeUpload"]?.intValue, most > 0 { info.mostUpload = min(most, 200_000_000) }
         return info
     }
 

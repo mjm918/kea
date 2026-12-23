@@ -1882,13 +1882,20 @@ public final class MailStore: @unchecked Sendable {
 
     // MARK: Mail from a JMAP server
 
+    /// Where the next free mail number of a JMAP account is kept, beside the server's own states.
+    static let jmapNumberKind = "kea-next-number"
+
     /// The numbers of these mails, by the server's name for them. A mail seen for the first time gets the next free number.
     /// - Parameter mails: the server's name for each mail, and for its source (the blob). In the order the numbers should rise.
     public func jmapNumbers(account: String, _ mails: [(email: String, blob: String)]) -> [String: UInt32] {
         lock.lock(); defer { lock.unlock() }
         var out: [String: UInt32] = [:]
         exec("BEGIN")
-        var next = (queryRows("SELECT MAX(uid) FROM jmap_mail WHERE account = ?", [account]).first.map { int($0[0]) } ?? 0) + 1
+        // The highest number ever given is kept apart from the mails: when the newest mail is forgotten, its number
+        // is not given to the next one, so nothing that was meant for the old mail can reach the new one.
+        let noted = queryRows("SELECT state FROM jmap_state WHERE account = ? AND kind = ?", [account, Self.jmapNumberKind]).first.flatMap { Int64(text($0[0])) } ?? 1
+        var next = max(noted, (queryRows("SELECT MAX(uid) FROM jmap_mail WHERE account = ?", [account]).first.map { int($0[0]) } ?? 0) + 1)
+        let began = next
         for mail in mails where out[mail.email] == nil {
             if let row = queryRows("SELECT uid, blob FROM jmap_mail WHERE account = ? AND email = ?", [account, mail.email]).first {
                 out[mail.email] = UInt32(clamping: int(row[0]))
@@ -1899,6 +1906,9 @@ public final class MailStore: @unchecked Sendable {
             run("INSERT INTO jmap_mail (account, email, uid, blob) VALUES (?, ?, ?, ?)", [account, mail.email, next, mail.blob])
             out[mail.email] = UInt32(next)
             next += 1
+        }
+        if next != began || noted != next {
+            run("INSERT OR REPLACE INTO jmap_state (account, kind, state) VALUES (?, ?, ?)", [account, Self.jmapNumberKind, String(next)])
         }
         exec("COMMIT")
         return out
@@ -1936,6 +1946,8 @@ public final class MailStore: @unchecked Sendable {
         for email in emails {
             guard let uid = queryRows("SELECT uid FROM jmap_mail WHERE account = ? AND email = ?", [account, email]).first.map({ int($0[0]) }) else { continue }
             for row in queryRows("SELECT id FROM messages WHERE account = ? AND uid = ?", [account, uid]) { dropMessage(id: int(row[0]), account: account) }
+            // What still waited to be told to the server about this mail has nobody to be told about.
+            run("DELETE FROM pending WHERE account = ? AND uid = ?", [account, uid])
             run("DELETE FROM jmap_mail WHERE account = ? AND email = ?", [account, email])
         }
         exec("COMMIT")

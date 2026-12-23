@@ -108,6 +108,8 @@ final class AssistantModel {
         note = nil
         MailAssist.joinedHistory(quotedMail)
         run.send(message, images: images, hidden: hidden, quote: quote)
+        // What it answers was made with that mail text in front of it. Highlighted later, it is mail text too.
+        MailAssist.markComing(MailAssist.inHistory, in: run)
         watch()
     }
 

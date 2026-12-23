@@ -248,7 +248,7 @@ public actor JMAPSession: MailServing {
         return MailIncoming(uid: uid, flags: flags(of: mail), messageID: strings(mail["messageId"]).first ?? "",
                             inReplyTo: strings(mail["inReplyTo"]).first ?? "", references: strings(mail["references"]),
                             subject: subject, from: from, to: to, cc: cc, replyTo: people("replyTo").first?.address ?? "",
-                            date: date, size: max(0, mail["size"]?.intValue ?? 0), hasAttachments: mail["hasAttachment"]?.boolValue ?? false,
+                            date: date, size: min(max(0, mail["size"]?.intValue ?? 0), 1_000_000_000_000), hasAttachments: mail["hasAttachment"]?.boolValue ?? false,
                             headers: MailDigest.kept(headers), serverThread: mail["threadId"]?.stringValue ?? "",
                             kind: MailSort.kind(of: facts).kind.rawValue)
     }
