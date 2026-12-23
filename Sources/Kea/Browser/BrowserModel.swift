@@ -72,6 +72,8 @@ final class BrowserModel {
     /// The screenshot being marked up, if any.
     var shot: ShotModel?
     var toast: String?
+    /// The tab whose page just had a pop-up stopped: a short bar says so and offers to open it.
+    var popupNotice: String?
     /// The window is in full screen (no traffic lights to leave room for).
     var isFullScreen = false
     /// Height of the top strip. It matches the window's title bar so the window buttons sit in its middle.
@@ -91,6 +93,7 @@ final class BrowserModel {
     /// The tab whose start page box has the typing focus. While it is empty, ⇧Tab and ⌘Z still work on tabs.
     @ObservationIgnored var startFieldTab: String?
     @ObservationIgnored private var toastTask: Task<Void, Never>?
+    @ObservationIgnored private var popupNoticeTask: Task<Void, Never>?
     @ObservationIgnored private var wantedPanels: [String]?
 
     private var app: AppModel { AppModel.shared }
@@ -382,6 +385,22 @@ final class BrowserModel {
             guard !Task.isCancelled else { return }
             self?.toast = nil
         }
+    }
+
+    /// Says once, for a few seconds, that Kea stopped a pop-up on this tab's page.
+    func showPopupNotice(for tab: WebTab) {
+        popupNotice = tab.id
+        popupNoticeTask?.cancel()
+        popupNoticeTask = Task { [weak self] in
+            try? await Task.sleep(nanoseconds: 7_000_000_000)
+            guard !Task.isCancelled else { return }
+            self?.popupNotice = nil
+        }
+    }
+
+    func hidePopupNotice() {
+        popupNoticeTask?.cancel()
+        popupNotice = nil
     }
 
     // MARK: From the page

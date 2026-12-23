@@ -1534,6 +1534,10 @@ enum DebugTools {
             switch asked[1] {
             case "downloads": part = AnyView(DownloadsPopover())
             case "passwords": part = AnyView(VaultButton.testPanel)
+            case "shield": part = AnyView(ShieldPanel(tab: app.browser.desk.tabs.first { $0.blockedCount > 0 } ?? app.browser.tab))
+            case "popupbar":
+                guard let tab = app.browser.desk.tabs.first(where: { !$0.stoppedPopups.isEmpty }) else { return .error("No tab with a stopped pop-up") }
+                part = AnyView(PopupBar(tab: tab).padding(16))
             case "buttons":
                 part = AnyView(VStack(alignment: .leading, spacing: 12) {
                     HStack(spacing: 8) {
@@ -1551,7 +1555,7 @@ enum DebugTools {
                         Button("Open the sender’s page") {}.buttonStyle(LinkButtonStyle())
                     }
                 }.padding(16))
-            default: return .error("downloads, passwords or buttons")
+            default: return .error("downloads, passwords, shield, popupbar or buttons")
             }
             let host = NSHostingView(rootView: part.environment(\.theme, app.theme).environment(\.chrome, Chrome.current(app, browser: app.browser))
                 .environment(\.browser, app.browser).environment(\.colorScheme, dark ? .dark : .light)
@@ -1568,6 +1572,29 @@ enum DebugTools {
             try? png.write(to: URL(fileURLWithPath: asked[0]))
             window.contentView = nil
             return ToolOutput("rendered \(bitmap.pixelsWide)x\(bitmap.pixelsHigh) -> \(asked[0])")
+        case "popups":
+            // What the pop-up guard knows about a tab: the last press and the pop-ups it stopped. The value is a
+            // part of that tab's address; "part|reset" closes the desk's other tabs and shows that tab again;
+            // "part|click|x,y" clicks at a point of its page (from the page's top left) with a real click first.
+            let asked = value.split(separator: "|").map(String.init)
+            let desk = app.browser.desk
+            guard let tab = desk.tabs.first(where: { ($0.url?.absoluteString ?? "").contains(asked.first ?? "") }) ?? app.browser.tab else { return .error("No tab") }
+            if asked.count > 1, asked[1] == "reset" {
+                for other in desk.tabs where other !== tab { app.browser.close(other) }
+                app.browser.select(tab)
+                return ToolOutput("tabs=\(desk.tabs.count)")
+            }
+            if asked.count > 2, asked[1] == "click" {
+                let xy = asked[2].split(separator: ",").compactMap { Double($0) }
+                guard xy.count == 2 else { return .error("x,y") }
+                app.browser.select(tab)
+                do { try await PageDriver(tab: tab).click(at: CGPoint(x: xy[0], y: xy[1])) } catch { return .error("click failed: \(error)") }
+                try? await Task.sleep(for: .milliseconds(700))
+            }
+            let press = tab.lastPress.map { "seen=\($0.seen) player=\($0.overPlayer) control=\($0.control) big=\($0.big) fills=\($0.fillsPage) link=\($0.link?.host ?? "-")" } ?? "none"
+            let stopped = tab.stoppedPopups.map { $0?.absoluteString ?? "(blank)" }
+            let opened = desk.tabs.filter { $0 !== tab }.map { $0.url?.absoluteString ?? "(blank)" }
+            return ToolOutput("stopped=\(stopped.count) \(stopped.suffix(3)) opened=\(opened) blocked=\(tab.blockedCount) notice=\(app.browser.popupNotice == tab.id) allowed=\(app.adBlocker.allowsPopups(forHost: tab.url?.host)) active=\(app.adBlocker.isActive(for: tab)) press[\(press)]")
         case "find": app.browser.findOpen = true
         case "settings": (NSApp.delegate as? AppDelegate)?.showSettings(pane: value.isEmpty ? nil : value)
         case "settings_behind":  // "pane" or "pane|scroll y"

@@ -20,6 +20,9 @@ struct BottomBars: View {
                     .panelSurface(radius: 12)
                     .transition(.move(edge: .bottom).combined(with: .opacity))
             }
+            if let tab = browser.tab, browser.popupNotice == tab.id {
+                PopupBar(tab: tab).transition(.move(edge: .bottom).combined(with: .opacity))
+            }
             ForEach(trials) { record in
                 TrialBar(record: record).transition(.move(edge: .bottom).combined(with: .opacity))
             }
@@ -43,9 +46,42 @@ struct BottomBars: View {
         .animation(theme.spring, value: agents.takenOver)
         .animation(theme.spring, value: agents.humanCheckHost)
         .animation(theme.spring, value: browser.toast)
+        .animation(theme.spring, value: browser.popupNotice)
         .animation(theme.spring, value: Casting.shared.session?.tabID)
         .animation(theme.spring, value: Casting.shared.session?.state)
         .animation(theme.spring, value: trials.map(\.id))
+    }
+}
+
+/// Says that Kea stopped a pop-up on this page, and lets the user open it after all.
+struct PopupBar: View {
+    let tab: WebTab
+    @Environment(\.browser) private var browser
+    @Environment(\.theme) private var theme
+
+    var body: some View {
+        let address = tab.stoppedPopups.last(where: { $0 != nil }) ?? nil
+        HStack(spacing: 12) {
+            Image(systemName: "hand.raised.fill").foregroundStyle(theme.ink2)
+            VStack(alignment: .leading, spacing: 1) {
+                Text("Kea stopped a pop-up").font(theme.font()).foregroundStyle(theme.ink)
+                Text(address?.host.map { "It wanted to open \($0)." } ?? "This page tried to open a new window.")
+                    .font(theme.font(-2)).foregroundStyle(theme.ink2).lineLimit(1).truncationMode(.middle)
+            }
+            Spacer(minLength: 12)
+            if address != nil {
+                Button("Open It") {
+                    browser.hidePopupNotice()
+                    tab.openStoppedPopup()
+                }
+                .buttonStyle(BarButtonStyle())
+            }
+            Button { browser.hidePopupNotice() } label: { Image(systemName: "xmark") }
+                .buttonStyle(IconButtonStyle(tint: theme.ink2, size: 24, iconSize: 11)).help("Close")
+        }
+        .padding(.leading, 14).padding(.trailing, 8).padding(.vertical, 9)
+        .frame(maxWidth: 460)
+        .panelSurface(radius: 14)
     }
 }
 

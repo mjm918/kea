@@ -28,7 +28,7 @@ enum SettingsWindow {
         Pane(id: "assistant", title: "AI", symbol: "sparkle", words: "assistant claude api key model effort opus sonnet haiku providers openai gemini google openrouter ollama lm studio local custom server jobs"),
         Pane(id: "passwords", title: "Passwords", symbol: "key.fill", words: "passwords logins sign in accounts keychain import csv"),
         Pane(id: "privacy", title: "Privacy", symbol: "hand.raised.fill", words: "cookies site data website data clear browsing history cache sign out"),
-        Pane(id: "blocking", title: "Ad Blocking", symbol: "shield.fill", words: "ads trackers easylist easyprivacy blocker sites"),
+        Pane(id: "blocking", title: "Ad Blocking", symbol: "shield.fill", words: "ads trackers easylist easyprivacy blocker sites pop-up popup pop-ups popups new window"),
         Pane(id: "sites", title: "Sites", symbol: "checklist.checked", words: "permissions camera microphone location screen sharing notifications allow websites"),
         Pane(id: "casting", title: "TVs", symbol: "tv.fill", words: "cast casting chromecast google cast tv television video screen devices pair add airplay"),
         Pane(id: "mail", title: "Mail", symbol: "envelope.fill", words: "mail email inbox accounts gmail outlook hotmail icloud fastmail yahoo imap smtp app password signature trackers pictures codes unsubscribe undo send"),
@@ -606,6 +606,23 @@ private struct BlockingPane: View {
                         Button("Block Again") { blocker.setOff(false, forHost: site) }.controlSize(.small)
                     }
                 }
+            }
+
+            Section {
+                if app.settings.popupAllowedSites.isEmpty {
+                    Text("None. Use the shield in the toolbar to let a site open pop-ups.").foregroundStyle(.secondary)
+                }
+                ForEach(app.settings.popupAllowedSites, id: \.self) { site in
+                    HStack {
+                        Text(site)
+                        Spacer()
+                        Button("Stop Again") { blocker.setAllowsPopups(false, forHost: site) }.controlSize(.small)
+                    }
+                }
+            } header: {
+                Text("Sites that may open pop-ups")
+            } footer: {
+                Text("Kea stops a new window that goes to another site when you pressed a video player, something you cannot see, or a large thing that is no button. Windows from a site’s own buttons and links open as normal.")
             }
         }
         .formStyle(.grouped)

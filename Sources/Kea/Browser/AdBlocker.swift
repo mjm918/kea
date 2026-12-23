@@ -20,6 +20,7 @@ final class AdBlocker {
     private(set) var lastError: String?
     @ObservationIgnored private var ruleLists: [WKContentRuleList] = []
     @ObservationIgnored private var blockedHosts = Set<String>()
+    @ObservationIgnored private var popupHosts = Set<String>()
     @ObservationIgnored private let fm = FileManager.default
 
     /// Open lists, fetched from their makers and kept on this Mac. Credit is shown in Settings.
@@ -58,6 +59,40 @@ final class AdBlocker {
     func isOff(forHost host: String?) -> Bool {
         guard let host = host?.lowercased() else { return false }
         return AppModel.shared.settings.adBlockOffSites.contains { host == $0 || host.hasSuffix("." + $0) }
+    }
+
+    // MARK: Pop-ups
+
+    /// Pop-ups from this site open as the site asks: the user said so.
+    func allowsPopups(forHost host: String?) -> Bool {
+        guard let host = host?.lowercased() else { return false }
+        return AppModel.shared.settings.popupAllowedSites.contains { host == $0 || host.hasSuffix("." + $0) }
+    }
+
+    func setAllowsPopups(_ allow: Bool, forHost host: String) {
+        let site = host.lowercased().hasPrefix("www.") ? String(host.lowercased().dropFirst(4)) : host.lowercased()
+        var sites = AppModel.shared.settings.popupAllowedSites.filter { $0 != site }
+        if allow { sites.append(site) }
+        AppModel.shared.settings.popupAllowedSites = sites.sorted()
+        AppModel.shared.save()
+    }
+
+    /// The lists name this site as one that opens as a pop-up ad.
+    func isPopupAdHost(_ host: String) -> Bool {
+        var name = Substring(host)
+        while true {
+            if popupHosts.contains(String(name)) { return true }
+            guard let dot = name.firstIndex(of: ".") else { return false }
+            name = name[name.index(after: dot)...]
+        }
+    }
+
+    /// Why a new window this tab's page asks for is stopped, or nil when it may open.
+    func popupStop(in tab: WebTab, target: URL?, frame: String?) -> PopupGuard.Reason? {
+        guard isActive(for: tab), !allowsPopups(forHost: tab.url?.host), !TestOff.has("popups") else { return nil }
+        let verdict = PopupGuard.verdict(target: target, page: tab.url?.host, frame: frame, press: tab.lastPress, isAdHost: isPopupAdHost)
+        if case .stop(let reason) = verdict { return reason }
+        return nil
     }
 
     func setOff(_ off: Bool, forHost host: String) {
@@ -102,6 +137,7 @@ final class AdBlocker {
     private func loadSaved() async {
         ruleLists = []
         blockedHosts = []
+        popupHosts = []
         var infos: [ListInfo] = []
         let saved = (try? Data(contentsOf: cacheDir.appendingPathComponent("lists.json")))
             .flatMap { try? JSONDecoder().decode([ListInfo].self, from: $0) } ?? []
@@ -152,6 +188,7 @@ final class AdBlocker {
     private func compile(_ text: String, name: String) async -> Int {
         let converted = await Task.detached(priority: .utility) { FilterConverter.convert(text) }.value
         blockedHosts.formUnion(converted.blockedHosts)
+        popupHosts.formUnion(converted.popupHosts)
         var total = 0
         let size = 20_000
         var part = 0
@@ -203,6 +240,11 @@ final class PageScriptInstaller {
                                                   forMainFrameOnly: true, in: .page))
         }
         TestOff.addPageScript(to: controller)
+        // What was pressed, for the pop-up guard. In every frame: players and their ads sit in frames.
+        if !TestOff.has("popups") {
+            controller.addUserScript(WKUserScript(source: PageScripts.pressWatch, injectionTime: .atDocumentStart,
+                                                  forMainFrameOnly: false, in: PageWorld.kea))
+        }
         controller.addUserScript(WKUserScript(source: PageScripts.blockCounter, injectionTime: .atDocumentStart,
                                               forMainFrameOnly: true, in: PageWorld.kea))
         controller.addUserScript(WKUserScript(source: PageScripts.contextTarget, injectionTime: .atDocumentStart,

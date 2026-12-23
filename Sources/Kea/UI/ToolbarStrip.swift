@@ -352,22 +352,61 @@ struct ShieldButton: View {
         .animation(.snappy, value: count)
         .help("Ads and trackers blocked on this page")
         .popover(isPresented: $showing, arrowEdge: .bottom) {
-            VStack(alignment: .leading, spacing: 10) {
-                Text(off ? "Blocking is off for this site" : (count == 0 ? "Nothing blocked on this page yet" : "\(count) ads and trackers blocked on this page"))
-                    .font(.system(size: 13, weight: .semibold))
-                Text("\(blocker.totalRules.formatted()) rules in use.").font(.system(size: 12)).foregroundStyle(.secondary)
-                if let host {
-                    Toggle("Block on \(tab?.displayHost ?? host)", isOn: Binding(get: { !off }, set: { on in
-                        blocker.setOff(!on, forHost: host)
-                        tab?.reload()
+            ShieldPanel(tab: tab) { showing = false }
+        }
+    }
+}
+
+/// What the shield opens: how much was blocked on this page, and the switches for this site.
+struct ShieldPanel: View {
+    let tab: WebTab?
+    var close: () -> Void = {}
+    private let app = AppModel.shared
+
+    var body: some View {
+        let blocker = app.adBlocker
+        let host = tab?.url?.host
+        let off = blocker.isOff(forHost: host)
+        let count = tab?.blockedCount ?? 0
+        let site = tab?.displayHost ?? host ?? ""
+        VStack(alignment: .leading, spacing: 10) {
+            Text(off ? "Blocking is off for this site" : (count == 0 ? "Nothing blocked on this page yet" : "\(count) ads and trackers blocked on this page"))
+                .font(.system(size: 13, weight: .semibold))
+            Text("\(blocker.totalRules.formatted()) rules in use.").font(.system(size: 12)).foregroundStyle(.secondary)
+            if let host {
+                Toggle("Block on \(site)", isOn: Binding(get: { !off }, set: { on in
+                    blocker.setOff(!on, forHost: host)
+                    tab?.reload()
+                }))
+                .toggleStyle(.switch)
+                .controlSize(.small)
+                if !off {
+                    // Pop-up ads are stopped by what you pressed, not by a list. This lets one site's through.
+                    Toggle("Stop pop-up ads on \(site)", isOn: Binding(get: { !blocker.allowsPopups(forHost: host) }, set: { on in
+                        blocker.setAllowsPopups(!on, forHost: host)
                     }))
                     .toggleStyle(.switch)
                     .controlSize(.small)
+                    let stopped = tab?.stoppedPopups ?? []
+                    if !stopped.isEmpty {
+                        HStack(spacing: 8) {
+                            Text(stopped.count == 1 ? "1 pop-up stopped" : "\(stopped.count) pop-ups stopped")
+                                .font(.system(size: 12)).foregroundStyle(.secondary)
+                            Spacer(minLength: 0)
+                            if stopped.contains(where: { $0 != nil }) {
+                                Button("Open the Last One") {
+                                    close()
+                                    tab?.openStoppedPopup()
+                                }
+                                .buttonStyle(BarButtonStyle(small: true))
+                            }
+                        }
+                    }
                 }
             }
-            .padding(14)
-            .frame(width: 280, alignment: .leading)
         }
+        .padding(14)
+        .frame(width: 300, alignment: .leading)
     }
 }
 

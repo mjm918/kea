@@ -124,6 +124,10 @@ final class WebTab: NSObject, Identifiable {
     /// When the user last had this tab open. The sidebar groups tabs by it and shows how long ago.
     var lastSeen = Date()
     var blockedCount = 0
+    /// Pop-ups Kea stopped on this page, newest last. Nil stands for one with no address yet.
+    var stoppedPopups: [URL?] = []
+    /// What was last pressed in the page, as Kea's script saw it. The pop-up guard reads it.
+    @ObservationIgnored var lastPress: PopupGuard.Press?
     /// Dev View keeps console messages and request details for this tab, not only errors.
     var devRecording = false
     /// Safari's Web Inspector is open on this tab.
@@ -573,6 +577,13 @@ final class WebTab: NSObject, Identifiable {
             pageFocused = body["on"] as? Bool ?? false
             return
         }
+        if body["type"] as? String == "press" {
+            lastPress = PopupGuard.Press(at: Date(), link: (body["link"] as? String).flatMap { $0.isEmpty ? nil : URL(string: $0) },
+                                         seen: body["seen"] as? Bool ?? true, overPlayer: body["player"] as? Bool ?? false,
+                                         control: body["control"] as? Bool ?? false, big: body["big"] as? Bool ?? false,
+                                         fillsPage: body["fills"] as? Bool ?? false)
+            return
+        }
         if body["type"] as? String == "login" {
             // The page's point, in the web view: its zoom and the bar over its top.
             let zoom = webView.pageZoom * webView.magnification
@@ -859,6 +870,8 @@ extension WebTab: WKNavigationDelegate, WKUIDelegate, WKDownloadDelegate {
         plainFallback = nil
         blockedCount = 0
         blockedSeen.removeAll()
+        stoppedPopups = []
+        lastPress = nil
         botCheck = .none
         loadError = nil
         stopped = false
@@ -1058,14 +1071,34 @@ extension WebTab: WKNavigationDelegate, WKUIDelegate, WKDownloadDelegate {
         AppModel.shared.toast("The download failed: \(error.localizedDescription)")
     }
 
-    // target=_blank and window.open go to a new tab.
+    // target=_blank and window.open go to a new tab, unless the pop-up guard says it is an ad.
     func webView(_ webView: WKWebView, createWebViewWith configuration: WKWebViewConfiguration,
                  for action: WKNavigationAction, windowFeatures: WKWindowFeatures) -> WKWebView? {
         guard let browser else { return nil }
+        let target = action.request.url.flatMap { $0.absoluteString.isEmpty ? nil : $0 }
+        if AppModel.shared.adBlocker.popupStop(in: self, target: target, frame: action.sourceFrame.securityOrigin.host) != nil {
+            stoppedPopup(target)
+            return nil
+        }
         let tab = WebTab(desk: desk, configuration: configuration)
         tab.isStartPage = false
         browser.add(tab, select: true)
         return tab.webView
+    }
+
+    /// Counts a stopped pop-up with the blocked ads, and says so once on each page.
+    private func stoppedPopup(_ target: URL?) {
+        let web = target.flatMap { ["http", "https"].contains($0.scheme?.lowercased() ?? "") ? $0 : nil }
+        if stoppedPopups.isEmpty { browser?.showPopupNotice(for: self) }
+        stoppedPopups.append(web)
+        if stoppedPopups.count > 50 { stoppedPopups.removeFirst(stoppedPopups.count - 50) }
+        blockedCount += 1
+    }
+
+    /// Opens the pop-up Kea stopped last, because the user asked for it.
+    func openStoppedPopup() {
+        guard let address = stoppedPopups.last(where: { $0 != nil }) ?? nil else { return }
+        browser?.newTab(url: address, select: true, in: desk)
     }
 
     func webViewDidClose(_ webView: WKWebView) { browser?.close(self) }

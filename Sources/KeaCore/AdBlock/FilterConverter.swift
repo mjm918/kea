@@ -9,12 +9,31 @@ public enum FilterConverter {
         public var rules: [JSONValue]
         /// Site names that at least one block rule names. Used to count what was blocked.
         public var blockedHosts: Set<String>
+        /// Sites the list says to stop as a whole when a page opens them in a new window: `||site^$popup`
+        /// and `||site^$document`. Far fewer than `blockedHosts`, and safe to stop a window on.
+        public var popupHosts: Set<String> = []
         public var skipped: Int
+    }
+
+    /// The site a rule stops as a pop-up, or nil. Only a rule for the whole site counts, on every site:
+    /// `||site^$popup`, `||site^$popup,third-party`, `||site^$document`, `||site^$all`.
+    static func popupHost(_ line: String) -> String? {
+        guard line.hasPrefix("||"), let dollar = line.lastIndex(of: "$") else { return nil }
+        let name = line[line.index(line.startIndex, offsetBy: 2)..<dollar]
+        guard name.hasSuffix("^") else { return nil }
+        let host = name.dropLast().lowercased()
+        guard host.contains("."), isPlainHost(host) else { return nil }
+        let options = line[line.index(after: dollar)...].split(separator: ",").map(String.init)
+        let stops: Set<String> = ["popup", "document", "doc", "all"]
+        let fine: Set<String> = ["third-party", "3p"]
+        guard options.contains(where: stops.contains), options.allSatisfy({ stops.contains($0) || fine.contains($0) }) else { return nil }
+        return host
     }
 
     public static func convert(_ text: String) -> Result {
         var blocks: [JSONValue] = [], hides: [JSONValue] = [], exceptions: [JSONValue] = []
         var hosts = Set<String>()
+        var popups = Set<String>()
         var skipped = 0
         for raw in text.split(whereSeparator: \.isNewline) {
             let line = raw.trimmingCharacters(in: .whitespaces)
@@ -27,11 +46,12 @@ public enum FilterConverter {
                 continue
             }
             if line.contains("#@#") || line.contains("#?#") || line.contains("#$#") || line.contains("#%#") { skipped += 1; continue }
+            if let host = popupHost(line) { popups.insert(host) }
             if let (rule, isException, host) = networkRule(line) {
                 if isException { exceptions.append(rule) } else { blocks.append(rule); if let host { hosts.insert(host) } }
             } else { skipped += 1 }
         }
-        return Result(rules: blocks + hides + exceptions, blockedHosts: hosts, skipped: skipped)
+        return Result(rules: blocks + hides + exceptions, blockedHosts: hosts, popupHosts: popups, skipped: skipped)
     }
 
     // MARK: Hiding rules

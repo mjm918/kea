@@ -163,7 +163,8 @@ The Mail button sits in the top bar. Add Gmail, Outlook, iCloud or any other acc
   <img src="docs/pdf-editor.webp" alt="The PDF editor: a mark and a typed note going onto a page" width="900">
 </p>
 
-- **Ad blocker**: EasyList and EasyPrivacy, with a per-site switch in the toolbar.
+- **Ad blocker**: EasyList and EasyPrivacy, with a per-site switch in the toolbar. Pop-up ads are stopped by what you
+  pressed (a video player, a see-through sheet over the page, a poster), so it works for ad sites no list knows yet.
 - **Password vault**: AES-256-GCM, unlocked with your master password or Touch ID. It fills sign-ins, makes strong
   passwords, keeps 2FA codes, cards, addresses and notes, and flags weak or reused passwords. Each desk can keep its
   own cards and addresses.

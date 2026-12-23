@@ -246,6 +246,120 @@ enum PageScripts {
     """#
 
     /// Reports things that failed to load and things that point at blocked hosts, so the app can count them.
+    /// Tells Kea what was pressed, so a new window the page opens right after can be judged (`PopupGuard`).
+    /// Runs in every frame, in Kea's own world, before the page's scripts: the page cannot change what it says.
+    /// It reads only shape and kind (a link, a video, something to see or not), never words or values.
+    static let pressWatch = #"""
+    (function () {
+      const kea = window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.kea;
+      if (!kea) return;
+      function up(n) { return n.parentElement || (n.getRootNode && n.getRootNode().host) || null; }
+      function closest(n, selector) {
+        for (let e = n, i = 0; e && i < 60; e = up(e), i++) { if (e.matches && e.matches(selector)) return e; }
+        return null;
+      }
+      function alpha(color) {
+        if (!color || color === 'transparent') return 0;
+        const m = /\(([^)]+)\)/.exec(color);
+        if (!m) return 1;
+        const parts = m[1].split(/[\s,\/]+/).filter(function (p) { return /^[\d.]+%?$/.test(p); });
+        if (parts.length < 4) return 1;
+        const a = parts[3];
+        return a.endsWith('%') ? parseFloat(a) / 100 : parseFloat(a);
+      }
+      function note(e) {
+        if (!e.isTrusted) return;
+        const key = e.type === 'keydown';
+        if (key && e.key !== 'Enter' && e.key !== ' ') return;
+        try {
+          let el = (e.composedPath && e.composedPath()[0]) || e.target;
+          if (el && el.nodeType !== 1) el = el.parentElement;
+          if (!el || el.nodeType !== 1) el = document.documentElement;
+          const vw = Math.max(1, window.innerWidth), vh = Math.max(1, window.innerHeight);
+          const isBig = function (n) {
+            if (n === document.documentElement || n === document.body) return true;
+            const r = n.getBoundingClientRect();
+            return r.width * r.height >= 0.2 * vw * vh || (r.width >= 480 && r.height >= 270);
+          };
+          const box = el.getBoundingClientRect();
+          const x = key ? box.left + box.width / 2 : e.clientX, y = key ? box.top + box.height / 2 : e.clientY;
+          // A link, and whether it is one you can read or see.
+          const a = closest(el, 'a[href], area[href]');
+          let link = '';
+          if (a) {
+            const href = typeof a.href === 'string' ? a.href : (a.href && a.href.baseVal) || '';
+            try { link = new URL(href, document.baseURI).href; } catch (err) {}
+          }
+          const control = closest(el, 'button, a[href], area[href], input, select, textarea, summary, label, [role="button"], [role="link"], [role="menuitem"], [role="tab"], [role="option"]');
+          // The work area of an app (a drawing, a sheet, a text editor) is large and opens links by script.
+          const surface = closest(el, 'canvas, [contenteditable=""], [contenteditable="true"], [role="application"], [role="document"], [role="textbox"], [role="grid"]');
+          // The whole thing that takes the press: the outermost box that shows the hand pointer. A play sign
+          // drawn on a poster is small, the poster is not.
+          let region = el;
+          if (getComputedStyle(el).cursor === 'pointer') {
+            for (let n = up(el), i = 0; n && i < 60; n = up(n), i++) {
+              if (getComputedStyle(n).cursor !== 'pointer') break;
+              region = n;
+            }
+          }
+          const big = isBig(a || region);
+          const whole = a || region;
+          const wr = whole.getBoundingClientRect();
+          const fills = whole === document.documentElement || whole === document.body
+            || Math.max(0, Math.min(wr.right, vw) - Math.max(wr.left, 0)) * Math.max(0, Math.min(wr.bottom, vh) - Math.max(wr.top, 0)) >= 0.85 * vw * vh;
+          // Something to see: not faded out, and with words, a picture or a small filled shape.
+          let opacity = 1;
+          for (let n = el, i = 0; n && i < 60; n = up(n), i++) {
+            const o = parseFloat(getComputedStyle(n).opacity);
+            if (!isNaN(o)) opacity *= o;
+          }
+          const style = getComputedStyle(el);
+          const large = isBig(el);
+          const words = Array.prototype.some.call(el.childNodes, function (n) { return n.nodeType === 3 && n.nodeValue.trim().length > 1; });
+          const drawn = /^(img|svg|canvas|picture|video|input|select|textarea|button)$/.test(el.localName) || !!closest(el, 'svg')
+            || (style.backgroundImage && style.backgroundImage !== 'none');
+          const inside = !large && (((el.textContent || '').trim().length > 0) || !!(el.querySelector && el.querySelector('img, svg, canvas, picture, video')));
+          const filled = !large && alpha(style.backgroundColor) > 0.1;
+          const seen = opacity >= 0.2 && style.visibility !== 'hidden' && (words || drawn || inside || filled);
+          // On a video player: a video under the pointer, a video in the same small box, or a frame that is all video.
+          const isVideo = function (n) {
+            if (!n || n.localName !== 'video') return false;
+            const r = n.getBoundingClientRect();
+            return r.width >= 200 && r.height >= 110;
+          };
+          let player = false, under = [];
+          try { under = document.elementsFromPoint(x, y) || []; } catch (err) {}
+          player = under.some(isVideo);
+          // A see-through or large thing lying over a frame: players sit in frames.
+          if (!player && (!seen || big)) {
+            player = under.some(function (n) {
+              if (!/^(iframe|embed|object)$/.test(n.localName) || n === el) return false;
+              const r = n.getBoundingClientRect();
+              return r.width >= 200 && r.height >= 110;
+            });
+          }
+          for (let n = el, i = 0; n && i < 6 && !player; n = up(n), i++) {
+            if (n === document.body || n === document.documentElement) break;
+            const v = n.localName === 'video' ? n : (n.querySelector && n.querySelector('video'));
+            if (!v) continue;
+            const outer = n.getBoundingClientRect(), inner = v.getBoundingClientRect();
+            player = isVideo(v) && outer.width * outer.height <= 2.5 * inner.width * inner.height;
+            break;
+          }
+          if (!player && window.top !== window) {
+            for (const v of document.querySelectorAll('video')) {
+              const r = v.getBoundingClientRect();
+              const w = Math.min(r.right, vw) - Math.max(r.left, 0), h = Math.min(r.bottom, vh) - Math.max(r.top, 0);
+              if (w > 0 && h > 0 && w * h >= 0.5 * vw * vh) { player = true; break; }
+            }
+          }
+          kea.postMessage({ type: 'press', link: link, seen: !!seen, player: !!player, control: (!!control && !isBig(control)) || !!surface, big: !!big, fills: !!fills });
+        } catch (err) {}
+      }
+      for (const type of ['pointerdown', 'mousedown', 'mouseup', 'click', 'auxclick', 'keydown']) window.addEventListener(type, note, true);
+    })();
+    """#
+
     static let blockCounter = #"""
     (function () {
       if (window.top !== window) return;

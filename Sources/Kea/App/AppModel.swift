@@ -24,6 +24,8 @@ struct AppSettings: Codable, Equatable {
     /// How frosted the glass window is, 0 (clear) to 1 (frosted).
     var glassAmount = 0.5
     var adBlockOffSites: [String] = []
+    /// Sites whose pop-ups Kea lets through, because the user said so.
+    var popupAllowedSites: [String] = []
     var lookID = "kea.look.glass"
     /// Plugins the user switched on or off, by id.
     var pluginEnabled: [String: Bool] = [:]
@@ -124,6 +126,7 @@ struct AppSettings: Codable, Equatable {
         accentColor = try c.decodeIfPresent(String.self, forKey: .accentColor) ?? d.accentColor
         glassAmount = try c.decodeIfPresent(Double.self, forKey: .glassAmount) ?? d.glassAmount
         adBlockOffSites = try c.decodeIfPresent([String].self, forKey: .adBlockOffSites) ?? []
+        popupAllowedSites = try c.decodeIfPresent([String].self, forKey: .popupAllowedSites) ?? []
         lookID = try c.decodeIfPresent(String.self, forKey: .lookID) ?? d.lookID
         pluginEnabled = try c.decodeIfPresent([String: Bool].self, forKey: .pluginEnabled) ?? [:]
         model = try c.decodeIfPresent(String.self, forKey: .model) ?? d.model
