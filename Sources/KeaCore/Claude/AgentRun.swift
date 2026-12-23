@@ -285,6 +285,12 @@ public final class AgentRun {
         if state != .running || Task.isCancelled || turn != mine { throw Halt() }
     }
 
+    /// Stops a turn that is over from writing anything more. Asked again after every wait, because a turn can be
+    /// stopped, or its talk cleared, while it waits. (A paused turn is not over: it goes on.)
+    private func stillMine(_ mine: Int) throws {
+        if turn != mine || Task.isCancelled || !state.isActive { throw Halt() }
+    }
+
     private func loop(_ mine: Int) async {
         do {
             while true {
@@ -301,6 +307,7 @@ public final class AgentRun {
                 }
                 try await gate(mine)
                 try await Task.sleep(nanoseconds: 1)  // let the last text pieces land first
+                try stillMine(mine)
                 inputTokens += reply.inputTokens + reply.cacheReadTokens + reply.cacheWriteTokens
                 outputTokens += reply.outputTokens
                 let finalText = reply.text.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -356,6 +363,9 @@ public final class AgentRun {
             } else {
                 output = .error("There is no tool named \(use.name).")
             }
+            // The step took its time. If the turn was stopped meanwhile, or its talk cleared, nothing of it is
+            // written: not into the list on screen, and not into what the model is sent next.
+            try stillMine(mine)
             step.status = output.isError ? .failed : .done
             step.note = output.isError ? String(output.text.prefix(160)) : nil
             steps[steps.count - 1] = step
