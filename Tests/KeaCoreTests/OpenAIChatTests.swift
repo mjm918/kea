@@ -162,6 +162,30 @@ final class OpenAIChatTests: XCTestCase {
         XCTAssertEqual(midway, "the model fell over")
     }
 
+    func testNothingIsSentToAPlainAddressOnTheInternet() async {
+        let server = Canned([(200, [#"data: {"choices":[{"delta":{"content":"Hi"},"finish_reason":"stop"}]}"#])])
+        do {
+            _ = try await OpenAIChatClient(base: "http://ai.harbor.example/v1", key: "k", model: "m", transport: server)
+                .send(system: "", tools: [], messages: [["role": "user", "content": "Hi"]])
+            XCTFail("an error was due")
+        } catch {
+            XCTAssertTrue(error.localizedDescription.contains("https"))
+            XCTAssertEqual(server.sent.count, 0, "the key and the text never left")
+        }
+    }
+
+    func testAServerThatSendsKeaOnIsNotFollowed() async {
+        let server = Canned([(307, [""])])
+        do {
+            _ = try await OpenAIChatClient(base: "https://ai.harbor.example/v1", key: "k", model: "m", transport: server)
+                .send(system: "", tools: [], messages: [["role": "user", "content": "Hi"]])
+            XCTFail("an error was due")
+        } catch {
+            XCTAssertTrue(error.localizedDescription.hasPrefix("The server sent Kea on to another address."))
+            XCTAssertEqual(server.sent.count, 1)
+        }
+    }
+
     func testAModelThatCannotSeeIsAskedAgainWithoutPictures() async throws {
         let server = Canned([
             (400, [#"{"error":{"message":"this model does not support image input"}}"#]),

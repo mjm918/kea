@@ -32,13 +32,6 @@ final class AIHub {
         return URLSession(configuration: config, delegate: NoRedirects(), delegateQueue: nil)
     }()
 
-    private final class NoRedirects: NSObject, URLSessionTaskDelegate {
-        func urlSession(_ session: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse,
-                        newRequest request: URLRequest, completionHandler: @escaping (URLRequest?) -> Void) {
-            completionHandler(nil)
-        }
-    }
-
     private static func keyName(_ kind: AIKind) -> String { "ai-key-" + kind.rawValue }
     func key(_ kind: AIKind) -> String { kind == .claude ? app.apiKey() : Keychain.read(Self.keyName(kind)) }
 
@@ -181,6 +174,11 @@ final class AIHub {
             return false
         }
         let secret = key?.trimmingCharacters(in: .whitespacesAndNewlines) ?? self.key(kind)
+        // A saved key belongs to the server it was typed for. A new address does not get it: it has to be typed again.
+        if key == nil, kind.asksAddress, !secret.isEmpty, let before = provider(kind)?.base, !before.isEmpty, !AIAddress.sameServer(before, base) {
+            problems[kind] = "This is a new address. Type the key for it again: Kea does not send the key you saved for the old address to a new one."
+            return false
+        }
         busy.insert(kind)
         defer { busy.remove(kind) }
         do {

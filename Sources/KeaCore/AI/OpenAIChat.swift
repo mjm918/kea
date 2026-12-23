@@ -44,6 +44,8 @@ public struct OpenAIChatClient: ChatModel {
 
     private func sendOnce(system: String, tools: [ToolSpec], messages: [JSONValue], pictures: Bool,
                           onText: (@Sendable (String) -> Void)?) async throws -> ClaudeReply {
+        // The same check as when the provider was saved: a server out on the internet must use https.
+        if let problem = AIAddress.problem(base) { throw OpenAIStyle.Problem(problem) }
         guard let url = OpenAIStyle.join(base, "chat/completions") else { throw OpenAIStyle.Problem("The provider's address is not a web address.") }
         var request = URLRequest(url: url)
         request.httpMethod = "POST"

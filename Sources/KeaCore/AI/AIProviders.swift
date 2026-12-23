@@ -119,6 +119,18 @@ public enum AIAddress {
         return parts.count == 4 && parts[0] == "127" && parts.allSatisfy { UInt8($0) != nil }
     }
 
+    /// True when two addresses name the same server: the same scheme, name and port. A key typed for one server
+    /// is never sent to another.
+    public static func sameServer(_ one: String, _ other: String) -> Bool {
+        func server(_ address: String) -> String? {
+            guard let parts = URLComponents(string: address), let scheme = parts.scheme?.lowercased(), let host = parts.host?.lowercased(), !host.isEmpty else { return nil }
+            let port = parts.port ?? (scheme == "https" ? 443 : 80)
+            return "\(scheme)://\(host):\(port)"
+        }
+        guard let a = server(one), let b = server(other) else { return false }
+        return a == b
+    }
+
     /// Why an address cannot be used, or nil when it can. A server out on the internet must use https:
     /// the key and what the model reads travel to it.
     public static func problem(_ address: String) -> String? {

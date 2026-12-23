@@ -12,7 +12,8 @@ enum DialDoor {
         config.httpShouldSetCookies = false
         config.urlCache = nil
         config.timeoutIntervalForRequest = 5
-        return URLSession(configuration: config)
+        // A TV that answers "go to this other address" is not followed: Kea talks to the TV and to nothing behind it.
+        return URLSession(configuration: config, delegate: NoRedirects(), delegateQueue: nil)
     }()
 
     /// The door to one app on a TV.

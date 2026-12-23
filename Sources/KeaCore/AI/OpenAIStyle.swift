@@ -83,6 +83,7 @@ public enum OpenAIStyle {
         case 401, 403: return Problem("The key was not accepted." + (said.isEmpty ? "" : " " + said))
         case 404: return Problem("Nothing answers at that address, or the model is not there." + (said.isEmpty ? "" : " " + said))
         case 429: return Problem("Too many requests, or no credit left." + (said.isEmpty ? "" : " " + said))
+        case 300...399: return Problem("The server sent Kea on to another address. Kea does not follow that, so your key stays where you sent it. Put the final address in Settings › AI.")
         default: return Problem(said.isEmpty ? "The server answered with an error (\(status))." : said)
         }
     }

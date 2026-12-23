@@ -57,7 +57,8 @@ public struct URLSessionLineTransport: LineTransport {
         let config = URLSessionConfiguration.ephemeral
         config.timeoutIntervalForRequest = 600
         config.timeoutIntervalForResource = 3600
-        let session = URLSession(configuration: config)
+        // No redirect is followed: the key in the request goes to the address it was sent to and nowhere else.
+        let session = URLSession(configuration: config, delegate: NoRedirects(), delegateQueue: nil)
         let (bytes, response) = try await session.bytes(for: request)
         let http = response as? HTTPURLResponse
         var headers: [String: String] = [:]

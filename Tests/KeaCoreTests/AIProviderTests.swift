@@ -156,4 +156,20 @@ final class AIProviderTests: XCTestCase {
         XCTAssertTrue(ClaudeModels.builtIn.contains { $0.id == AIPlanner.claudeSmall })
         XCTAssertTrue(ClaudeModels.builtIn.contains { $0.id == AIPlanner.claudeMiddle })
     }
+
+    func testAKeyStaysWithTheServerItWasTypedFor() {
+        XCTAssertTrue(AIAddress.sameServer("https://ai.yourcompany.com/v1", "https://AI.yourcompany.com/other"))
+        XCTAssertTrue(AIAddress.sameServer("https://ai.yourcompany.com", "https://ai.yourcompany.com:443/v1"))
+        XCTAssertTrue(AIAddress.sameServer("http://localhost:11434/v1", "http://localhost:11434"))
+        XCTAssertFalse(AIAddress.sameServer("https://ai.yourcompany.com/v1", "https://ai.harbor.example/v1"), "another name")
+        XCTAssertFalse(AIAddress.sameServer("https://ai.yourcompany.com/v1", "http://ai.yourcompany.com/v1"), "no longer https")
+        XCTAssertFalse(AIAddress.sameServer("http://localhost:11434/v1", "http://localhost:8080/v1"), "another port")
+        XCTAssertFalse(AIAddress.sameServer("https://ai.yourcompany.com.harbor.example/v1", "https://ai.yourcompany.com/v1"), "a longer name is another server")
+        XCTAssertFalse(AIAddress.sameServer("not an address", "not an address"), "two addresses that cannot be read are never the same")
+    }
+
+    func testARedirectIsSaidInPlainWords() {
+        let problem = OpenAIStyle.problem(in: Data(), status: 307)
+        XCTAssertTrue(problem.text.hasPrefix("The server sent Kea on to another address."))
+    }
 }

@@ -368,7 +368,7 @@ final class Casting {
         config.httpShouldSetCookies = false
         config.urlCache = nil
         config.timeoutIntervalForRequest = 10
-        return URLSession(configuration: config)
+        return URLSession(configuration: config, delegate: NoRedirects(), delegateQueue: nil)
     }()
 
     private static func askYouTube(_ url: URL, _ body: String, pass: String? = nil) async throws -> Data {
