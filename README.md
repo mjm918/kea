@@ -170,7 +170,8 @@ The Mail button sits in the top bar. Add Gmail, Outlook, iCloud or any other acc
 - **Passkeys**: sites can make passkeys in Kea. They live in the vault, and you sign in with Touch ID. For a passkey
   kept on your phone, Kea shows a QR code: scan it and approve on the phone. The passkey never leaves the phone.
 - **Download manager**: fetches each file over up to 16 connections at once, with pause and resume that survive a
-  restart. Saves videos and HLS streams from pages (never DRM-protected ones).
+  restart. Saves videos and HLS streams from pages, also streams locked with a key the site hands to any player
+  (never ones under a rights system such as FairPlay or Widevine).
 - **PDF editor**: open a PDF from your Mac (⌘O), or click **Edit PDF** on one in a tab. Highlight, underline, draw,
   type, add notes, shapes and pictures, and sign. Reorder, rotate, add and delete pages, or bring in pages from
   another file. Fill forms, search, print, and save. Export a flattened, a smaller or a password-locked copy.
