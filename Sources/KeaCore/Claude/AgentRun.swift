@@ -3,6 +3,11 @@ import Observation
 
 /// One task the Assistant is doing: the talk with the model, the steps taken, and the
 /// pause / resume / stop controls. The app draws this; the logic has no UI in it.
+/// Which turn the running `answer` of `AgentRun.sendLocal` belongs to.
+enum AgentTurn {
+    @TaskLocal static var writing: Int?
+}
+
 @MainActor @Observable
 public final class AgentRun {
     public enum State: Equatable, Sendable {
@@ -157,6 +162,9 @@ public final class AgentRun {
     @ObservationIgnored private var messages: [JSONValue] = []
     @ObservationIgnored private var task: Task<Void, Never>?
     @ObservationIgnored private var nextID = 1
+    /// Counts the turns. A turn that was stopped, or whose talk was cleared, is behind: what it still tries to
+    /// write is dropped, so words of an old answer never show up in the next turn or in a new talk.
+    @ObservationIgnored private var turn = 0
     @ObservationIgnored private var resumeWaiters: [CheckedContinuation<Void, Never>] = []
     @ObservationIgnored private var pendingNote: String?
 
@@ -187,7 +195,9 @@ public final class AgentRun {
         messages.append(["role": "user", "content": .array(content)])
         state = .running
         currentActivity = "Thinking"
-        task = Task { [weak self] in await self?.loop() }
+        turn += 1
+        let mine = turn
+        task = Task { [weak self] in await self?.loop(mine) }
     }
 
     /// A turn answered by another model, such as Apple's on this Mac: text only, no steps on pages.
@@ -202,15 +212,22 @@ public final class AgentRun {
         entries.append(.user(id: newID(), text: trimmed))
         state = .running
         currentActivity = activity
+        turn += 1
+        let mine = turn
         let id = newID()
         task = Task { [weak self] in
             do {
-                try await answer(trimmed) { partial in self?.setAssistantText(id, partial) }
-                guard let self, self.state == .running else { return }
+                try await AgentTurn.$writing.withValue(mine) {
+                    try await answer(trimmed) { partial in
+                        guard let self, self.turn == mine else { return }
+                        self.setAssistantText(id, partial)
+                    }
+                }
+                guard let self, self.turn == mine, self.state == .running else { return }
                 if let notice { self.entries.append(.notice(id: self.newID(), text: notice)) }
                 self.finish(.finished)
             } catch {
-                guard let self, self.state == .running else { return }
+                guard let self, self.turn == mine, self.state == .running else { return }
                 self.finish(.failed(error.localizedDescription))
             }
         }
@@ -236,6 +253,7 @@ public final class AgentRun {
         guard state.isActive else { return }
         state = .stopped
         currentActivity = ""
+        turn += 1
         task?.cancel()
         let waiters = resumeWaiters
         resumeWaiters.removeAll()
@@ -247,6 +265,7 @@ public final class AgentRun {
 
     public func reset() {
         stop()
+        turn += 1
         messages.removeAll()
         entries.removeAll()
         state = .idle
@@ -259,28 +278,28 @@ public final class AgentRun {
     private struct Halt: Error {}
     @MainActor private final class TextBuffer { var text = "" }
 
-    private func gate() async throws {
-        while case .paused = state {
+    private func gate(_ mine: Int) async throws {
+        while case .paused = state, turn == mine {
             await withCheckedContinuation { resumeWaiters.append($0) }
         }
-        if state != .running || Task.isCancelled { throw Halt() }
+        if state != .running || Task.isCancelled || turn != mine { throw Halt() }
     }
 
-    private func loop() async {
+    private func loop(_ mine: Int) async {
         do {
             while true {
-                try await gate()
+                try await gate(mine)
                 currentActivity = "Thinking"
                 let textID = newID()
                 let shown = TextBuffer()
                 let reply = try await client.send(system: system(), tools: tools(), messages: messages, maxTokens: 64000) { [weak self] piece in
                     Task { @MainActor in
-                        guard let self, self.state.isActive else { return }
+                        guard let self, self.turn == mine, self.state.isActive else { return }
                         shown.text += piece
                         self.setAssistantText(textID, shown.text)
                     }
                 }
-                try await gate()
+                try await gate(mine)
                 try await Task.sleep(nanoseconds: 1)  // let the last text pieces land first
                 inputTokens += reply.inputTokens + reply.cacheReadTokens + reply.cacheWriteTokens
                 outputTokens += reply.outputTokens
@@ -290,7 +309,7 @@ public final class AgentRun {
 
                 switch reply.stopReason {
                 case "tool_use":
-                    try await runTools(reply)
+                    try await runTools(reply, mine)
                 case "pause_turn":
                     continue
                 case "refusal":
@@ -309,13 +328,13 @@ public final class AgentRun {
         } catch is CancellationError {
             return
         } catch {
-            if state == .stopped { return }
+            if state == .stopped || turn != mine { return }
             closeOpenToolCalls(with: "This step was not run.")
             finish(.failed(error.localizedDescription))
         }
     }
 
-    private func runTools(_ reply: ClaudeReply) async throws {
+    private func runTools(_ reply: ClaudeReply, _ mine: Int) async throws {
         let available = tools()
         var results: [JSONValue] = []
         var steps: [Step] = []
@@ -327,7 +346,7 @@ public final class AgentRun {
             currentActivity = step.title
 
             // Paused part-way: wait here, then carry on with the rest. Stopped: `stop()` has closed the turn.
-            try await gate()
+            try await gate(mine)
             let output: ToolOutput
             if let raw = reply.brokenInputs[use.id] {
                 output = .error(JSONValue.object(["INVALID_JSON": .string(raw)]).serialized())
@@ -378,15 +397,18 @@ public final class AgentRun {
 
     private func newID() -> Int { nextID += 1; return nextID }
 
+    /// False when the one calling is the `answer` of a turn that is over.
+    private var inOwnTurn: Bool { AgentTurn.writing.map { $0 == turn } ?? true }
+
     /// Adds rows to click under an answer that is being made on this Mac. For the `answer` of `sendLocal`.
     public func showPicks(_ items: [Pick], title: String = "") {
-        guard state == .running, !items.isEmpty else { return }
+        guard state == .running, inOwnTurn, !items.isEmpty else { return }
         entries.append(.picks(id: newID(), title: title, items: items))
     }
 
     /// Adds one more piece of text to an answer that is being made on this Mac, after what is already shown.
     public func addText(_ text: String) {
-        guard state == .running, !text.isEmpty else { return }
+        guard state == .running, inOwnTurn, !text.isEmpty else { return }
         entries.append(.assistant(id: newID(), text: text))
     }
 
