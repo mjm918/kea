@@ -100,6 +100,27 @@ import Testing
         #expect(HLS.startBlock(number: 258) == Data([0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 2]))
     }
 
+    @Test func aListWithAnOddPieceNumberCannotStopKea() {
+        let base = URL(string: "https://cdn.example.com/v/index.m3u8")!
+        func media(_ number: String) -> HLS.Media {
+            HLS.media("#EXT-X-MEDIA-SEQUENCE:\(number)\n#EXT-X-KEY:METHOD=AES-128,URI=\"k\"\n#EXTINF:4,\na.ts\n#EXTINF:4,\nb.ts", base: base)
+        }
+        // The biggest number a list may hold: the second piece's number wraps round to 0.
+        let biggest = media("18446744073709551615")
+        #expect(biggest.firstNumber == UInt64.max)
+        #expect(biggest.startBlock(0) == Data(repeating: 0, count: 8) + Data(repeating: 0xFF, count: 8))
+        #expect(biggest.startBlock(1) == Data(repeating: 0, count: 16))
+        // The biggest signed number plus one piece, a number too big to hold, a negative one and words: no stop.
+        #expect(media("9223372036854775807").startBlock(1) == Data([0, 0, 0, 0, 0, 0, 0, 0, 0x80, 0, 0, 0, 0, 0, 0, 0]))
+        for odd in ["99999999999999999999999999", "-5", "many", ""] {
+            #expect(media(odd).firstNumber == 0)
+            #expect(media(odd).startBlock(1) == HLS.startBlock(number: 1))
+        }
+        // A piece that is not in the list has no key of its own to read.
+        #expect(biggest.startBlock(-3) == biggest.startBlock(0))
+        #expect(biggest.startBlock(50).count == 16)
+    }
+
     @Test func aLockedStartPieceTakesTheKeyAboveIt() {
         let media = HLS.media("""
             #EXT-X-KEY:METHOD=AES-128,URI="k",IV=0x00000000000000000000000000000001

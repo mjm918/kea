@@ -144,8 +144,9 @@ public enum HLS {
         public var keys: [Key?] = []
         /// The key of the start piece.
         public var mapKey: Key?
-        /// The number of the first piece (#EXT-X-MEDIA-SEQUENCE).
-        public var firstNumber = 0
+        /// The number of the first piece (#EXT-X-MEDIA-SEQUENCE). The list comes from the page, so the number
+        /// can be anything: sums with it wrap round, they never stop Kea.
+        public var firstNumber: UInt64 = 0
         /// The pieces are fMP4 (not MPEG-TS).
         public var isMP4: Bool {
             map != nil || segments.first.map { ["m4s", "mp4", "m4v", "cmfv"].contains($0.pathExtension.lowercased()) } == true
@@ -160,14 +161,14 @@ public enum HLS {
 
         /// The start block of the piece at `index`: the one its key names, else the piece's number.
         public func startBlock(_ index: Int) -> Data {
-            (index < keys.count ? keys[index]?.iv : nil) ?? HLS.startBlock(number: firstNumber + index)
+            (keys.indices.contains(index) ? keys[index]?.iv : nil) ?? HLS.startBlock(number: firstNumber &+ UInt64(max(0, index)))
         }
     }
 
     /// A piece's number as a start block: 16 bytes, the number at the end, big end first.
-    public static func startBlock(number: Int) -> Data {
+    public static func startBlock(number: UInt64) -> Data {
         var block = Data(count: 16)
-        var n = UInt64(max(0, number))
+        var n = number
         for i in stride(from: 15, through: 8, by: -1) { block[i] = UInt8(n & 0xFF); n >>= 8 }
         return block
     }
@@ -250,7 +251,7 @@ public enum HLS {
             } else if line.hasPrefix("#EXTINF:") {
                 media.duration += Double(line.dropFirst(8).split(separator: ",").first ?? "") ?? 0
             } else if line.hasPrefix("#EXT-X-MEDIA-SEQUENCE:") {
-                media.firstNumber = Int(line.dropFirst(22).trimmingCharacters(in: .whitespaces)) ?? 0
+                media.firstNumber = UInt64(line.dropFirst(22).trimmingCharacters(in: .whitespaces)) ?? 0
             } else if line.hasPrefix("#EXT-X-MAP:"), let uri = attributes(line)["URI"], let url = URL(string: uri, relativeTo: base)?.absoluteURL, isWeb(url) {
                 media.map = url
                 media.mapKey = current
