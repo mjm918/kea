@@ -41,11 +41,11 @@ mail. Each one is a plugin you can switch off, and you can write your own.
 ## Watch the tour
 
 <p align="center">
-  <a href="https://cdn.jsdelivr.net/gh/mjm918/kea@main/docs/tour.mp4"><img src="docs/tour-poster.webp" alt="Play the tour of Kea, 1 minute 20 seconds" width="900"></a>
+  <a href="https://youtu.be/kWU0d4Lj6qM"><img src="docs/tour-poster.webp" alt="Play the tour of Kea, 1 minute 20 seconds" width="900"></a>
 </p>
 
-Eighty seconds: tabs, the Assistant, Split View, the PDF editor, plugins and Mail. Click the picture to play it.
-The file is [`docs/tour.mp4`](docs/tour.mp4). Every picture and clip on this page was taken in Kea itself. The mail
+Eighty seconds: tabs, the Assistant, Split View, the PDF editor, plugins and Mail. Click the picture to watch it on
+YouTube. The file is also here, as [`docs/tour.mp4`](docs/tour.mp4). Every picture and clip on this page was taken in Kea itself. The mail
 and the people in them are made up.
 
 ## What you get
