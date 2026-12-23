@@ -127,6 +127,7 @@ enum MailAssist {
         last = nil
         madeFrom = [:]
         inHistory = []
+        readInTalk = []
         talk += 1
     }
 
@@ -149,35 +150,47 @@ enum MailAssist {
     /// Mail text of these accounts was handed to the model with the talk's history.
     static func joinedHistory(_ accounts: Set<String>) { inHistory.formUnion(accounts) }
 
+    /// Every account whose mail text was put in front of a model in this talk, noted before the answer is written.
+    /// An answer nothing else is known about counts as made from all of it.
+    private static var readInTalk: Set<String> = []
+
+    /// Notes on the answers written since `before` that they were made from mail of these accounts. A note only
+    /// ever adds accounts: an answer is never said to hold less mail than was noted before, or none at all.
+    private static func note(_ accounts: Set<String>, since before: Set<Int>, in run: AgentRun, talk mine: Int) {
+        guard mine == talk, !accounts.isEmpty else { return }
+        for entry in run.entries where !before.contains(entry.id) {
+            if case .assistant = entry { madeFrom[entry.id] = (madeFrom[entry.id] ?? []).union(accounts) }
+        }
+    }
+
     /// Runs the making of an answer about mail text of these accounts. Whatever the answer says, it was made from that mail.
     static func marking(_ accounts: Set<String>, in run: AgentRun, work: () async throws -> Void) async rethrows {
         let before = Set(run.entries.map(\.id))
-        defer {
-            // Noted also when it is no mail at all: then the answer is known to be free of it.
-            for entry in run.entries where !before.contains(entry.id) { if case .assistant = entry { madeFrom[entry.id] = accounts } }
-        }
+        let mine = talk
+        readInTalk.formUnion(accounts)
+        defer { note(accounts, since: before, in: run, talk: mine) }
         try await work()
     }
 
     /// The same for answers the chosen model is about to write on its own: each one made from now until the run
     /// rests had this mail text in front of it, in the quote or in the talk's history.
     static func markComing(_ accounts: Set<String>, in run: AgentRun) {
+        guard !accounts.isEmpty else { return }
         let before = Set(run.entries.map(\.id))
         let mine = talk
+        readInTalk.formUnion(accounts)
         Task { @MainActor in
-            while run.state.isActive { try? await Task.sleep(nanoseconds: 300_000_000) }
-            guard mine == talk else { return }
-            for entry in run.entries where !before.contains(entry.id) {
-                if case .assistant = entry { madeFrom[entry.id] = (madeFrom[entry.id] ?? []).union(accounts) }
-            }
+            while mine == talk, run.state.isActive { try? await Task.sleep(nanoseconds: 300_000_000) }
+            note(accounts, since: before, in: run, talk: mine)
         }
     }
 
+    /// The accounts whose mail a highlighted piece of an answer holds. An answer nothing was noted about (it is
+    /// still being written, or it came from a turn that was stopped) counts as made from all the mail this talk
+    /// has read: when in doubt, the text stays where the mail's own rule keeps it.
     static func accounts(of quote: AgentRun.Quote?) -> Set<String> {
         guard let quote, quote.fromAssistant else { return [] }
-        // An answer nothing was noted about (it is still being written, say) counts as made from all the mail in
-        // this talk: when in doubt, the text stays where the mail's own rule keeps it.
-        return madeFrom[quote.source] ?? inHistory
+        return madeFrom[quote.source] ?? inHistory.union(readInTalk)
     }
 
     private typealias Update = @MainActor (String) -> Void
