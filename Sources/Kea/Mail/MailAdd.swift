@@ -576,14 +576,14 @@ struct MailAddCard: View {
             if model.way == .password, model.choice.passwordPage != nil {
                 HStack(spacing: 6) {
                     Text("No app password yet?").font(.system(size: 12)).foregroundStyle(.secondary)
-                    Button("Open \(pageOwner)’s Page in \(model.desk?.name ?? "the Desk")") { model.openPasswordPage() }.buttonStyle(MailLinkStyle())
+                    Button("Open \(pageOwner)’s Page in \(model.desk?.name ?? "the Desk")") { model.openPasswordPage() }.buttonStyle(LinkButtonStyle(size: 12))
                 }
             }
             if let other = model.pageWay {
                 HStack(spacing: 6) {
                     Text(model.usePage ? "Rather paste an app password?" : "App passwords turned off for you?").font(.system(size: 12)).foregroundStyle(.secondary)
                     Button(model.usePage ? "Use an App Password" : "Sign In on \(other == .google ? "Google" : "Fastmail")’s Page Instead") { model.usePage.toggle(); model.problem = nil }
-                        .buttonStyle(MailLinkStyle())
+                        .buttonStyle(BarButtonStyle(small: true)).fixedSize()
                 }
             } else if model.choice.id == "gmail" {
                 Text("App passwords turned off for you? Add your own Google app ID in Settings › Mail › Sign-in apps, then sign in on Google’s page.")
@@ -592,7 +592,7 @@ struct MailAddCard: View {
             if model.way != .password, !MailSignIns.ready(model.way) {
                 HStack(spacing: 6) {
                     Text("Kea needs a \(providerName) app ID first. It is free.").font(.system(size: 12)).foregroundStyle(.secondary)
-                    Button("Open Settings › Mail") { (NSApp.delegate as? AppDelegate)?.showSettings(pane: "mail") }.buttonStyle(MailLinkStyle())
+                    Button("Open Settings › Mail") { (NSApp.delegate as? AppDelegate)?.showSettings(pane: "mail") }.buttonStyle(BarButtonStyle(small: true)).fixedSize()
                 }
             }
         }
@@ -654,7 +654,7 @@ struct MailAddCard: View {
             line
             row("\(model.serverName) Password") {
                 secret($model.password, prompt: model.fixing != nil ? "Leave empty to keep the saved one" : "").focused($focus, equals: .password).onSubmit { model.go() }
-                Button(model.showPassword ? "Hide" : "Show") { model.showPassword.toggle() }.buttonStyle(MailLinkStyle())
+                Button(model.showPassword ? "Hide" : "Show") { model.showPassword.toggle() }.buttonStyle(BarButtonStyle(small: true)).fixedSize()
             }
             line
             server("Incoming Server", host: $model.imapHost, port: $model.imapPort, wire: $model.imapWire, incoming: true,

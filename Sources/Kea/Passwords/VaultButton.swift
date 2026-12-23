@@ -40,6 +40,13 @@ struct VaultButton: View {
     }
 }
 
+#if DEBUG
+extension VaultButton {
+    /// The panel, for a test that draws it into a file (a popover is not one of the app's windows).
+    static var testPanel: some View { VaultPopover(close: {}) }
+}
+#endif
+
 private struct VaultPopover: View {
     let close: () -> Void
     @Environment(\.browser) private var browser
@@ -67,7 +74,7 @@ private struct VaultPopover: View {
                     close()
                     (NSApp.delegate as? AppDelegate)?.showSettings(pane: "passwords")
                 }
-                .buttonStyle(.borderedProminent)
+                .buttonStyle(BarButtonStyle(main: true))
             }
         }
         .padding(14)
@@ -86,12 +93,12 @@ private struct VaultPopoverUnlock: View {
             HStack(spacing: 8) {
                 SecureField("Master password", text: $password)
                     .textFieldStyle(.roundedBorder).focused($focused).onSubmit(unlock)
-                Button("Unlock", action: unlock).keyboardShortcut(.defaultAction).disabled(password.isEmpty)
+                Button("Unlock", action: unlock).buttonStyle(BarButtonStyle(main: true)).keyboardShortcut(.defaultAction).disabled(password.isEmpty)
             }
             if wrong { Text("That master password is not right.").font(.system(size: 12)).foregroundStyle(.red) }
             if vault.touchIDReady {
                 Button { Task { _ = await vault.unlockWithTouchID() } } label: { Label("Unlock with Touch ID", systemImage: "touchid") }
-                    .buttonStyle(.borderless)
+                    .buttonStyle(BarButtonStyle(small: true))
             }
         }
         .padding(14)
@@ -162,7 +169,7 @@ private struct VaultPopoverList: View {
                 } label: { Label("All Passwords", systemImage: "arrow.up.forward.app") }
                     .help("Open Passwords in Settings, to add or edit items")
             }
-            .buttonStyle(.borderless).font(.system(size: 12))
+            .buttonStyle(BarButtonStyle(small: true))
             .padding(.horizontal, 12).padding(.vertical, 8)
         }
         .onAppear { focused = true; vault.used() }
@@ -214,9 +221,9 @@ private struct VaultPopoverRow: View {
             Spacer(minLength: 4)
             if confirming {
                 Button("Cancel") { withAnimation(.snappy) { confirming = false } }
-                    .buttonStyle(.borderless).font(.system(size: 12))
+                    .buttonStyle(BarButtonStyle(small: true)).fixedSize()
                 Button("Delete", role: .destructive) { withAnimation(.snappy) { vault.delete(item) } }
-                    .buttonStyle(.borderedProminent).tint(.red).controlSize(.small)
+                    .buttonStyle(BarButtonStyle(danger: true, small: true)).fixedSize()
             } else {
                 HStack(spacing: 0) {
                     if canFill, item.kind == .login {

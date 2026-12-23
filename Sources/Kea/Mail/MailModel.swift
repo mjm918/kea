@@ -909,7 +909,6 @@ final class MailModel {
                              : "It is deleted from this Mac. This cannot be undone. A copy that is still on the server stays there.")
             alert.addButton(withTitle: "Delete")
             alert.addButton(withTitle: "Cancel")
-            alert.buttons.first?.hasDestructiveAction = true
             guard alert.runModal() == .alertFirstButtonReturn else { return }
             let next = neighbour(of: thread.id)
             deleteForGood([thread])

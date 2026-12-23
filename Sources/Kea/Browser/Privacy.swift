@@ -317,7 +317,7 @@ struct PrivacyPane: View {
         .task { await reload() }
         .onChange(of: app.settings.cookies) { _, _ in changed() }
         .confirmationDialog("Remove the data of all \(sites.count) sites?", isPresented: $confirmAll) {
-            Button("Remove All", role: .destructive) { Task { await Privacy.remove(sites); await reload() } }
+            Button("Remove All") { Task { await Privacy.remove(sites); await reload() } }.keyboardShortcut(.defaultAction)
             Button("Cancel", role: .cancel) {}
         } message: {
             Text("This signs you out of them, in every desk.")

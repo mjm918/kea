@@ -510,9 +510,7 @@ struct PhoneSheet: View {
                             : "x-apple.systempreferences:com.apple.preference.security?Privacy_Bluetooth"
                         if let url = URL(string: link) { NSWorkspace.shared.open(url) }
                     }
-                    .buttonStyle(.link)
-                    .underline()
-                    .font(.system(size: 12))
+                    .buttonStyle(BarButtonStyle(small: true)).fixedSize()
                     .padding(.leading, 22)
                 }
             }

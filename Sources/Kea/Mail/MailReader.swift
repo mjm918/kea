@@ -170,8 +170,11 @@ struct MailMessageCard: View {
                         Text(body.heldPictures == 1 ? "1 picture was not loaded, so the sender cannot tell you opened this." : "\(body.heldPictures) pictures were not loaded, so the sender cannot tell you opened this.")
                             .font(.system(size: 12)).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
                         Spacer(minLength: 8)
-                        Button("Show Pictures") { mail.showPictures(message, always: false) }.buttonStyle(MailLinkStyle())
-                        Button("Always from This Sender") { mail.showPictures(message, always: true) }.buttonStyle(MailLinkStyle())
+                        HStack(spacing: 6) {
+                            Button("Show Pictures") { mail.showPictures(message, always: false) }
+                            Button("Always from This Sender") { mail.showPictures(message, always: true) }
+                        }
+                        .buttonStyle(BarButtonStyle(small: true)).fixedSize()
                     }
                     .padding(.horizontal, 12).padding(.vertical, 8)
                     .mailBox(radius: 10)
@@ -190,7 +193,7 @@ struct MailMessageCard: View {
                 if let unsubscribe = body.unsubscribe {
                     HStack(spacing: 6) {
                         Text("This is a mailing list.").font(.system(size: 12)).foregroundStyle(.secondary)
-                        Button("Unsubscribe") { MailActions.unsubscribe(unsubscribe, message: message) }.buttonStyle(MailLinkStyle())
+                        Button("Unsubscribe") { MailActions.unsubscribe(unsubscribe, message: message) }.buttonStyle(BarButtonStyle(small: true)).fixedSize()
                             .help(unsubscribe.oneClick ? "Kea tells the list to stop, without opening its page." : "Opens the list’s own page to stop its mail.")
                     }
                 }
@@ -238,21 +241,6 @@ struct MailNote: View {
     }
 }
 
-/// Something that opens or does a thing: it looks like a link.
-struct MailLinkStyle: ButtonStyle {
-    @Environment(\.isEnabled) private var enabled
-    @State private var hovering = false
-
-    func makeBody(configuration: Configuration) -> some View {
-        configuration.label
-            .font(.system(size: 13))
-            .foregroundStyle(Color.accentColor.opacity(enabled ? (configuration.isPressed ? 0.6 : 1) : 0.4))
-            .underline(hovering && enabled)
-            .contentShape(Rectangle())
-            .onHover { hovering = $0 }
-    }
-}
-
 /// An attached file: its name, what it is, and a link that opens it in a tab.
 struct MailFileBox: View {
     let file: MailBodyFile
@@ -297,7 +285,7 @@ struct MailCardView: View {
             }
             Spacer(minLength: 8)
             if let link = card.link, let label = card.linkLabel {
-                Button(label) { MailLinkOpener.open(link, account: account) }.buttonStyle(MailLinkStyle())
+                Button(label) { MailLinkOpener.open(link, account: account) }.buttonStyle(BarButtonStyle(small: true)).fixedSize()
             }
         }
         .padding(.horizontal, 14)

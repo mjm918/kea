@@ -1524,6 +1524,50 @@ enum DebugTools {
             guard let png = out.representation(using: .png, properties: [:]) else { return .error("No picture") }
             try? png.write(to: URL(fileURLWithPath: value))
             return ToolOutput("rendered \(bitmap.pixelsWide)x\(bitmap.pixelsHigh) webs=\(shots.count) -> \(value)")
+        case "render_part":
+            // A panel that opens as a popover (not one of the app's windows), or a row of every kind of button,
+            // drawn into a file: "path|downloads", "path|passwords", "path|buttons". Glass does not show this way.
+            let asked = value.split(separator: "|", maxSplits: 1).map(String.init)
+            guard asked.count == 2 else { return .error("path|what") }
+            let dark = app.theme.scheme != .light
+            let part: AnyView
+            switch asked[1] {
+            case "downloads": part = AnyView(DownloadsPopover())
+            case "passwords": part = AnyView(VaultButton.testPanel)
+            case "buttons":
+                part = AnyView(VStack(alignment: .leading, spacing: 12) {
+                    HStack(spacing: 8) {
+                        Button("Cancel") {}.buttonStyle(BarButtonStyle())
+                        Button("Save") {}.buttonStyle(BarButtonStyle(main: true))
+                        Button("Delete") {}.buttonStyle(BarButtonStyle(danger: true))
+                        Button("Off") {}.buttonStyle(BarButtonStyle(main: true)).disabled(true)
+                    }
+                    HStack(spacing: 6) {
+                        Button("Review") {}.buttonStyle(BarButtonStyle(small: true))
+                        Button("Done") {}.buttonStyle(BarButtonStyle(small: true))
+                        Button("Use") {}.buttonStyle(BarButtonStyle(main: true, small: true))
+                        Button("Delete") {}.buttonStyle(BarButtonStyle(danger: true, small: true))
+                        Button { } label: { Image(systemName: "doc.on.doc.fill") }.buttonStyle(IconButtonStyle(tint: .primary, size: 24, iconSize: 12))
+                        Button("Open the sender’s page") {}.buttonStyle(LinkButtonStyle())
+                    }
+                }.padding(16))
+            default: return .error("downloads, passwords or buttons")
+            }
+            let host = NSHostingView(rootView: part.environment(\.theme, app.theme).environment(\.chrome, Chrome.current(app, browser: app.browser))
+                .environment(\.browser, app.browser).environment(\.colorScheme, dark ? .dark : .light)
+                .background(Color(nsColor: dark ? NSColor(white: 0.16, alpha: 1) : NSColor(white: 0.93, alpha: 1))))
+            let size = host.fittingSize
+            let window = NSWindow(contentRect: NSRect(x: -20000, y: -20000, width: size.width, height: size.height), styleMask: .borderless, backing: .buffered, defer: false)
+            window.appearance = NSAppearance(named: dark ? .darkAqua : .aqua)
+            window.contentView = host
+            host.layoutSubtreeIfNeeded()
+            try? await Task.sleep(for: .milliseconds(300))
+            guard let bitmap = host.bitmapImageRepForCachingDisplay(in: host.bounds) else { return .error("No bitmap") }
+            host.cacheDisplay(in: host.bounds, to: bitmap)
+            guard let png = bitmap.representation(using: .png, properties: [:]) else { return .error("No picture") }
+            try? png.write(to: URL(fileURLWithPath: asked[0]))
+            window.contentView = nil
+            return ToolOutput("rendered \(bitmap.pixelsWide)x\(bitmap.pixelsHigh) -> \(asked[0])")
         case "find": app.browser.findOpen = true
         case "settings": (NSApp.delegate as? AppDelegate)?.showSettings(pane: value.isEmpty ? nil : value)
         case "settings_behind":  // "pane" or "pane|scroll y"

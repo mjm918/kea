@@ -469,8 +469,8 @@ final class AppModel: BrowserServices {
 
     private func pluginStateChanged() {
         for record in host.records where !record.trial { settings.pluginEnabled[record.id] = record.enabled }
-        // A look on trial shows at once.
-        let trialLook = host.records.first { $0.trial && $0.manifest.kind == "look" && $0.loaded }?.manifest.look?.id
+        // A look on trial shows at once. With more than one on trial, the newest is the one to look at.
+        let trialLook = host.records.last { $0.trial && $0.manifest.kind == "look" && $0.loaded }?.manifest.look?.id
         if trialLook != trialLookID { trialLookID = trialLook }
         refreshTheme()
         save()

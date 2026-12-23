@@ -678,10 +678,13 @@ struct MailWrittenStrip: View {
                     Text("Writing it out…").font(.system(size: 12)).foregroundStyle(.secondary)
                 } else {
                     Text("Written for you. \(composer.writtenBy).").font(.system(size: 12)).foregroundStyle(.secondary)
-                    Button("Shorter") { MailSmart.writeForMe(composer, twist: "Make it shorter.") }.buttonStyle(MailLinkStyle())
-                    Button("Warmer") { MailSmart.writeForMe(composer, twist: "Make it warmer and more friendly.") }.buttonStyle(MailLinkStyle())
-                    Button("Try Again") { MailSmart.writeForMe(composer, twist: "Write it in a different way.") }.buttonStyle(MailLinkStyle())
-                    Button("Put My Notes Back") { MailSmart.putNotesBack(composer) }.buttonStyle(MailLinkStyle())
+                    HStack(spacing: 6) {
+                        Button("Shorter") { MailSmart.writeForMe(composer, twist: "Make it shorter.") }
+                        Button("Warmer") { MailSmart.writeForMe(composer, twist: "Make it warmer and more friendly.") }
+                        Button("Try Again") { MailSmart.writeForMe(composer, twist: "Write it in a different way.") }
+                        Button("Put My Notes Back") { MailSmart.putNotesBack(composer) }
+                    }
+                    .buttonStyle(BarButtonStyle(small: true)).fixedSize()
                 }
                 Spacer(minLength: 0)
             }
@@ -758,7 +761,7 @@ struct MailAnswerPane: View {
                                 Button(rows.others.count == 1 ? "Show the 1 other mail that was read" : "Show the \(rows.others.count) other mails that were read") {
                                     withAnimation(.easeOut(duration: 0.18)) { showAll = true }
                                 }
-                                .buttonStyle(.plain).font(.system(size: 12)).foregroundStyle(Color.accentColor)
+                                .buttonStyle(BarButtonStyle(small: true)).fixedSize()
                             }
                         }
                     }

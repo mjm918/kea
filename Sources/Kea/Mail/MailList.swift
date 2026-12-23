@@ -41,29 +41,30 @@ struct MailList: View {
     var body: some View {
         VStack(spacing: 0) {
             if case .inbox = mail.place, mail.screenerCount > 0 {
-                Button { mail.place = .screener } label: {
-                    HStack(spacing: 8) {
-                        Image(systemName: "person.fill.questionmark").font(.system(size: 12, weight: .medium)).foregroundStyle(.secondary)
-                        Text(mail.screenerCount == 1 ? "1 new sender is waiting for a yes or no" : "\(mail.screenerCount) new senders are waiting for a yes or no")
-                            .font(.system(size: 13)).foregroundStyle(.primary).lineLimit(1)
-                        Spacer(minLength: 4)
-                        Text("Review").font(.system(size: 13)).foregroundStyle(Color.accentColor)
-                    }
-                    .padding(.horizontal, 16)
-                    .frame(height: 38)
-                    .contentShape(Rectangle())
+                // The whole row opens the list; Review is the button you see and the one the keyboard reaches.
+                HStack(spacing: 8) {
+                    Image(systemName: "person.fill.questionmark").font(.system(size: 12, weight: .medium)).foregroundStyle(.secondary)
+                    Text(mail.screenerCount == 1 ? "1 new sender is waiting for a yes or no" : "\(mail.screenerCount) new senders are waiting for a yes or no")
+                        .font(.system(size: 13)).foregroundStyle(.primary).lineLimit(1)
+                    Spacer(minLength: 4)
+                    Button("Review") { mail.place = .screener }.buttonStyle(BarButtonStyle(small: true)).fixedSize()
                 }
-                .buttonStyle(.plain)
+                .padding(.horizontal, 16)
+                .frame(height: 38)
+                .contentShape(Rectangle())
+                .onTapGesture { mail.place = .screener }
                 .help("People who never wrote to you before. Say yes to keep their mail, no to keep it out of the inbox.")
                 Rectangle().fill(Color.primary.opacity(0.06)).frame(height: 1)
             }
             if mail.place == .screener || mail.place == .screenedOut {
                 HStack(spacing: 6) {
-                    Button { mail.place = .inbox(nil) } label: { Label("Inbox", systemImage: "chevron.left") }
-                        .buttonStyle(.plain).font(.system(size: 13)).foregroundStyle(Color.accentColor)
+                    Button { mail.place = .inbox(nil) } label: {
+                        HStack(spacing: 4) { Image(systemName: "chevron.left").font(.system(size: 10, weight: .semibold)); Text("Inbox") }
+                    }
+                    .buttonStyle(BarButtonStyle(small: true)).fixedSize()
                     Spacer()
                     Button(mail.place == .screener ? "Screened Out" : "New Senders") { mail.place = mail.place == .screener ? .screenedOut : .screener }
-                        .buttonStyle(.plain).font(.system(size: 13)).foregroundStyle(Color.accentColor)
+                        .buttonStyle(BarButtonStyle(small: true)).fixedSize()
                 }
                 .padding(.horizontal, 16)
                 .frame(height: 38)
@@ -73,12 +74,12 @@ struct MailList: View {
             // A filter that is on is said in words: a list that looks the same with it must not look broken.
             if mail.filter != .all, mail.place != .sendLater, mail.place != .followUps {
                 HStack(spacing: 8) {
-                    Image(systemName: "line.3.horizontal.decrease.circle.fill").font(.system(size: 12, weight: .medium)).foregroundStyle(Color.accentColor)
+                    Image(systemName: "line.3.horizontal.decrease.circle.fill").font(.system(size: 12, weight: .medium)).foregroundStyle(.secondary)
                     Text(mail.filter.words).font(.system(size: 13)).foregroundStyle(.primary).lineLimit(1)
                     Text("\(mail.threads.count) of \(mail.unfiltered)").font(.system(size: 13)).monospacedDigit().foregroundStyle(.secondary).lineLimit(1)
                     Spacer(minLength: 4)
                     Button("Show All") { mail.filter = .all }
-                        .buttonStyle(.plain).font(.system(size: 13)).foregroundStyle(Color.accentColor)
+                        .buttonStyle(BarButtonStyle(small: true)).fixedSize()
                 }
                 .padding(.horizontal, 16)
                 .frame(height: 38)

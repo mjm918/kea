@@ -429,7 +429,7 @@ private struct InspectCard: View {
                                     let slug = name.replacingOccurrences(of: " ", with: "+")
                                     _ = browser.newTab(url: URL(string: "https://fonts.google.com/specimen/\(slug)"))
                                 }
-                                .buttonStyle(.link)
+                                .buttonStyle(LinkButtonStyle(size: 12))
                                 .help("See \(name) on Google Fonts")
                             }
                         }

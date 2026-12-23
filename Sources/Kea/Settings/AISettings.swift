@@ -230,7 +230,7 @@ private struct AIProviderRow: View {
             }
             Spacer()
             if connected {
-                Button(kind.needsKey ? "Remove Key" : "Remove", role: .destructive) { remove() }
+                Button(kind.needsKey ? "Remove Key" : "Remove") { remove() }
             }
         }
     }

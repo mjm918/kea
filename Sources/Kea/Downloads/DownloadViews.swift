@@ -52,7 +52,7 @@ struct DownloadsPopover: View {
                     Divider()
                     Button("Save To: \(downloads.folder.lastPathComponent)…") { downloads.chooseFolder() }
                 } label: { Image(systemName: "gearshape.fill") }
-                .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize()
+                .menuStyle(.button).buttonStyle(IconButtonStyle(tint: .primary, size: 24, iconSize: 13)).menuIndicator(.hidden).fixedSize()
                 .help("Download settings")
             }
             .padding(.horizontal, 14).padding(.top, 12).padding(.bottom, 8)
@@ -84,7 +84,7 @@ struct DownloadsPopover: View {
                 Button("Clear Finished") { downloads.clearFinished() }
                     .disabled(!downloads.items.contains { $0.state == .done })
             }
-            .buttonStyle(.borderless).font(.system(size: 12))
+            .buttonStyle(BarButtonStyle(small: true))
             .padding(.horizontal, 14).padding(.vertical, 9)
         }
         .frame(width: 420)

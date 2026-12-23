@@ -35,14 +35,14 @@ struct MailPane: View {
                     if picked == account.id { details(account) }
                 }
                 HStack(spacing: 2) {
-                    Button { add() } label: { Image(systemName: "plus").frame(width: 22, height: 18) }
+                    Button { add() } label: { Image(systemName: "plus") }
                         .help("Add a mail account")
-                    Button { remove() } label: { Image(systemName: "minus").frame(width: 22, height: 18) }
+                    Button { remove() } label: { Image(systemName: "minus") }
                         .disabled(picked == nil)
                         .help("Remove the picked account from Kea. Its mail stays on the server.")
                     Spacer()
                 }
-                .buttonStyle(.borderless)
+                .buttonStyle(IconButtonStyle(tint: .primary, size: 22, iconSize: 12))
             } header: {
                 Text("Accounts")
             } footer: {

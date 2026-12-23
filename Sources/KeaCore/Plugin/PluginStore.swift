@@ -111,6 +111,8 @@ public final class PluginStore {
         } else {
             addHistory("\(manifest.name) added", by: origin)
         }
+        // The app hears of it now, with the record loaded: a look on trial is drawn at once, not only after Keep.
+        host.onStateChange?()
         return record
     }
 

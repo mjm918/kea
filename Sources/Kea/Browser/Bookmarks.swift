@@ -379,10 +379,11 @@ struct SidebarAlerts: ViewModifier {
             .onChange(of: browser.boardRenaming) { _, board in if let board { name = board.name } }
             .confirmationDialog("Delete the “\(browser.boardDeleting?.name ?? "")” board?",
                                 isPresented: Binding(get: { browser.boardDeleting != nil }, set: { if !$0 { browser.boardDeleting = nil } })) {
-                Button("Delete Board", role: .destructive) {
+                Button("Delete Board") {
                     if let board = browser.boardDeleting { withAnimation(.snappy) { app.clips.delete(board) } }
                     browser.boardDeleting = nil
                 }
+                .keyboardShortcut(.defaultAction)
                 Button("Cancel", role: .cancel) { browser.boardDeleting = nil }
             } message: {
                 let count = browser.boardDeleting.map { app.clips.count(on: $0) } ?? 0

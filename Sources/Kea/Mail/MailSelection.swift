@@ -187,7 +187,8 @@ extension MailModel {
             alert.addButton(withTitle: "Move to Trash")
         }
         alert.addButton(withTitle: "Cancel")
-        alert.buttons.first?.hasDestructiveAction = true
+        // The action is the main button (Return), Cancel is beside it (Esc), as the Finder does for Empty Trash.
+        // Kea never marks it destructive: macOS then draws red words on a red fill, which is hard to read.
         #if DEBUG
         let yes = DebugState.mailSkipAsk || alert.runModal() == .alertFirstButtonReturn
         #else
@@ -334,7 +335,7 @@ struct MailSelectionBar: View {
             }
             button("trash.fill", rows.allSatisfy { $0.latest.role == "trash" } ? "Delete for Good…" : "Move to Trash") { mail.trash(rows) }
             Button("Done") { mail.clearSelection() }
-                .buttonStyle(.plain).font(.system(size: 13)).foregroundStyle(Color.accentColor)
+                .buttonStyle(BarButtonStyle(small: true)).fixedSize()
                 .padding(.leading, 8)
                 .help("Stop selecting (Esc)")
         }
@@ -377,7 +378,7 @@ struct MailFoundLine: View {
                         Spacer(minLength: 4)
                         if found.count > 1 {
                             Button("Select All \(found.count)") { mail.selectAll() }
-                                .buttonStyle(.plain).font(.system(size: 13)).foregroundStyle(Color.accentColor).fixedSize()
+                                .buttonStyle(BarButtonStyle(small: true)).fixedSize()
                         }
                     }
                 }

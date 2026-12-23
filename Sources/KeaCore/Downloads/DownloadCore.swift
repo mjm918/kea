@@ -1,3 +1,4 @@
+import CommonCrypto
 import Foundation
 
 /// One piece of a file, fetched on its own connection. `end` is the last byte, included.
@@ -94,17 +95,107 @@ public enum HLS {
         }
     }
 
+    /// How pieces are locked: one #EXT-X-KEY line.
+    public struct Key: Equatable, Sendable {
+        /// "AES-128", "SAMPLE-AES", "SAMPLE-AES-CTR".
+        public var method: String
+        /// Where a player gets the key.
+        public var uri: URL?
+        /// The start block, when the list gives one (16 bytes). Without it, it is the piece's number.
+        public var iv: Data?
+        /// "identity": the key is the 16 bytes the address gives. Anything else names a rights system.
+        public var format: String
+
+        /// The site hands this key to any player that asks. Kea asks the same way and opens the pieces,
+        /// as RFC 8216 says a player does.
+        public var isPlain: Bool { method == "AES-128" && format == "identity" && HLS.isWeb(uri) && rightsSystem == nil }
+
+        /// The rights system that keeps the key to itself (it never reaches the page), when there is one.
+        /// Kea does not try to get round those.
+        public var rightsSystem: String? {
+            let format = format.lowercased()
+            if uri?.scheme?.lowercased() == "skd" || format == "com.apple.streamingkeydelivery" { return "FairPlay" }
+            if format.contains("edef8ba9-79d6-4ace-a3c8-27dcd51d21ed") { return "Widevine" }
+            if format.contains("com.microsoft.playready") || format.contains("9a04f079-9840-4286-ab92-e65be0885f95") { return "PlayReady" }
+            if method == "SAMPLE-AES-CTR" || format != "identity" { return "a rights system" }
+            return nil
+        }
+    }
+
+    /// What stands between Kea and the pieces.
+    public enum Lock: Equatable, Sendable {
+        case none
+        /// A key the site hands out: Kea fetches it and opens the pieces.
+        case key
+        /// A rights system (its name). Only its own player opens the video.
+        case rights(String)
+        /// Locked in a way Kea has no reader for (the method's name).
+        case unknown(String)
+    }
+
     public struct Media: Equatable, Sendable {
         public var segments: [URL]
         /// The start piece fMP4 streams need first.
         public var map: URL?
         public var duration: Double
-        /// METHOD of EXT-X-KEY when the pieces are locked: Kea does not save those.
+        /// METHOD of the first EXT-X-KEY, when the pieces are locked.
         public var encryption: String?
+        /// The key of each piece, in the order of `segments` (nil: that piece is not locked).
+        public var keys: [Key?] = []
+        /// The key of the start piece.
+        public var mapKey: Key?
+        /// The number of the first piece (#EXT-X-MEDIA-SEQUENCE).
+        public var firstNumber = 0
         /// The pieces are fMP4 (not MPEG-TS).
         public var isMP4: Bool {
             map != nil || segments.first.map { ["m4s", "mp4", "m4v", "cmfv"].contains($0.pathExtension.lowercased()) } == true
         }
+
+        public var lock: Lock {
+            let all = (keys + [mapKey]).compactMap { $0 }
+            if let name = all.lazy.compactMap(\.rightsSystem).first { return .rights(name) }
+            if let odd = all.first(where: { !$0.isPlain }) { return .unknown(odd.method) }
+            return all.isEmpty ? .none : .key
+        }
+
+        /// The start block of the piece at `index`: the one its key names, else the piece's number.
+        public func startBlock(_ index: Int) -> Data {
+            (index < keys.count ? keys[index]?.iv : nil) ?? HLS.startBlock(number: firstNumber + index)
+        }
+    }
+
+    /// A piece's number as a start block: 16 bytes, the number at the end, big end first.
+    public static func startBlock(number: Int) -> Data {
+        var block = Data(count: 16)
+        var n = UInt64(max(0, number))
+        for i in stride(from: 15, through: 8, by: -1) { block[i] = UInt8(n & 0xFF); n >>= 8 }
+        return block
+    }
+
+    public struct LockProblem: Error, Equatable { public init() {} }
+
+    /// Opens one piece locked with AES-128 (CBC, the last block padded), with the key its site handed out.
+    public static func open(_ piece: Data, key: Data, startBlock: Data) throws -> Data {
+        guard key.count == kCCKeySizeAES128, startBlock.count == kCCBlockSizeAES128, !piece.isEmpty, piece.count % kCCBlockSizeAES128 == 0 else { throw LockProblem() }
+        var out = Data(count: piece.count)
+        var made = 0
+        let room = out.count
+        let status = out.withUnsafeMutableBytes { outBytes in
+            piece.withUnsafeBytes { inBytes in
+                key.withUnsafeBytes { keyBytes in
+                    startBlock.withUnsafeBytes { ivBytes in
+                        CCCrypt(CCOperation(kCCDecrypt), CCAlgorithm(kCCAlgorithmAES), 0,
+                                keyBytes.baseAddress, key.count, ivBytes.baseAddress,
+                                inBytes.baseAddress, piece.count, outBytes.baseAddress, room, &made)
+                    }
+                }
+            }
+        }
+        // The padding is checked by hand: the Mac's own check lets a wrong key through as noise.
+        guard status == kCCSuccess, made == piece.count, let pad = out.last.map(Int.init), (1...kCCBlockSizeAES128).contains(pad),
+              out.suffix(pad).allSatisfy({ Int($0) == pad }) else { throw LockProblem() }
+        out.removeLast(pad)
+        return out
     }
 
     public static func isMaster(_ text: String) -> Bool { text.contains("#EXT-X-STREAM-INF") }
@@ -135,23 +226,57 @@ public enum HLS {
         return out.sorted { ($0.height ?? 0, $0.bandwidth) > ($1.height ?? 0, $1.bandwidth) }.filter { seen.insert($0.label).inserted }
     }
 
+    /// A list comes from the page, so its addresses are taken only when they are web addresses: never a file
+    /// on this Mac.
+    static func isWeb(_ url: URL?) -> Bool { ["http", "https"].contains(url?.scheme?.lowercased() ?? "") }
+
     public static func media(_ text: String, base: URL) -> Media {
-        var segments: [URL] = []
-        var map: URL?
-        var duration = 0.0
-        var encryption: String?
+        var media = Media(segments: [], map: nil, duration: 0, encryption: nil)
+        // Key lines in a row offer the same pieces to different players (a plain key next to a rights system's):
+        // Kea takes the plain one when there is one.
+        var offered: [Key] = []
+        var lastWasKey = false
+        var current: Key? { offered.first(where: \.isPlain) ?? offered.first }
         for line in lines(text) {
-            if line.hasPrefix("#EXTINF:") {
-                duration += Double(line.dropFirst(8).split(separator: ",").first ?? "") ?? 0
-            } else if line.hasPrefix("#EXT-X-MAP:"), let uri = attributes(line)["URI"] {
-                map = URL(string: uri, relativeTo: base)?.absoluteURL
-            } else if line.hasPrefix("#EXT-X-KEY:"), let method = attributes(line)["METHOD"], method != "NONE" {
-                encryption = method
-            } else if !line.hasPrefix("#"), let url = URL(string: line, relativeTo: base)?.absoluteURL {
-                segments.append(url)
+            let isKey = line.hasPrefix("#EXT-X-KEY:")
+            if isKey {
+                let a = attributes(line)
+                if !lastWasKey { offered = [] }
+                if let method = a["METHOD"], method != "NONE" {
+                    offered.append(Key(method: method, uri: a["URI"].flatMap { URL(string: $0, relativeTo: base)?.absoluteURL },
+                                       iv: a["IV"].flatMap(bytes(hex:)), format: a["KEYFORMAT"] ?? "identity"))
+                    if media.encryption == nil { media.encryption = method }
+                }
+            } else if line.hasPrefix("#EXTINF:") {
+                media.duration += Double(line.dropFirst(8).split(separator: ",").first ?? "") ?? 0
+            } else if line.hasPrefix("#EXT-X-MEDIA-SEQUENCE:") {
+                media.firstNumber = Int(line.dropFirst(22).trimmingCharacters(in: .whitespaces)) ?? 0
+            } else if line.hasPrefix("#EXT-X-MAP:"), let uri = attributes(line)["URI"], let url = URL(string: uri, relativeTo: base)?.absoluteURL, isWeb(url) {
+                media.map = url
+                media.mapKey = current
+            } else if !line.hasPrefix("#"), let url = URL(string: line, relativeTo: base)?.absoluteURL, isWeb(url) {
+                media.segments.append(url)
+                media.keys.append(current)
             }
+            lastWasKey = isKey
         }
-        return Media(segments: segments, map: map, duration: duration, encryption: encryption)
+        return media
+    }
+
+    /// "0x1A2B…" (16 bytes) as bytes.
+    static func bytes(hex: String) -> Data? {
+        var text = Substring(hex)
+        if text.hasPrefix("0x") || text.hasPrefix("0X") { text = text.dropFirst(2) }
+        guard text.count == 32 else { return nil }
+        var out = Data(capacity: 16)
+        var index = text.startIndex
+        while index < text.endIndex {
+            let next = text.index(index, offsetBy: 2)
+            guard let byte = UInt8(text[index..<next], radix: 16) else { return nil }
+            out.append(byte)
+            index = next
+        }
+        return out
     }
 
     private static func lines(_ text: String) -> [String] {

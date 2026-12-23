@@ -321,9 +321,9 @@ final class StreamTransfer: @unchecked Sendable {
 
     private func piece(_ track: Track, _ index: Int) -> URL { folder.appendingPathComponent("\(track.name)-\(String(format: "%06d", index))") }
 
-    private func fetch(_ url: URL) async throws -> Data {
+    private func fetch(_ url: URL, tries: Int = 5) async throws -> Data {
         var last: Error = TransferFailure(message: "The connection was lost.")
-        for attempt in 0..<5 {
+        for attempt in 0..<tries {
             if Task.isCancelled { throw CancellationError() }
             do {
                 let (data, response) = try await session.data(for: DownloadSession.request(url, headers: headers))
@@ -333,28 +333,59 @@ final class StreamTransfer: @unchecked Sendable {
                 return data
             } catch {
                 last = error
-                try? await Task.sleep(for: .seconds(pow(2.0, Double(attempt))))
+                if attempt + 1 < tries { try? await Task.sleep(for: .seconds(pow(2.0, Double(attempt)))) }
             }
         }
         throw last
     }
 
+    /// The keys a track's pieces are locked with, each asked for once, the way the page's player asks.
+    private func keys(for media: HLS.Media) async throws -> [URL: Data] {
+        var out: [URL: Data] = [:]
+        for address in Set((media.keys + [media.mapKey]).compactMap { $0?.uri }) {
+            let key: Data
+            do { key = try await fetch(address, tries: 2) } catch {
+                throw TransferFailure(message: "The site did not hand out this video’s key: \(error.localizedDescription)")
+            }
+            guard key.count == 16 else { throw TransferFailure(message: "The site did not hand out this video’s key.") }
+            out[address] = key
+        }
+        return out
+    }
+
+    /// A piece as it came, or opened with its key when it is locked.
+    private static func opened(_ data: Data, key: HLS.Key?, keys: [URL: Data], startBlock: Data) throws -> Data {
+        guard let key else { return data }
+        guard let address = key.uri, let bytes = keys[address], let plain = try? HLS.open(data, key: bytes, startBlock: startBlock) else {
+            throw TransferFailure(message: "A piece of this video would not open with the key the site gave.")
+        }
+        return plain
+    }
+
     private func run() async {
         do {
             for track in tracks {
-                if let map = track.media.map {
+                let media = track.media
+                let keys = try await keys(for: media)
+                if let map = media.map {
                     let file = folder.appendingPathComponent("\(track.name)-map")
-                    if !FileManager.default.fileExists(atPath: file.path) { try await fetch(map).write(to: file) }
+                    if !FileManager.default.fileExists(atPath: file.path) {
+                        // A locked start piece has its own start block; a list that leaves it out means the first piece's.
+                        try Self.opened(try await fetch(map), key: media.mapKey, keys: keys,
+                                        startBlock: media.mapKey?.iv ?? HLS.startBlock(number: media.firstNumber)).write(to: file)
+                    }
                 }
                 let have = lock.withLock { done[track.name] ?? [] }
-                let left = track.media.segments.indices.filter { !have.contains($0) }
+                let left = media.segments.indices.filter { !have.contains($0) }
                 try await withThrowingTaskGroup(of: Void.self) { group in
                     var queue = left.makeIterator()
                     func next() -> Bool {
                         guard let index = queue.next() else { return false }
-                        let url = track.media.segments[index]
+                        let url = media.segments[index]
+                        let key = index < media.keys.count ? media.keys[index] : nil
+                        let startBlock = media.startBlock(index)
                         group.addTask { [self] in
-                            let data = try await self.fetch(url)
+                            let data = try Self.opened(try await self.fetch(url), key: key, keys: keys, startBlock: startBlock)
                             try data.write(to: self.piece(track, index))
                             self.lock.withLock { self.done[track.name, default: []].insert(index) }
                         }

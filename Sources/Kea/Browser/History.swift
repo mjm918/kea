@@ -200,7 +200,6 @@ struct HistorySheet: View {
             alert.informativeText = "Every page you visited, and the words kept for search, are deleted from this Mac."
             alert.addButton(withTitle: "Clear All History")
             alert.addButton(withTitle: "Cancel")
-            alert.buttons.first?.hasDestructiveAction = true
             guard alert.runModal() == .alertFirstButtonReturn else { return }
         }
         app.history?.clear(since: since)

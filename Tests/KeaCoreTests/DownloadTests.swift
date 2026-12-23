@@ -70,5 +70,89 @@ import Testing
         #expect(media.isMP4)
         #expect(media.encryption == nil)
         #expect(HLS.media("#EXT-X-KEY:METHOD=AES-128,URI=\"k\"\n#EXTINF:2,\na.ts", base: base).encryption == "AES-128")
+        #expect(media.lock == .none)
+        #expect(media.keys == [nil, nil])
+    }
+
+    @Test func aKeyTheSiteHandsOutIsReadWithItsPieces() {
+        let base = URL(string: "https://cdn.example.com/v/720/index.m3u8")!
+        let media = HLS.media("""
+            #EXTM3U
+            #EXT-X-MEDIA-SEQUENCE:7
+            #EXT-X-KEY:METHOD=AES-128,URI="../keys/a.key"
+            #EXTINF:4,
+            a.ts
+            #EXTINF:4,
+            b.ts
+            #EXT-X-KEY:METHOD=AES-128,URI="https://keys.example.com/b",IV=0x000102030405060708090A0B0C0D0E0F
+            #EXTINF:4,
+            c.ts
+            #EXT-X-KEY:METHOD=NONE
+            #EXTINF:4,
+            d.ts
+            """, base: base)
+        #expect(media.lock == .key)
+        #expect(media.firstNumber == 7)
+        #expect(media.keys.map { $0?.uri?.absoluteString } == ["https://cdn.example.com/v/keys/a.key", "https://cdn.example.com/v/keys/a.key", "https://keys.example.com/b", nil])
+        // No start block in the list: it is the piece's number. Piece b is number 8.
+        #expect(media.startBlock(1) == Data([0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 8]))
+        #expect(media.startBlock(2) == Data(0...15))
+        #expect(HLS.startBlock(number: 258) == Data([0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 2]))
+    }
+
+    @Test func aLockedStartPieceTakesTheKeyAboveIt() {
+        let media = HLS.media("""
+            #EXT-X-KEY:METHOD=AES-128,URI="k",IV=0x00000000000000000000000000000001
+            #EXT-X-MAP:URI="init.mp4"
+            #EXTINF:4,
+            1.m4s
+            """, base: URL(string: "https://cdn.example.com/v/index.m3u8")!)
+        #expect(media.mapKey?.uri?.absoluteString == "https://cdn.example.com/v/k")
+        #expect(media.mapKey?.iv?.last == 1)
+        #expect(media.lock == .key)
+    }
+
+    @Test func rightsSystemsAreNamedAndNotOpened() {
+        let base = URL(string: "https://cdn.example.com/v/index.m3u8")!
+        func lock(_ key: String) -> HLS.Lock { HLS.media("\(key)\n#EXTINF:4,\na.ts", base: base).lock }
+        #expect(lock("#EXT-X-KEY:METHOD=SAMPLE-AES,URI=\"skd://abc\",KEYFORMAT=\"com.apple.streamingkeydelivery\",KEYFORMATVERSIONS=\"1\"") == .rights("FairPlay"))
+        #expect(lock("#EXT-X-KEY:METHOD=SAMPLE-AES,URI=\"skd://abc\"") == .rights("FairPlay"))
+        #expect(lock("#EXT-X-KEY:METHOD=SAMPLE-AES-CTR,URI=\"data:text/plain;base64,AAAA\",KEYFORMAT=\"urn:uuid:edef8ba9-79d6-4ace-a3c8-27dcd51d21ed\"") == .rights("Widevine"))
+        #expect(lock("#EXT-X-KEY:METHOD=SAMPLE-AES-CTR,URI=\"data:text/plain;base64,AAAA\",KEYFORMAT=\"com.microsoft.playready\"") == .rights("PlayReady"))
+        #expect(lock("#EXT-X-KEY:METHOD=AES-128,URI=\"k\",KEYFORMAT=\"com.example.other\"") == .rights("a rights system"))
+        // Sample-level locking with a plain key: no rights system, but Kea has no reader for it.
+        #expect(lock("#EXT-X-KEY:METHOD=SAMPLE-AES,URI=\"https://cdn.example.com/k\"") == .unknown("SAMPLE-AES"))
+        // A list cannot point Kea at a file on this Mac, as a key or as a piece.
+        #expect(lock("#EXT-X-KEY:METHOD=AES-128,URI=\"file:///etc/hosts\"") == .unknown("AES-128"))
+        #expect(HLS.media("#EXTINF:4,\nfile:///etc/hosts\n#EXTINF:4,\nb.ts", base: base).segments.map(\.lastPathComponent) == ["b.ts"])
+        // A plain key offered beside a rights system's: the plain one is used.
+        let both = HLS.media("""
+            #EXT-X-KEY:METHOD=SAMPLE-AES,URI="skd://abc",KEYFORMAT="com.apple.streamingkeydelivery"
+            #EXT-X-KEY:METHOD=AES-128,URI="k"
+            #EXTINF:4,
+            a.ts
+            """, base: base)
+        #expect(both.lock == .key)
+        // One piece under a rights system is enough to stop.
+        let mixed = HLS.media("""
+            #EXT-X-KEY:METHOD=AES-128,URI="k"
+            #EXTINF:4,
+            a.ts
+            #EXT-X-KEY:METHOD=SAMPLE-AES,URI="skd://abc"
+            #EXTINF:4,
+            b.ts
+            """, base: base)
+        #expect(mixed.lock == .rights("FairPlay"))
+    }
+
+    @Test func opensAPieceWithItsKey() throws {
+        // Made with: printf 'Kea opens a locked piece.' | openssl enc -aes-128-cbc -K 000102030405060708090a0b0c0d0e0f -iv 0f0e0d0c0b0a09080706050403020100
+        let key = Data(0...15), startBlock = Data((0...15).reversed())
+        let locked = Data(base64Encoded: "/8vZ89SxoRL766hiN1djDPUL7EQD256MM2V0ProlkJE=")!
+        #expect(String(decoding: try HLS.open(locked, key: key, startBlock: startBlock), as: UTF8.self) == "Kea opens a locked piece.")
+        // The wrong key, a cut piece and a short key are refused, not passed on as noise.
+        #expect(throws: HLS.LockProblem.self) { try HLS.open(locked, key: Data(repeating: 9, count: 16), startBlock: startBlock) }
+        #expect(throws: HLS.LockProblem.self) { try HLS.open(locked.dropLast(3), key: key, startBlock: startBlock) }
+        #expect(throws: HLS.LockProblem.self) { try HLS.open(locked, key: Data(0...7), startBlock: startBlock) }
     }
 }

@@ -528,7 +528,7 @@ struct MailDateCard: View {
                 Text("“\(date.words)” in this mail").font(.system(size: 12)).foregroundStyle(.secondary).lineLimit(1)
             }
             Spacer(minLength: 8)
-            Button("Add to Calendar") { MailCalendar.add(date, from: message) }.buttonStyle(MailLinkStyle())
+            Button("Add to Calendar") { MailCalendar.add(date, from: message) }.buttonStyle(BarButtonStyle(small: true)).fixedSize()
                 .help("Opens it in Calendar, which asks before it adds anything")
         }
         .padding(.horizontal, 14)
@@ -578,7 +578,7 @@ struct MailBriefCard: View {
             HStack(alignment: .firstTextBaseline) {
                 Text(brief.greeting).font(.system(size: 13, weight: .semibold))
                 Spacer(minLength: 8)
-                Button("Done") { mail.closeBrief() }.buttonStyle(MailLinkStyle())
+                Button("Done") { mail.closeBrief() }.buttonStyle(BarButtonStyle(small: true)).fixedSize()
                     .help("Closes the card until tomorrow morning")
             }
             if !brief.counts.isEmpty { Text(brief.counts).font(.system(size: 13)).fixedSize(horizontal: false, vertical: true) }

@@ -300,6 +300,19 @@ func tempDir() -> URL {
         #expect(host.records.isEmpty)
     }
 
+    @Test func addingALookOnTrialTellsTheAppSoItShowsAtOnce() throws {
+        let (host, store) = make()
+        var told = 0
+        var loadedWhenTold = false
+        host.onStateChange = { told += 1; loadedWhenTold = host.record("user.look.ink")?.loaded == true }
+        var look = Look(id: "user.look.ink", name: "Ink")
+        look.colors = .init(ground: "#101014", panel: "#18181E", raised: "#22222A", ink: "#F2F2F5", ink2: "#A0A0AC", accent: "#6EA8FF")
+        try store.install(manifest: PluginManifest(id: "user.look.ink", name: "Ink", kind: "look", look: look), files: [:], origin: .assistant, trial: true)
+        #expect(told > 0, "the app is told, or the look only shows after Keep")
+        #expect(loadedWhenTold, "and it is told once the look is loaded, so it can be picked")
+        #expect(host.registry.looks().contains { $0.1.id == "user.look.ink" })
+    }
+
     @Test func lookWithUnreadableTextIsRefused() {
         let (_, store) = make()
         var look = Look(id: "user.look.faint", name: "Faint")

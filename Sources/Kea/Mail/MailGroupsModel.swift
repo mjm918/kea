@@ -149,7 +149,6 @@ extension MailModel {
             alert.informativeText = "They go to the Trash of their accounts. You can move them back from there."
             alert.addButton(withTitle: "Move to Trash")
             alert.addButton(withTitle: "Cancel")
-            alert.buttons.first?.hasDestructiveAction = true
             guard alert.runModal() == .alertFirstButtonReturn else { return }
         }
         let moved = fileAll(in: place, to: "trash")
@@ -178,7 +177,6 @@ extension MailModel {
             }
             alert.addButton(withTitle: role == "trash" ? "Empty Trash" : "Empty Junk")
             alert.addButton(withTitle: "Cancel")
-            alert.buttons.first?.hasDestructiveAction = true
             guard alert.runModal() == .alertFirstButtonReturn else { return }
         }
         for id in touched {
@@ -205,7 +203,6 @@ extension MailModel {
             : "Its mail leaves this Mac and stays on the server. Drafts that only exist in Kea are deleted."
         alert.addButton(withTitle: "Remove")
         alert.addButton(withTitle: "Cancel")
-        alert.buttons.first?.hasDestructiveAction = true
         guard alert.runModal() == .alertFirstButtonReturn else { return }
         remove(account)
     }

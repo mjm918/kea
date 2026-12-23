@@ -49,7 +49,7 @@ private struct VaultSetupView: View {
             }
             if let problem { Text(problem).font(.callout).foregroundStyle(.red) }
             Button("Create Vault", action: create)
-                .buttonStyle(.borderedProminent).controlSize(.large)
+                .buttonStyle(BarButtonStyle(main: true))
                 .keyboardShortcut(.defaultAction)
                 .disabled(password.isEmpty)
         }
@@ -171,10 +171,10 @@ private struct VaultBrowser: View {
                     Button("New Address") { start(.address) }
                     Button("New Secure Note") { start(.note) }
                 } label: { Image(systemName: "plus") }
-                .menuStyle(.borderlessButton).fixedSize()
+                .menuStyle(.button).buttonStyle(IconButtonStyle(tint: .primary, size: 24, iconSize: 12)).menuIndicator(.hidden).fixedSize()
                 .help("Add an item")
                 Button { vault.lock() } label: { Image(systemName: "lock.fill") }
-                    .buttonStyle(.borderless).help("Lock Now")
+                    .buttonStyle(IconButtonStyle(tint: .primary, size: 24, iconSize: 12)).help("Lock Now")
             }
             .padding(10)
             Divider()
@@ -202,15 +202,17 @@ private struct VaultBrowser: View {
             }
             Divider()
             HStack(spacing: 12) {
-                Button { settingsOpen = true } label: { Label("Vault Settings", systemImage: "gearshape") }
-                    .buttonStyle(.borderless)
+                Button { settingsOpen = true } label: { Label("Vault Settings", systemImage: "gearshape.fill") }
+                    .buttonStyle(BarButtonStyle(small: true))
                     .popover(isPresented: $settingsOpen, arrowEdge: .top) { VaultSettings().frame(width: 380) }
-                Menu("Import") {
+                Menu {
                     Button("From Another Browser…") { BrowserImport.open() }
                     Button("Passwords File (.csv)…") { BrowserImport.choosePasswordsFile() }
                     if PasswordsImport.offered { Button("From Apple Passwords, with Passkeys…") { PasswordsImport.explain() } }
+                } label: {
+                    HStack(spacing: 4) { Text("Import"); Image(systemName: "chevron.down").font(.system(size: 8, weight: .bold)) }
                 }
-                .menuStyle(.borderlessButton).fixedSize()
+                .menuStyle(.button).buttonStyle(BarButtonStyle(small: true)).menuIndicator(.hidden).fixedSize()
                 Spacer()
                 Text("\(vault.items.count == 1 ? "1 item" : "\(vault.items.count) items") · locked with AES-256").font(.caption).foregroundStyle(.secondary)
             }
@@ -339,7 +341,7 @@ private struct VaultDetail: View {
                         Button { var next = item; next.favourite.toggle(); vault.save(next) } label: {
                             Image(systemName: item.favourite ? "star.fill" : "star")
                         }
-                        .buttonStyle(.borderless).help(item.favourite ? "Remove from Favourites" : "Add to Favourites")
+                        .buttonStyle(IconButtonStyle(tint: .primary, size: 24, iconSize: 12)).help(item.favourite ? "Remove from Favourites" : "Add to Favourites")
                         Button("Edit") { editing = true }
                     }
                 }
@@ -365,12 +367,12 @@ private struct VaultDetail: View {
                 }
                 Section {
                     LabeledContent("Changed", value: item.updated.formatted(date: .abbreviated, time: .shortened))
-                    Button("Delete…", role: .destructive) { confirmDelete = true }
+                    Button("Delete…") { confirmDelete = true }
                 }
             }
             .formStyle(.grouped)
             .confirmationDialog("Delete “\(item.name)”?", isPresented: $confirmDelete) {
-                Button("Delete", role: .destructive) { vault.delete(item) }
+                Button("Delete") { vault.delete(item) }.keyboardShortcut(.defaultAction)
                 Button("Cancel", role: .cancel) {}
             } message: { Text("It cannot be brought back.") }
         }
@@ -386,7 +388,7 @@ private struct VaultDetail: View {
                 LabeledContent("User name") {
                     HStack {
                         Text(item.username).textSelection(.enabled)
-                        Button { vault.copy(item.username, "the user name") } label: { Image(systemName: "doc.on.doc") }.buttonStyle(.borderless)
+                        Button { vault.copy(item.username, "the user name") } label: { Image(systemName: "doc.on.doc.fill") }.buttonStyle(IconButtonStyle(tint: .primary, size: 24, iconSize: 12)).help("Copy")
                     }
                 }
             }
@@ -401,7 +403,7 @@ private struct VaultDetail: View {
                         HStack {
                             Text("\(code.prefix(3)) \(code.dropFirst(3))").font(.system(.body, design: .monospaced)).textSelection(.enabled)
                             Text("\(TOTP.remaining(setup, at: context.date)) s").font(.caption).foregroundStyle(.secondary).monospacedDigit()
-                            Button { vault.copy(TOTP.code(setup), "the 2FA code") } label: { Image(systemName: "doc.on.doc") }.buttonStyle(.borderless)
+                            Button { vault.copy(TOTP.code(setup), "the 2FA code") } label: { Image(systemName: "doc.on.doc.fill") }.buttonStyle(IconButtonStyle(tint: .primary, size: 24, iconSize: 12)).help("Copy")
                         }
                     }
                 }
@@ -472,10 +474,10 @@ private struct VaultDetail: View {
                 Text(shown.contains(key) ? value : String(repeating: "•", count: min(max(value.count, 8), 16)))
                     .font(.system(.body, design: .monospaced)).textSelection(.enabled).lineLimit(1)
                 Button { if shown.contains(key) { shown.remove(key) } else { shown.insert(key) } } label: {
-                    Image(systemName: shown.contains(key) ? "eye.slash" : "eye")
+                    Image(systemName: shown.contains(key) ? "eye.slash.fill" : "eye.fill")
                 }
-                .buttonStyle(.borderless).help(shown.contains(key) ? "Hide" : "Show")
-                Button { vault.copy(value, what) } label: { Image(systemName: "doc.on.doc") }.buttonStyle(.borderless).help("Copy")
+                .buttonStyle(IconButtonStyle(tint: .primary, size: 24, iconSize: 12)).help(shown.contains(key) ? "Hide" : "Show")
+                Button { vault.copy(value, what) } label: { Image(systemName: "doc.on.doc.fill") }.buttonStyle(IconButtonStyle(tint: .primary, size: 24, iconSize: 12)).help("Copy")
             }
         }
     }
@@ -512,9 +514,9 @@ private struct VaultEditor: View {
                                 if reveal { TextField("Password", text: passwordBinding) } else { SecureField("Password", text: passwordBinding) }
                             }
                             .labelsHidden().font(.system(.body, design: .monospaced))
-                            Button { reveal.toggle() } label: { Image(systemName: reveal ? "eye.slash" : "eye") }.buttonStyle(.borderless)
+                            Button { reveal.toggle() } label: { Image(systemName: reveal ? "eye.slash.fill" : "eye.fill") }.buttonStyle(IconButtonStyle(tint: .primary, size: 24, iconSize: 12)).help(reveal ? "Hide" : "Show")
                             Button { making = true } label: { Image(systemName: "wand.and.stars") }
-                                .buttonStyle(.borderless).help("Make a strong password")
+                                .buttonStyle(IconButtonStyle(tint: .primary, size: 24, iconSize: 12)).help("Make a strong password")
                                 .popover(isPresented: $making, arrowEdge: .bottom) {
                                     GeneratorView { made in passwordBinding.wrappedValue = made; reveal = true; making = false }.frame(width: 340)
                                 }
@@ -581,9 +583,9 @@ private struct VaultEditor: View {
             Section {
                 HStack {
                     Spacer()
-                    Button("Cancel") { done(nil) }.keyboardShortcut(.cancelAction)
+                    Button("Cancel") { done(nil) }.buttonStyle(BarButtonStyle()).keyboardShortcut(.cancelAction)
                     Button(isNew ? "Add" : "Save") { finish() }
-                        .buttonStyle(.borderedProminent).keyboardShortcut(.defaultAction)
+                        .buttonStyle(BarButtonStyle(main: true)).keyboardShortcut(.defaultAction)
                         .disabled(item.name.trimmingCharacters(in: .whitespaces).isEmpty && sites.isEmpty
                                   && (item.kind != .address || item.street.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty))
                 }
@@ -669,10 +671,10 @@ struct GeneratorView: View {
             .toggleStyle(.checkbox)
             Toggle("Leave out look-alikes (0 O 1 l I)", isOn: $options.avoidAlike).toggleStyle(.checkbox)
             HStack {
-                Button { made = PasswordGenerator.make(options) } label: { Label("New One", systemImage: "arrow.clockwise") }
+                Button { made = PasswordGenerator.make(options) } label: { Label("New One", systemImage: "arrow.clockwise") }.buttonStyle(BarButtonStyle())
                 Spacer()
-                Button("Copy") { Vault.shared.copy(made, "the password") }
-                Button("Use") { use(made) }.buttonStyle(.borderedProminent).keyboardShortcut(.defaultAction)
+                Button("Copy") { Vault.shared.copy(made, "the password") }.buttonStyle(BarButtonStyle())
+                Button("Use") { use(made) }.buttonStyle(BarButtonStyle(main: true)).keyboardShortcut(.defaultAction)
             }
         }
         .padding(16)

@@ -243,7 +243,13 @@ final class Downloads {
             guard let url = item.tracks[name] else { continue }
             let (data, _) = try await session.data(for: DownloadSession.request(url, headers: headers))
             let media = HLS.media(String(decoding: data, as: UTF8.self), base: url)
-            if media.encryption != nil { throw TransferFailure(message: "This video is protected, so Kea cannot save it.") }
+            // A key the site hands to any player is fetched and used, as a player does. A rights system keeps its
+            // key away from the page: Kea does not try to get round that.
+            switch media.lock {
+            case .none, .key: break
+            case .rights(let name): throw TransferFailure(message: "This video is locked with \(name). Only its own player can open it, so Kea cannot save it.")
+            case .unknown(let method): throw TransferFailure(message: "This video is locked in a way Kea cannot open (\(method)).")
+            }
             guard !media.segments.isEmpty else { throw TransferFailure(message: "Kea found no video in that stream.") }
             if name == "video" { item.duration = media.duration }
             tracks.append(.init(name: name, media: media))

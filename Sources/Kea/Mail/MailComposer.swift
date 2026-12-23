@@ -213,7 +213,7 @@ struct MailComposerView: View {
                     HStack(spacing: 8) {
                         Image(systemName: "text.quote").font(.system(size: 11)).foregroundStyle(.secondary)
                         Text("The mail you answer is quoted below your words.").font(.system(size: 12)).foregroundStyle(.secondary)
-                        Button("Leave It Out") { composer.quote = ""; composer.changed() }.buttonStyle(MailLinkStyle())
+                        Button("Leave It Out") { composer.quote = ""; composer.changed() }.buttonStyle(BarButtonStyle(small: true)).fixedSize()
                     }
                 }
                 if !composer.files.isEmpty {
@@ -226,7 +226,7 @@ struct MailComposerView: View {
                                     Text((file.note.isEmpty ? "" : file.note + ", ") + MailFormat.size(file.data.count)).font(.system(size: 12)).foregroundStyle(.secondary).lineLimit(1)
                                 }
                                 .frame(maxWidth: 260, alignment: .leading).fixedSize(horizontal: true, vertical: false)
-                                Button("Remove") { composer.files.removeAll { $0.id == file.id }; composer.changed() }.buttonStyle(MailLinkStyle()).padding(.leading, 6)
+                                Button("Remove") { composer.files.removeAll { $0.id == file.id }; composer.changed() }.buttonStyle(BarButtonStyle(small: true)).fixedSize().padding(.leading, 6)
                             }
                             .padding(.horizontal, 14).frame(height: 50)
                             .mailBox(radius: 10, lift: 1.3)

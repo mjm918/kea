@@ -70,7 +70,7 @@ struct DeskSidebar: View {
         }
         .overlay { PinFlightLayer() }
         .confirmationDialog("Delete the “\(deleting?.name ?? "")” desk?", isPresented: Binding(get: { deleting != nil }, set: { if !$0 { deleting = nil } })) {
-            Button("Delete Desk", role: .destructive) { if let desk = deleting { app.deleteDesk(desk) }; deleting = nil }
+            Button("Delete Desk") { if let desk = deleting { app.deleteDesk(desk) }; deleting = nil }.keyboardShortcut(.defaultAction)
             Button("Cancel", role: .cancel) { deleting = nil }
         } message: {
             Text(deleteNote)

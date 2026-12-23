@@ -20,8 +20,13 @@ struct Chrome: Equatable {
     /// The same gradient, made readable under `accentInk`. Kept for the window's own parts.
     var buttonStops: [Color] = [.accentColor, .accentColor]
     /// Main buttons, switches and pickers: one solid colour and the text on it. On a site, the site's own button.
-    var button: Color = .accentColor
-    var buttonInk: Color = .white
+    var button: Color = Chrome.usualButton.fill
+    var buttonInk: Color = Chrome.usualButton.ink
+    /// The Mac's accent as a main button, for windows that have no look of their own (Passwords, Settings).
+    static let usualButton: (fill: Color, ink: Color) = {
+        let made = (RGB(NSColor.controlAccentColor) ?? RGB(r: 0, g: 0.478, b: 1)).solidButton
+        return (made.fill.color, made.ink.color)
+    }()
     /// The site's own colour is known, so the window's glass takes it on.
     var followsSite = false
 

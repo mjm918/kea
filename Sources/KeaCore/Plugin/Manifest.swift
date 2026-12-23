@@ -83,7 +83,7 @@ public enum PluginPermission: String, CaseIterable, Sendable {
         case .tabs: return "Your list of tabs"
         case .network: return "The internet, only the sites it lists"
         case .storage: return "Its own notes on this Mac"
-        case .agentTool: return "Nothing by itself. It gives agents a new tool."
+        case .agentTool: return "A tool it adds for agents, nothing by itself"
         case .notifications: return "Notifications on your Mac"
         case .ai: return "The model the Assistant uses, which can cost money on your Claude key (the plugin never sees the key)"
         case .plugins: return "The other plugins you added: what they keep, their commands and their tools"

@@ -90,14 +90,25 @@ extension RGB {
     /// A main button's gradient and its text colour, readable at 4.5:1 or better on every part.
     /// White text unless the colour is light (yellow, lime, sky): then near-black. The gradient is
     /// darkened or lightened just enough to reach that.
-    /// A main button in one colour: white text, with the colour deepened until the text reads (3:1, for
-    /// medium-weight labels). Very light colours, like a white or yellow button, take near-black text.
+    /// A main button in one colour: white text, with the colour deepened until the text reads at 4.5:1, the
+    /// least Apple asks for words this small. Very light colours, like a white or yellow button, take near-black text.
     var solidButton: (fill: RGB, ink: RGB) {
         let white = RGB(r: 1, g: 1, b: 1)
         if luminance > 0.55 { return (self, RGB(r: 0.11, g: 0.11, b: 0.12)) }
         var fill = self
-        for _ in 0..<24 where fill.contrast(with: white) < 3 { fill = fill.mixed(with: RGB(r: 0, g: 0, b: 0), 0.05) }
+        for _ in 0..<40 where fill.contrast(with: white) < 4.5 { fill = fill.mixed(with: RGB(r: 0, g: 0, b: 0), 0.04) }
         return (fill, white)
+    }
+
+    /// The colour of a link's words: this colour moved toward white on a dark pane, or toward black on a light
+    /// one, until it stands out there. `pane` is the pane's own colour when the look names one.
+    func linkInk(onDark: Bool, pane: RGB? = nil) -> RGB {
+        let toward = onDark ? RGB(r: 1, g: 1, b: 1) : RGB(r: 0, g: 0, b: 0)
+        var ink = self
+        for _ in 0..<40 where (onDark ? ink.luminance < 0.45 : ink.luminance > 0.13) || (pane.map { ink.contrast(with: $0) < 4.5 } ?? false) {
+            ink = ink.mixed(with: toward, 0.05)
+        }
+        return ink
     }
 
     var buttonColors: (stops: [RGB], ink: RGB) {
@@ -225,27 +236,64 @@ extension View {
     func panelSurface(radius: CGFloat? = nil) -> some View { modifier(PanelSurface(radius: radius)) }
 }
 
-/// A button on a card or bar over the page. The main one takes the accent, the others a soft fill.
+/// Kea's buttons. Everything that acts is one of these: a solid shape with words that read on every look,
+/// never a coloured word on the pane.
+/// - main: the one thing you most likely want, one per place. The accent (on a site, the site's own button).
+/// - the others: a soft fill and the normal text colour.
+/// - danger: a delete that cannot be undone, in Kea's own screens. Solid red, white words.
+/// - small: the size for a button inside a row, a banner or a card.
 struct BarButtonStyle: ButtonStyle {
     var main = false
+    var danger = false
+    var small = false
     @Environment(\.theme) private var theme
     @Environment(\.chrome) private var chrome
     @Environment(\.isEnabled) private var enabled
     @State private var hovering = false
 
+    /// Apple's darker red: white words read on it at 5.4:1 (they do not on the usual system red).
+    static let red = Color(.sRGB, red: 0.843, green: 0, blue: 0.082)
+
     func makeBody(configuration: Configuration) -> some View {
-        let shape = RoundedRectangle(cornerRadius: 7, style: .continuous)
+        let shape = RoundedRectangle(cornerRadius: small ? 6 : 7, style: .continuous)
+        let solid = main || danger
         configuration.label
-            .font(theme.font(weight: .medium))
-            .foregroundStyle(main ? chrome.buttonInk : theme.ink)
-            .padding(.horizontal, 12)
-            .frame(height: 26)
-            .background(main ? AnyShapeStyle(chrome.button) : AnyShapeStyle(theme.ink.opacity(hovering ? 0.16 : 0.1)), in: shape)
-            .shadow(color: .black.opacity(main ? 0.12 : 0), radius: 1, y: 0.5)
-            .brightness(main && hovering ? 0.04 : 0)
+            .font(theme.font(small ? -1 : 0, weight: .medium))
+            .foregroundStyle(danger ? Color.white : (main ? chrome.buttonInk : theme.ink))
+            .padding(.horizontal, small ? 9 : 12)
+            .frame(height: small ? 22 : 26)
+            .background(solid ? AnyShapeStyle(danger ? Self.red : chrome.button) : AnyShapeStyle(theme.ink.opacity(hovering ? 0.18 : 0.12)), in: shape)
+            .shadow(color: .black.opacity(solid ? 0.12 : 0), radius: 1, y: 0.5)
+            .brightness(solid && hovering ? 0.04 : 0)
             .opacity(enabled ? (configuration.isPressed ? 0.75 : 1) : 0.45)
             .contentShape(shape)
             .onHover { hovering = $0 }
+    }
+}
+
+/// A real link: it opens a web page. Always underlined, in the accent moved lighter or darker until it reads
+/// on the pane. Anything that does something else is a button (`BarButtonStyle`).
+struct LinkButtonStyle: ButtonStyle {
+    var size: CGFloat = 13
+    @Environment(\.theme) private var theme
+    @Environment(\.chrome) private var chrome
+    @Environment(\.colorScheme) private var scheme
+    @Environment(\.isEnabled) private var enabled
+
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .font(.system(size: size))
+            .underline()
+            .foregroundStyle(ink.opacity(enabled ? (configuration.isPressed ? 0.6 : 1) : 0.45))
+            .contentShape(Rectangle())
+            .pointerStyle(.link)
+    }
+
+    private var ink: Color {
+        let accent = RGB(NSColor(chrome.accent)) ?? RGB(css: theme.look.colors.accent) ?? RGB(r: 0, g: 0.478, b: 1)
+        // A look that names its text colour says how dark its panes are; else the window's light or dark.
+        let onDark = RGB(css: theme.look.colors.ink).map { $0.luminance > 0.5 } ?? (scheme == .dark)
+        return accent.linkInk(onDark: onDark, pane: RGB(css: theme.look.colors.panel)).color
     }
 }
 
