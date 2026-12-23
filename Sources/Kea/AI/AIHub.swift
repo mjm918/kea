@@ -19,7 +19,7 @@ final class AIHub {
     private(set) var keyed: Set<AIKind> = []
 
     private init() {
-        for kind in AIKind.added where !Keychain.read(Self.keyName(kind)).isEmpty { keyed.insert(kind) }
+        for kind in AIKind.added where !key(kind).isEmpty { keyed.insert(kind) }
     }
 
     /// Talks to model servers only: no cookies, nothing kept, and it never follows a server that points elsewhere,
@@ -33,7 +33,18 @@ final class AIHub {
     }()
 
     private static func keyName(_ kind: AIKind) -> String { "ai-key-" + kind.rawValue }
-    func key(_ kind: AIKind) -> String { kind == .claude ? app.apiKey() : Keychain.read(Self.keyName(kind)) }
+    /// Where Kea keeps which server a key was typed for. Only for the providers whose address the user types.
+    private static func serverName(_ kind: AIKind) -> String { "ai-key-server-" + kind.rawValue }
+
+    /// The key for a provider. A key typed for a local or custom server goes with that server only: when the
+    /// saved address names another server, or it is not known which server the key was typed for, no key is given out.
+    func key(_ kind: AIKind) -> String {
+        if kind == .claude { return app.apiKey() }
+        let secret = Keychain.read(Self.keyName(kind))
+        guard kind.asksAddress, !secret.isEmpty else { return secret }
+        guard let base = provider(kind)?.base, AIAddress.sameServer(Keychain.read(Self.serverName(kind)), base) else { return "" }
+        return secret
+    }
 
     func provider(_ kind: AIKind) -> AISavedProvider? { app.settings.aiProviders.first { $0.kind == kind } }
 
@@ -173,11 +184,20 @@ final class AIHub {
             problems[kind] = problem
             return false
         }
-        let secret = key?.trimmingCharacters(in: .whitespacesAndNewlines) ?? self.key(kind)
-        // A saved key belongs to the server it was typed for. A new address does not get it: it has to be typed again.
-        if key == nil, kind.asksAddress, !secret.isEmpty, let before = provider(kind)?.base, !before.isEmpty, !AIAddress.sameServer(before, base) {
-            problems[kind] = "This is a new address. Type the key for it again: Kea does not send the key you saved for the old address to a new one."
-            return false
+        let secret: String
+        if let key {
+            secret = key.trimmingCharacters(in: .whitespacesAndNewlines)
+        } else if kind.asksAddress {
+            // A saved key belongs to the server it was typed for, and Kea keeps that server's address with the key.
+            // Any other address does not get the key: it has to be typed again. Not knowing the server counts as another one.
+            let saved = Keychain.read(Self.keyName(kind))
+            if !saved.isEmpty, !AIAddress.sameServer(Keychain.read(Self.serverName(kind)), base) {
+                problems[kind] = "Type the key for this address again. Kea sends a saved key only to the server it was typed for."
+                return false
+            }
+            secret = saved
+        } else {
+            secret = self.key(kind)
         }
         busy.insert(kind)
         defer { busy.remove(kind) }
@@ -185,6 +205,7 @@ final class AIHub {
             let list = try await Self.models(base: base, key: secret)
             if key != nil {
                 Keychain.write(Self.keyName(kind), secret)
+                if kind.asksAddress { Keychain.write(Self.serverName(kind), secret.isEmpty ? "" : base) }
                 if secret.isEmpty { keyed.remove(kind) } else { keyed.insert(kind) }
             }
             var saved = provider(kind) ?? AISavedProvider(kind: kind)
@@ -223,6 +244,7 @@ final class AIHub {
 
     func remove(_ kind: AIKind) {
         Keychain.write(Self.keyName(kind), "")
+        Keychain.write(Self.serverName(kind), "")
         keyed.remove(kind)
         problems[kind] = nil
         app.settings.aiProviders.removeAll { $0.kind == kind }
