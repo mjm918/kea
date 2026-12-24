@@ -60,9 +60,10 @@ public enum MailRuleReader {
     /// Reads the answer to the first question. Nil when it is no answer at all. An empty rule: the model found
     /// no mail named. A sender or a word must be in what the person wrote, or it is dropped.
     public static func which(fromModel answer: String?, said: String) -> MailGroupRule? {
-        guard let answer, let start = answer.firstIndex(of: "{"), let end = answer.lastIndex(of: "}"), start < end,
+        guard let answer, answer.utf8.count <= longest, let start = answer.firstIndex(of: "{"), let end = answer.lastIndex(of: "}"), start < end,
               (try? JSONSerialization.jsonObject(with: Data(answer[start...end].utf8))) is [String: Any] else { return nil }
-        guard let parsed = MailGroupReader.parse(String(answer[start...end])) else { return MailGroupRule() }
+        guard var parsed = MailGroupReader.parse(String(answer[start...end])) else { return MailGroupRule() }
+        parsed.any = Array(parsed.any.prefix(12))
         var when = MailGroupReader.grounded(parsed, in: said)
         // A rule runs with no model: a question to ask about each mail is not something it can hold.
         when.judge = ""
@@ -108,6 +109,9 @@ public enum MailRuleReader {
         """
     }
 
+    /// An answer about one typed rule is a few hundred letters. A longer one is no answer: it is not taken apart.
+    static let longest = 20_000
+
     private static func plainWords(_ text: String) -> [String] {
         text.lowercased().replacingOccurrences(of: "’", with: "'").split(whereSeparator: { !($0.isLetter || $0.isNumber || $0 == "'") }).map(String.init)
     }
@@ -120,7 +124,7 @@ public enum MailRuleReader {
     /// - Returns: what to do, in Kea's order, the group's name as the rule wrote it, and the words the model
     ///   copied as the ones that say what to do.
     public static func acts(fromModel answer: String?, said: String, groups: [(kind: String, title: String)] = []) -> (acts: [String], group: String, copied: [String])? {
-        guard let answer, let start = answer.firstIndex(of: "{"), let end = answer.lastIndex(of: "}"), start < end,
+        guard let answer, answer.utf8.count <= longest, let start = answer.firstIndex(of: "{"), let end = answer.lastIndex(of: "}"), start < end,
               let object = try? JSONSerialization.jsonObject(with: Data(answer[start...end].utf8)) as? [String: Any] else { return nil }
         let typed = plainWords(said)
         // The words that stand by themselves: "promo" in "promo@shop.example" is part of an address, and names no group.

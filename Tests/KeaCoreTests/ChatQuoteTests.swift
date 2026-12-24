@@ -157,6 +157,21 @@ import Testing
         #expect(lastUserText(transport.requests[0]).contains("Book a table for two"))
     }
 
+    @Test func aMessagePausedWhileItWasReadDoesNotLeaveTheTalkBusy() async throws {
+        let run = makeRun(FakeTransport([]), Recorder())
+        let begun = try #require(run.begin("What did Priya say?", activity: "Reading what you asked"))
+        #expect(!run.isHeld(begun))
+        run.pause("You took over the page")
+        #expect(run.isHeld(begun))
+        #expect(!run.isWaiting(begun), "nobody takes a paused turn up")
+        // Whoever read the message ends the turn, so the talk is not busy for ever after the pause.
+        run.stop()
+        #expect(run.state == .stopped)
+        #expect(!run.isHeld(begun))
+        run.resume()
+        #expect(run.state == .stopped)
+    }
+
     @Test func aMessageStoppedWhileItWasReadIsNotAnswered() async throws {
         let transport = FakeTransport([textReply("never asked for")])
         let run = makeRun(transport, Recorder())

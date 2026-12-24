@@ -73,7 +73,8 @@ public enum MailAsk {
     /// - Parameter isName: says if this mailbox knows a word as somebody's name. A small model now and then
     ///   leaves a name out ("has noor answered?"): a word of the question the mailbox knows as a name is who, too.
     public static func plan(fromModel answer: String, question: String, calendar: Calendar = .current, isName: ((String) -> Bool)? = nil) -> MailAskPlan? {
-        guard let open = answer.firstIndex(of: "{"), let close = answer.lastIndex(of: "}"), open < close,
+        // An answer about one question is a few hundred letters. A longer one is no answer: it is not taken apart.
+        guard answer.utf8.count <= 20_000, let open = answer.firstIndex(of: "{"), let close = answer.lastIndex(of: "}"), open < close,
               let object = try? JSONSerialization.jsonObject(with: Data(answer[open...close].utf8)) as? [String: Any] else { return nil }
         // The question's words as they stand, to look a copy up in, and each of them once.
         let standing = words(of: question, once: false)
@@ -87,7 +88,7 @@ public enum MailAsk {
         func strings(_ key: String) -> [String] {
             let value = object[key]
             let list = (value as? [Any])?.compactMap { $0 as? String } ?? (value as? String).map { [$0] } ?? []
-            return list.map { words(of: $0, once: false).joined(separator: " ") }.filter { $0.count >= 2 && $0.count <= 60 }
+            return list.prefix(12).map { words(of: String($0.prefix(200)), once: false).joined(separator: " ") }.filter { $0.count >= 2 && $0.count <= 60 }
         }
         func day(_ key: String) -> Date? {
             guard let text = object[key] as? String else { return nil }

@@ -123,7 +123,7 @@ public enum MailWishReader {
     /// What the reply should say must be words the person typed. If the model wrote words of its own, the whole
     /// message stands in: better too many of the person's words than the model's.
     public static func read(fromModel answer: String?, typed: String, scene: Scene) -> MailWishRead? {
-        guard let answer, let start = answer.firstIndex(of: "{"), let end = answer.lastIndex(of: "}"), start < end,
+        guard let answer, answer.utf8.count <= 20_000, let start = answer.firstIndex(of: "{"), let end = answer.lastIndex(of: "}"), start < end,
               let object = try? JSONSerialization.jsonObject(with: Data(answer[start...end].utf8)) as? [String: Any],
               let name = (object["want"] as? String)?.lowercased().trimmingCharacters(in: .whitespacesAndNewlines),
               let wish = MailWish(rawValue: name.replacingOccurrences(of: " ", with: "_")), scene.wishes.contains(wish) else { return nil }

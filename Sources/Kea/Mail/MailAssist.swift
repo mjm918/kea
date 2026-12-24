@@ -28,6 +28,11 @@ enum MailAssist {
         return .lists
     }
 
+    /// Which conversation and which mail being written are on screen. A message is about these as they were when it was typed.
+    private static var place: String {
+        (mail.openID ?? "-") + "|" + (mail.composer.map { String(ObjectIdentifier($0).hashValue) } ?? "-")
+    }
+
     // MARK: What the panel shows
 
     private static let sumUp = "Sum up this conversation"
@@ -204,14 +209,16 @@ enum MailAssist {
     ///
     /// Kea's own buttons say what they want by themselves. Any other message is read by a model on this Mac first.
     /// The message shows in the talk at once, and whoever answers takes the turn up from there.
-    /// - Parameter hasKey: another model is set up that can do jobs on the web. A message that is not about mail
-    ///   goes on to it, through `elsewhere`. With no such model, and while a mail is being written, every message
-    ///   is one for Mail.
-    /// - Parameter elsewhere: sends the message on. It is handed the turn that was started for it, if one was.
+    /// - Parameter hasKey: another model is set up that can do jobs on the web. A message goes on to it, through
+    ///   `elsewhere`, only after a model on this Mac read it as not about mail. That other model may be outside
+    ///   this Mac and can look into mail with its tools, so a message nobody here could read never goes to it.
+    ///   With no such model, and while a mail is being written, every message is one for Mail.
+    /// - Parameter elsewhere: sends the message on. It is handed the turn that was started for it.
     static func send(_ text: String, quote: AgentRun.Quote? = nil, run: AgentRun, hasKey: Bool = false,
                      elsewhere: @escaping @MainActor (_ begun: Int?) -> Void = { _ in }) {
         let asked = text.trimmingCharacters(in: .whitespacesAndNewlines)
         let scene = scene
+        let typedAt = place
         var mayLeave = hasKey
         if case .writing = scene { mayLeave = false }
         // Known without reading: a question about words highlighted in this talk that has nowhere else to go, and
@@ -226,25 +233,31 @@ enum MailAssist {
         }
         // A model on this Mac reads what the message wants.
         guard let reader = wishReader(asked) else {
-            // Nobody here can read it. The model that does jobs can look into mail too, where an account allows it.
-            if mayLeave {
-                elsewhere(nil)
-            } else {
-                start(text, quote: quote, run: run) { plan(for: asked, scene: scene, wish: MailWishRead(kind(scene).usual), quote: quote) }
-            }
+            // Nobody here can read it, so it may well be about mail: it stays with Mail's helper, which sends mail
+            // text out only for the accounts that allow it. It is not handed to the model that does jobs.
+            start(text, quote: quote, run: run) { plan(for: asked, scene: scene, wish: MailWishRead(kind(scene).usual), quote: quote) }
             return
         }
         guard let begun = run.begin(text, quote: quote, activity: "Reading what you asked") else { return }
         Task { @MainActor [weak run] in
             let read = await wish(asked, scene: kind(scene), reader: reader)
+            guard let run else { return }
+            // Paused while the message was read: nobody would take the turn up after the pause, so it ends here.
+            if run.isHeld(begun) { run.stop() }
             // Stopped, or the talk was cleared, while the message was read.
-            guard let run, run.isWaiting(begun) else { return }
+            guard run.isWaiting(begun) else { return }
             if mayLeave, read?.wish == .other {
                 elsewhere(begun)
                 return
             }
             // Not about mail, and no one else to hand it to: Mail's helper does what it can with it.
             let wish = read.flatMap { $0.wish == .other ? nil : $0 } ?? MailWishRead(kind(scene).usual)
+            // The message was about the mail on screen, and another one is on screen now: nothing is done to it.
+            let aboutScreen = quote != nil || (wish.wish != .catchUp && wish.wish != .allMail)
+            if aboutScreen, typedAt != place {
+                start(text, quote: quote, run: run, taking: begun) { fixed("You moved to another mail while Kea read your message, so nothing was done. Send it again here.") }
+                return
+            }
             start(text, quote: quote, run: run, taking: begun) { plan(for: asked, scene: scene, wish: wish, quote: quote) }
         }
     }

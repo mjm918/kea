@@ -65,9 +65,10 @@ extension MailModel {
 
     /// A model reads what was typed into a rule: which mail, and what to do with it. Kea keeps no lists of
     /// words for this. The rule is read once, here. After that it runs on new mail with no model.
-    func readRule(_ said: String) async -> MailRuleRead {
+    /// - Parameter onThisMac: the words may only be read by a model on this Mac: they were not sent off by a click.
+    func readRule(_ said: String, onThisMac: Bool = false) async -> MailRuleRead {
         let typed = said.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !typed.isEmpty, let pick = Self.ruleReader() else { return .noModel }
+        guard !typed.isEmpty, let pick = Self.ruleReader(), !(onThisMac && pick.outside) else { return .noModel }
         // Two short questions: a small model answers one thing well and two things badly.
         guard let which = MailRuleReader.which(fromModel: await Self.askAboutRule(pick, typed, doing: false), said: typed),
               let doing = MailRuleReader.acts(fromModel: await Self.askAboutRule(pick, typed, doing: true), said: typed, groups: Self.ruleGroups) else { return .noAnswer }
@@ -130,6 +131,8 @@ struct MailRulesSettings: View {
     @State private var said = ""
     /// What the model read, and the words it read it from.
     @State private var read: (from: String, result: MailRuleRead)?
+    /// When that reading came on screen. Return adds a rule only after it could be seen.
+    @State private var readAt = Date.distantPast
     @State private var busy = false
     @State private var task: Task<Void, Never>?
 
@@ -160,7 +163,10 @@ struct MailRulesSettings: View {
                     .labelsHidden()
                     .textFieldStyle(.roundedBorder)
                     .lineLimit(1...3)
-                    .onSubmit { if ready != nil { add() } else { readNow() } }
+                    .onSubmit {
+                        // A reading that came on screen this very moment was not seen yet: Return does not add it.
+                        if ready == nil { readNow() } else if Date().timeIntervalSince(readAt) >= 1.5 { add() }
+                    }
                 HStack(alignment: .firstTextBaseline) {
                     Text(reading).font(.system(size: 12)).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
                     Spacer(minLength: 12)
@@ -206,7 +212,7 @@ struct MailRulesSettings: View {
         task = Task {
             try? await Task.sleep(for: .milliseconds(900))
             guard !Task.isCancelled, words == typed else { return }
-            await readIt(words)
+            await readIt(words, onThisMac: true)
         }
     }
 
@@ -218,12 +224,15 @@ struct MailRulesSettings: View {
         task = Task { await readIt(words) }
     }
 
-    private func readIt(_ words: String) async {
+    private func readIt(_ words: String, onThisMac: Bool = false) async {
         busy = true
-        let result = await mail.readRule(words)
+        let result = await mail.readRule(words, onThisMac: onThisMac)
         guard !Task.isCancelled, words == typed else { return }
         busy = false
+        // The model on this Mac went away while the words were typed: they wait for Read It.
+        if onThisMac, result == .noModel { return }
         read = (words, result)
+        readAt = Date()
     }
 
     private func add() {

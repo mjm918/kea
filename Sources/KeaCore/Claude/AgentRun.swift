@@ -194,6 +194,12 @@ public final class AgentRun {
     /// True while the turn `begin` started still waits for its answer: it was not stopped and the talk was not cleared.
     public func isWaiting(_ begun: Int) -> Bool { begun == turn && state == .running }
 
+    /// True when the turn `begin` started was paused before anyone took it up.
+    public func isHeld(_ begun: Int) -> Bool {
+        if begun == turn, case .paused = state { return true }
+        return false
+    }
+
     /// `hidden` goes to the model after the text but is not shown in the talk: a transcript, the
     /// words inside a circle. `quote` is shown over the message and goes to the model before it.
     /// - Parameter begun: the turn `begin` started for this message, when it was shown before it was known who answers.

@@ -113,6 +113,17 @@ final class MailExtrasTests: XCTestCase {
         XCTAssertTrue(MailRuleReader.doInstructions(groups: groups).contains("receipt (shown as Receipts)"))
     }
 
+    func testAHugeAnswerIsNoAnswer() {
+        // A server that answers with megabytes is not taken apart: the main thread would stand still over it.
+        let clauses = (0..<40_000).map { #"{"from":["a\#($0)"],"words":[],"subject":[]}"# }.joined(separator: ",")
+        XCTAssertNil(MailRuleReader.which(fromModel: #"{"any":["# + clauses + "]}", said: "mail from a1: flag it"))
+        XCTAssertNil(MailRuleReader.acts(fromModel: #"{"said":""# + String(repeating: "flag it ", count: 5_000) + #"","flag":true}"#, said: "flag it"))
+        // Many entries in a short answer: only the first few are looked at.
+        let some = (0..<200).map { #"{"from":["a\#($0)"]}"# }.joined(separator: ",")
+        let said = (0..<200).map { "a\($0)" }.joined(separator: " ")
+        XCTAssertEqual(MailRuleReader.which(fromModel: #"{"any":["# + some + "]}", said: "mail from " + said)?.any.count, 12)
+    }
+
     func testAGroupsNameThatSaysWhichMailIsNotWhereItGoes() throws {
         // The model copied the whole rule as "what to do", and took "newsletters" as a word of the mail: the mail is not also moved.
         let said = "archive newsletters from tidepool and mark them read"
