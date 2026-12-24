@@ -102,7 +102,6 @@ final class MailPlugin: NativePlugin {
         }
         // A yes is kept for who Kea knows is asking, not for the name they give. And a yes given while the mail stayed
         // on this Mac is no yes to sending it out.
-        let who = caller.displayName
         let key = caller.identity + (staysHere(caller) ? "|here" : "|outside")
         let now = Date()
         allowed = allowed.filter { now.timeIntervalSince($0.value) < 15 * 60 }
@@ -112,7 +111,7 @@ final class MailPlugin: NativePlugin {
             let names = open.map(\.name).joined(separator: ", ")
             reason = "It can read the mail of \(names) and write drafts for the next 15 minutes. Mail of your other accounts stays on this Mac. It cannot send, delete or move mail."
         }
-        let ok = await AppModel.shared.agents.ask(who: who, title: what, reason: reason, allowLabel: "Allow for 15 Minutes")
+        let ok = await AppModel.shared.agents.ask(caller, title: what, reason: reason, allowLabel: "Allow for 15 Minutes")
         guard ok else { return .error("The user said no to reading mail. Do not ask again unless they bring it up.") }
         allowed[key] = Date()
         return nil
@@ -197,7 +196,7 @@ final class MailPlugin: NativePlugin {
             let from = mail.accounts.first { $0.deskID == AppModel.shared.browser.desk.id }?.id ?? mail.accounts[0].id
             composer = MailComposer(account: from, to: people, subject: String((input["subject"]?.stringValue ?? "").prefix(300)), text: body)
         }
-        composer.title = "Draft by \(caller.displayName)"
+        composer.title = "Draft by \(caller.asker)"
         // An agent or a plugin wrote this text, and it may have read mail of any account to do so. Whose mail is in
         // it cannot be known, so Write for Me lets Claude read it only when every account allows Claude.
         composer.quoteAccount = "?"

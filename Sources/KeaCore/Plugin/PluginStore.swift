@@ -163,11 +163,11 @@ public final class PluginStore {
         return fm.contentsEqual(atPath: then.path, andPath: pluginsDir.appendingPathComponent(id).path)
     }
 
-    /// Who did something, for the history: "By you", "By the Assistant", "By Claude Code".
+    /// Who did something, for the history: "By you", "By the Assistant", "By the agent “Claude Code”".
     static func doer(_ origin: PluginOrigin) -> String {
         switch origin {
         case .assistant: return "By the Assistant"
-        case .agent(let name): return "By \(name)"
+        case .agent(let name): return "By the agent “\(name)”"
         default: return "By you"
         }
     }

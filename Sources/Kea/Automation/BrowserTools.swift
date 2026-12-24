@@ -61,7 +61,7 @@ enum BrowserTools {
             return (facts, .error("\(reason) The user has been asked to do this part. Stop and wait for them."))
         case .needsUser(let reason):
             let label = facts.name.isEmpty ? (facts.formSubmitName.isEmpty ? "this" : facts.formSubmitName) : facts.name
-            let ok = await app.agents.ask(who: caller.displayName, title: "\(verb) “\(String(label.prefix(60)))” on \(tab.displayHost)", reason: reason)
+            let ok = await app.agents.ask(caller, title: "\(verb) “\(String(label.prefix(60)))” on \(tab.displayHost)", reason: reason)
             return (facts, ok ? nil : .error("The user said no to this step. Do not try it again. Tell the user what you were about to do and ask how to go on."))
         }
     }
@@ -432,7 +432,7 @@ enum MakerTools {
         var reason = "Can use: " + (reads.isEmpty ? "nothing outside itself" : reads.joined(separator: "; ")) + "."
         if !manifest.hosts.isEmpty { reason += " Sends to: " + manifest.hosts.joined(separator: ", ") + "." }
         reason += " You can undo it right after."
-        guard await app.agents.ask(who: caller.displayName, title: "Add the plugin “\(manifest.name)”", reason: reason, allowLabel: "Try It") else {
+        guard await app.agents.ask(caller, title: "Add the plugin “\(manifest.name)”", reason: reason, allowLabel: "Try It") else {
             return .error("The user said no to adding this plugin.")
         }
         // That card named the plugin's page rights, so the user's yes covers running inside pages.
@@ -475,7 +475,7 @@ enum MakerTools {
         }
         let kind = record.manifest.kind == "look" ? "look" : "plugin"
         // Deleting is the user's call: they see which one, and how to get it back.
-        guard await app.agents.ask(who: caller.displayName, title: "Delete the \(kind) “\(name)”",
+        guard await app.agents.ask(caller, title: "Delete the \(kind) “\(name)”",
                                    reason: app.store.canBringBack(id)
                                        ? "It goes away from Kea, with its page and its icon. You can bring it back under History in Settings › Plugins."
                                        : "It is still on trial, so it goes away for good, with its page and its icon.",

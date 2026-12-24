@@ -26,6 +26,8 @@ final class AgentGate {
     private(set) var approval: Approval?
     /// Who has been acting lately. The take-over bar shows while this is set.
     private(set) var session: String?
+    /// True while the one acting is Kea's own Assistant. Never read from the name: a program can give any name.
+    private(set) var sessionIsAssistant = false
     private(set) var activity = ""
     /// The user has the page. Agents wait.
     private(set) var takenOver = false
@@ -71,7 +73,8 @@ final class AgentGate {
             if self.takenOver {
                 return .error("The user has taken over the page. Stop here and wait: do not act until the user hands the page back.")
             }
-            self.session = caller.displayName
+            self.session = caller.asker
+            self.sessionIsAssistant = caller == .assistant
             if case .agent(let name, _) = caller {
                 AppModel.shared.noteAgent(name)
                 self.workDeskID = AppModel.shared.fixedDesk(forAgent: name)?.id
@@ -149,7 +152,7 @@ final class AgentGate {
 
     /// The task that is paused, in the user's own words: their last message to the Assistant.
     var pausedTask: String? {
-        guard session == "Assistant" || session == "The Assistant", let run = assistant else { return nil }
+        guard session != nil, sessionIsAssistant, let run = assistant else { return nil }
         for entry in run.entries.reversed() { if case .user(_, let text) = entry { return text } }
         return nil
     }
@@ -209,7 +212,13 @@ final class AgentGate {
 
     // MARK: Approvals
 
+    /// Asks the user for a caller of a tool. Who asks is said in Kea's words for the caller, not in the caller's own.
+    func ask(_ caller: ToolCaller, title: String, reason: String, allowLabel: String = "Allow Once") async -> Bool {
+        await ask(who: caller.asker, title: title, reason: reason, allowLabel: allowLabel)
+    }
+
     /// Shows a card and waits for the user's click. Nothing an agent or a page does can answer it.
+    /// `who` is Kea's own wording. For the caller of a tool use `ask(_:title:reason:allowLabel:)`.
     func ask(who: String, title: String, reason: String, allowLabel: String = "Allow Once") async -> Bool {
         await choose(Approval(who: who, title: title, reason: reason, allowLabel: allowLabel)) != .deny
     }
@@ -239,13 +248,14 @@ final class AgentGate {
     func authorize(agent name: String, evenIfOff: Bool = false) async -> Bool {
         let app = AppModel.shared
         guard app.settings.askBeforeAgentConnects || evenIfOff, !app.settings.alwaysAllowedAgents.contains(name) else { return true }
-        let choice = await choose(Approval(who: name, title: "\(name) wants to use Kea",
+        let who = ToolCaller.outside(name)
+        let choice = await choose(Approval(who: who, title: "“\(name)” wants to use Kea",
                                            reason: "It will be able to read pages and click and type in this window. Risky steps will still ask you first.",
                                            allowLabel: "Allow", canRemember: true))
         if choice == .always {
             app.settings.alwaysAllowedAgents.append(name)
             app.save()
-            app.toast("Kea won’t ask again when \(name) connects. Change it in Settings › Agents.")
+            app.toast("Kea won’t ask again when “\(name)” connects. Change it in Settings › Agents.")
         }
         return choice != .deny
     }

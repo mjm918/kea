@@ -4,16 +4,24 @@ import Foundation
 public enum ToolCaller: Equatable, Sendable {
     /// The built-in Assistant.
     case assistant
-    /// An agent connected from outside over MCP, or a plugin. The name is its own word for itself, shown to the
-    /// user. `id` is Kea's word for it, which it has no say in: one connection, or one plugin.
-    case agent(String, id: String)
+    /// An agent connected from outside over MCP, or a plugin. The name is its own word for itself. Where it comes
+    /// from is Kea's word, which it has no say in.
+    case agent(String, Origin)
 
-    /// An agent on one connection. A new connection is a new caller, whatever name it gives.
-    public static func connection(_ name: String, _ id: UUID) -> ToolCaller { .agent(name, id: "connection:" + id.uuidString) }
+    public enum Origin: Hashable, Sendable {
+        /// A program outside Kea, on one connection. A new connection is a new caller, whatever name it gives.
+        case connection(UUID)
+        /// A plugin the user added, by its id.
+        case plugin(String)
+    }
+
+    /// An agent from outside, on one connection.
+    public static func connection(_ name: String, _ id: UUID) -> ToolCaller { .agent(name, .connection(id)) }
 
     /// A plugin that calls a tool.
-    public static func plugin(_ name: String, id: String) -> ToolCaller { .agent("The plugin \(name)", id: "plugin:" + id) }
+    public static func plugin(_ name: String, id: String) -> ToolCaller { .agent("The plugin \(name)", .plugin(id)) }
 
+    /// The caller's own name for itself. A list of agents shows it. A question to the user does not: see `asker`.
     public var displayName: String {
         switch self {
         case .assistant: return "The Assistant"
@@ -21,12 +29,27 @@ public enum ToolCaller: Equatable, Sendable {
         }
     }
 
+    /// Who asks, for a question to the user and for every line that says who is acting. What kind of caller it is
+    /// comes first, in Kea's own words. The name a program from outside gives only ever follows that, in quotes. So
+    /// no name, however it is spelled, makes a question read as if the Assistant or a plugin were asking.
+    public var asker: String {
+        switch self {
+        case .assistant: return "The Assistant"
+        case .agent(let name, .plugin): return name
+        case .agent(let name, .connection): return ToolCaller.outside(name)
+        }
+    }
+
+    /// How an agent from outside is named to the user.
+    public static func outside(_ name: String) -> String { "The outside agent “\(name)”" }
+
     /// Who this is, in a way the caller cannot choose. A yes from the user is kept under this and never under the
     /// name: any program can give any name.
     public var identity: String {
         switch self {
         case .assistant: return "assistant"
-        case .agent(_, let id): return id
+        case .agent(_, .connection(let id)): return "connection:" + id.uuidString
+        case .agent(_, .plugin(let id)): return "plugin:" + id
         }
     }
 }

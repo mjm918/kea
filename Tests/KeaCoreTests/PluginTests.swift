@@ -272,7 +272,7 @@ func tempDir() -> URL {
         // Unchanged since the newest point: no second point is needed.
         store.remove("user.word-count", by: .agent("Claude Code"))
         #expect(store.history.suffix(2).map(\.title) == ["Went back to: Word Count, before it was removed", "Word Count removed"])
-        #expect(store.history.last?.by == "By Claude Code")
+        #expect(store.history.last?.by == "By the agent “Claude Code”")
     }
 
     @Test func aPluginOnTrialCannotBeBroughtBack() throws {

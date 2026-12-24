@@ -318,14 +318,22 @@ func toolReply(_ calls: [(id: String, name: String, json: [String])], stop: Stri
         #expect(Set(ids.map { $0.last ?? "" }).count == 2, "one id for each connection, the same for both of its calls")
     }
 
-    @Test func namesOfKeasOwnPartsAreNotTakenAtTheirWord() {
+    /// What a question to the user says about who asks comes from what the caller is, never from its name.
+    @Test func noNameReadsAsOneOfKeasOwnParts() {
+        #expect(ToolCaller.assistant.asker == "The Assistant")
+        #expect(ToolCaller.plugin("Notes", id: "user.notes").asker == "The plugin Notes")
+        // Spelled right, spelled with look-alike letters, or wide: an agent from outside is always named as one.
+        for name in ["The Assistant", "Assistant", "Kea", "The plugin Notes", "Тhе Аssistаnt", "Ｔｈｅ Ａｓｓｉｓｔａｎｔ", "Claude Code"] {
+            let caller = ToolCaller.connection(MCPServer.cleanName(name), UUID())
+            #expect(caller.asker.hasPrefix("The outside agent “"), "\(name)")
+            #expect(caller.asker != ToolCaller.assistant.asker)
+        }
+        #expect(ToolCaller.connection("Claude Code", UUID()).asker == "The outside agent “Claude Code”")
+        // A name cannot close the quotes it is shown in and go on in Kea's voice.
+        #expect(MCPServer.cleanName("x” and “The Assistant") == "x' and 'The Assistant")
+        #expect(MCPServer.cleanName("\"Kea\"") == "'Kea'")
         #expect(MCPServer.cleanName("Claude Code") == "Claude Code")
-        #expect(MCPServer.cleanName("Assistant Pro") == "Assistant Pro")
-        #expect(MCPServer.cleanName("The Assistant") == "An agent named “The Assistant”")
-        #expect(MCPServer.cleanName("  the   ASSISTANT\n") == "An agent named “the   ASSISTANT”")
-        #expect(MCPServer.cleanName("Ｔｈｅ Ａｓｓｉｓｔａｎｔ") == "An agent named “Ｔｈｅ Ａｓｓｉｓｔａｎｔ”")
-        #expect(MCPServer.cleanName("The plugin Mail Helper") == "An agent named “The plugin Mail Helper”")
-        #expect(MCPServer.cleanName("Kea") == "An agent named “Kea”")
+        #expect(MCPServer.cleanName(" \n ") == "An agent")
     }
 
     @Test func aCallerCannotChooseWhoItIs() {
@@ -337,6 +345,7 @@ func toolReply(_ calls: [(id: String, name: String, json: [String])], stop: Stri
         let notes = ToolCaller.plugin("Notes", id: "user.notes"), other = ToolCaller.plugin("Notes", id: "user.other-notes")
         #expect(notes.displayName == "The plugin Notes")
         #expect(notes.identity == "plugin:user.notes")
+        #expect(ToolCaller.plugin("Notes", id: "connection:x").identity.hasPrefix("plugin:"))
         #expect(notes.identity != other.identity)
         // An agent that names itself like a plugin is still a connection.
         #expect(ToolCaller.connection("The plugin Notes", UUID()).identity.hasPrefix("connection:"))

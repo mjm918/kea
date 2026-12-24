@@ -173,19 +173,9 @@ public final class MCPServer {
     static func cleanName(_ name: String) -> String {
         let cleaned = name.unicodeScalars.filter { !CharacterSet.controlCharacters.contains($0) && !CharacterSet.newlines.contains($0) }
         let text = String(String.UnicodeScalarView(cleaned)).trimmingCharacters(in: .whitespaces)
-        guard !text.isEmpty else { return "An agent" }
-        let short = String(text.prefix(40))
-        return isOwnName(short) ? "An agent named “\(short)”" : short
-    }
-
-    /// True for a name Kea uses for one of its own parts: "The Assistant", "The plugin …". An agent from outside
-    /// that gives such a name is shown as an agent that calls itself that, so a question to the user never reads
-    /// as if Kea's own Assistant or one of their plugins were asking.
-    static func isOwnName(_ name: String) -> Bool {
-        let plain = name.folding(options: [.caseInsensitive, .diacriticInsensitive, .widthInsensitive], locale: nil)
-            .split(whereSeparator: { !$0.isLetter && !$0.isNumber }).joined(separator: " ")
-        return plain == "assistant" || plain == "the assistant" || plain == "kea" || plain == "kea assistant"
-            || plain == "plugin" || plain.hasPrefix("the plugin") || plain.hasPrefix("plugin ")
+        // A name is shown in quotes, after Kea's own word for what the caller is. Its own quote marks are taken out.
+        let plain = String(text.map { "\"“”„‟«»".contains($0) ? "'" : $0 }).trimmingCharacters(in: .whitespaces)
+        return plain.isEmpty ? "An agent" : String(plain.prefix(40))
     }
 
     static func result(_ id: JSONValue, _ result: JSONValue) -> JSONValue {

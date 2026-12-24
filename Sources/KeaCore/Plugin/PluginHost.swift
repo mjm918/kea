@@ -19,7 +19,7 @@ public enum PluginOrigin: Codable, Equatable, Sendable {
         switch self {
         case .builtin: return "Built in"
         case .assistant: return "Made with the Assistant"
-        case .agent(let name): return "Made by \(name)"
+        case .agent(let name): return "Made by the agent “\(name)”"
         case .shared: return "Shared with you"
         case .user: return "Added by you"
         }

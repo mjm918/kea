@@ -148,7 +148,7 @@ struct YourTurnCard: View {
                 .background(theme.ink.opacity(0.06), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
             VStack(alignment: .leading, spacing: 5) {
                 Text("Your turn").font(theme.font(1, weight: .semibold)).foregroundStyle(theme.ink)
-                Text("\(host) wants to check that you’re human. Kea never answers these for anyone, \(agents.session.map { $0 == "The Assistant" ? "the Assistant" : $0 } ?? "the Assistant") included. Pass it, then hand the page back.")
+                Text("\(host) wants to check that you’re human. Kea never answers these for anyone, \(agents.session.map { $0.prefix(1).lowercased() + $0.dropFirst() } ?? "the Assistant") included. Pass it, then hand the page back.")
                     .font(theme.font()).foregroundStyle(theme.ink.opacity(0.85))
                     .lineSpacing(2)
                     .fixedSize(horizontal: false, vertical: true)
@@ -194,7 +194,7 @@ struct ApprovalCard: View {
                 Button("Don’t Allow") { app.agents.answer(approval.id, allow: false) }.buttonStyle(BarButtonStyle())
                 if approval.canRemember {
                     Button("Always Allow") { app.agents.answer(approval.id, .always) }.buttonStyle(BarButtonStyle())
-                        .help("Don’t ask again when \(approval.who) connects. Risky steps still ask.")
+                        .help("Don’t ask again when \(approval.who.prefix(1).lowercased() + approval.who.dropFirst()) connects. Risky steps still ask.")
                 }
                 Button(approval.allowLabel) { app.agents.answer(approval.id, allow: true) }.buttonStyle(BarButtonStyle(main: true))
             }
