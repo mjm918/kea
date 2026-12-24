@@ -33,6 +33,15 @@ import SwiftUI
         // could push the window taller than the screen.
         let root = KeaRootView(rootView: BrowserRoot().environment(\.browser, browser))
         root.sizingOptions = []
+        // Kea draws its own top bar where the title bar is, and places everything under it by hand. Left on,
+        // the title bar's safe area makes fills and scroll areas that touch it spread up under the top bar:
+        // nothing shows, but they take every click meant for the bar (a failed page, a file, an open mail).
+        #if DEBUG
+        // For tests: KEA_SAFE_AREA=on leaves it as it was, so a screen can be compared with and without it.
+        if ProcessInfo.processInfo.environment["KEA_SAFE_AREA"] != "on" { root.safeAreaRegions = [] }
+        #else
+        root.safeAreaRegions = []
+        #endif
         window.contentView = root
         if let other {
             window.setFrame(other.frame, display: false)

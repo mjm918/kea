@@ -33,7 +33,8 @@ struct PDFEditorView: View {
             }
             .clipped()
         }
-        .background(theme.ground)
+        // Inside the page only: spread up under the title bar, the fill takes the top bar's clicks.
+        .background(theme.ground, ignoresSafeAreaEdges: [])
         .animation(theme.spring, value: model.sidebar)
         .sheet(isPresented: $model.signing) { PDFSignaturePad(model: model).environment(\.theme, theme) }
     }

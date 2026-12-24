@@ -140,7 +140,9 @@ struct BrowserRoot: View {
                 } else {
                 VStack(spacing: 0) {
                     if !floating {
-                        ToolbarStrip(lightsOverlap: lights)
+                        // In front of the page below it, whatever that page draws: a page that reaches up under
+                        // the title bar (a fill does, by itself) must never take the top bar's clicks.
+                        ToolbarStrip(lightsOverlap: lights).zIndex(1)
                         ForEach(topBars, id: \.0.id) { item, spec in
                             PanelContent(pluginID: item.pluginID, content: spec.content)
                                 .frame(height: spec.size.map { CGFloat($0) })
@@ -954,7 +956,9 @@ struct LoadErrorPage: View {
         }
         .frame(maxWidth: 420, alignment: .leading)
         .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .background(theme.ground)
+        // The fill stays inside the page. Left to itself it also spreads up under the title bar, where
+        // nothing shows it (the page is clipped) but it still takes every click meant for the top bar.
+        .background(theme.ground, ignoresSafeAreaEdges: [])
     }
 }
 

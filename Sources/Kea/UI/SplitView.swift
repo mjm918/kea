@@ -169,7 +169,7 @@ private struct SplitPane: View {
                 FilePageView(file: file).id(file)
             }
         }
-        .background(chrome.ground.opacity(tab.isStartPage ? 0.35 : 0))
+        .background(chrome.ground.opacity(tab.isStartPage ? 0.35 : 0), ignoresSafeAreaEdges: [])
         .clipShape(shape)
         .overlay(alignment: .top) { LoadingLine(tab: tab).clipShape(shape) }
         .overlay {

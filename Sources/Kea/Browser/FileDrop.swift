@@ -158,7 +158,8 @@ struct FilePageView: View {
             Rectangle().fill(theme.line).frame(height: 1)
             FilePreviewView(file: file)
         }
-        .background(theme.ground)
+        // Inside the page only: spread up under the title bar, the fill takes the top bar's clicks.
+        .background(theme.ground, ignoresSafeAreaEdges: [])
         .task(id: file) { facts = FileFacts.facts(of: file) }
     }
 }
