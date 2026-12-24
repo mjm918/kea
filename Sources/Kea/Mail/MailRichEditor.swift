@@ -22,7 +22,9 @@ struct MailPicture: Codable, Equatable, Identifiable {
     /// Reads a picture file for use in a mail. Big pictures are made smaller so the mail stays light.
     /// Gives the picture and the size to show it at, or nil with the reason.
     static func read(_ url: URL) -> (picture: MailPicture, size: NSSize)? {
-        guard let data = try? Data(contentsOf: url), data.count <= 20 * 1024 * 1024,
+        // The size first: a film dropped by mistake is not read into memory to find out it is too big.
+        guard let length = try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize, length <= 20 * 1024 * 1024,
+              let data = try? Data(contentsOf: url), data.count <= 20 * 1024 * 1024,
               let source = NSBitmapImageRep(data: data) ?? NSImage(data: data)?.representations.compactMap({ $0 as? NSBitmapImageRep }).first,
               source.pixelsWide > 0, source.pixelsHigh > 0 else { return nil }
         let name = url.pathExtension.lowercased()

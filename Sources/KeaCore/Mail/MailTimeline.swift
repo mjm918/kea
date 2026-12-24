@@ -110,10 +110,6 @@ public enum MailTimeline {
             case .day: nil
             }
         }
-        func lastDate(_ item: MailTimelineItem) -> Date? {
-            if case .stack(let entries) = item { return entries.last?.message.date }
-            return date(item)
-        }
         let days = Set(messages.map { calendar.startOfDay(for: $0.date) })
         guard days.count > 1 else { return lines }
         var out: [MailTimelineItem] = []
@@ -121,8 +117,10 @@ public enum MailTimeline {
         for line in lines {
             if let at = date(line) {
                 let day = calendar.startOfDay(for: at)
+                // Held against the day line last shown. A stack can end on a later day than it starts: the
+                // mail after it then gets its own day line, or it would read as a mail of the stack's first day.
                 if last == nil || day != last { out.append(.day(day)) }
-                last = lastDate(line).map { calendar.startOfDay(for: $0) } ?? day
+                last = day
             }
             out.append(line)
         }

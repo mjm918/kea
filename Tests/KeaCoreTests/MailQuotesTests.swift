@@ -90,6 +90,51 @@ struct MailQuotesTests {
         #expect(!MailBody.pageFromText(text, earlier: earlier()).contains("<details"))
     }
 
+    /// A mail with two questions, for answers written between its quoted lines.
+    private let asked = "Hi Ben, can you confirm the delivery date for the order we discussed last week? Also, shall I book the room?"
+
+    @Test func shortAnswersBetweenOrUnderTheQuotedLinesStay() {
+        // Two short answers, one between two quote boxes and one under them: the sender's own words.
+        let between = "<div>Hi Mira,</div><div class=\"gmail_quote\"><div class=\"gmail_attr\">On Thu, Mira Okafor wrote:</div>"
+            + "<blockquote class=\"gmail_quote\">Hi Ben, can you confirm the delivery date for the order we discussed last week?</blockquote><div>Yes, Friday.</div>"
+            + "<blockquote class=\"gmail_quote\">Also, shall I book the room?</blockquote><div>No need.</div></div>"
+        #expect(!safe(between, earlier(asked)).folded)
+        // One short answer under the one quote box.
+        let under = "<div>Hi Mira,</div><blockquote type=\"cite\"><div>Hi Ben, can you confirm the delivery date for the order we discussed last week? Also, shall I book the room?</div></blockquote><div>Yes.</div>"
+        #expect(!safe(under, earlier(asked)).folded)
+        // The same mail with nothing under the box is folded.
+        let top = "<div>Hi Mira, yes.</div><blockquote type=\"cite\"><div>Hi Ben, can you confirm the delivery date for the order we discussed last week? Also, shall I book the room?</div></blockquote><div><br></div>"
+        #expect(safe(top, earlier(asked)).folded)
+    }
+
+    @Test func aSignatureUnderTheQuoteDoesNotStopTheFold() {
+        let signed = "<div dir=\"ltr\">Looks fine to me.</div><br><div class=\"gmail_quote\"><div class=\"gmail_attr\">On Thu, Mira Okafor wrote:<br></div>"
+            + "<blockquote class=\"gmail_quote\"><div>Hi all, the contract draft for Harbour Lane is ready. Can everybody check the numbers before Friday?</div></blockquote></div>"
+            + "<br clear=\"all\"><span class=\"gmail_signature_prefix\">-- </span><br><div dir=\"ltr\" class=\"gmail_signature\"><div>Ben Castell</div><div>Northwind Trading</div></div>"
+        #expect(safe(signed, earlier()).folded)
+        // Words after the signature are the sender's own again.
+        #expect(!safe(signed + "<div>PS: call me.</div>", earlier()).folded)
+    }
+
+    @Test func anOutlookAnswerOverAMailWithAQuoteBoxOfItsOwnIsFolded() {
+        // Outlook marks no end. The answered mail, the quote box that mail carried and the words under it are all quote.
+        let outlook = "<div><p>Agreed, thanks.</p><div id=\"divRplyFwdMsg\"><b>From:</b> Mira Okafor<br><b>Sent:</b> Thursday</div>"
+            + "<div>Hi all, the contract draft for Harbour Lane is ready. Can everybody check the numbers before Friday?<blockquote>An older mail.</blockquote>Regards, Mira</div></div>"
+        #expect(safe(outlook, earlier()).folded)
+    }
+
+    @Test func plainTextWithShortAnswersBetweenTheQuotedLinesStays() {
+        let text = "Hi Mira,\n\n> Hi Ben, can you confirm the delivery date for the order we discussed last week?\n\nYes, Friday.\n\n> Also, shall I book the room?\n\nNo need.\n"
+        #expect(!MailBody.pageFromText(text, earlier: earlier(asked)).contains("<details"))
+        let under = "Hi Mira,\n\n> Hi Ben, can you confirm the delivery date for the order we discussed last week?\n> Also, shall I book the room?\n\nYes.\n"
+        #expect(!MailBody.pageFromText(under, earlier: earlier(asked)).contains("<details"))
+    }
+
+    @Test func plainTextWithASignatureUnderTheQuoteIsFolded() {
+        let text = "Looks fine to me.\n\nOn Thu, 24 Dec 2026 at 10:00, Mira Okafor <mira@northwind.example> wrote:\n> Hi all, the contract draft for Harbour Lane is ready.\n> Can everybody check the numbers before Friday?\n\n-- \nBen Castell\nNorthwind Trading\n"
+        #expect(MailBody.pageFromText(text, earlier: earlier()).contains("<details"))
+    }
+
     @Test func theButtonNeedsNoScript() {
         #expect(MailQuotes.fold.hasPrefix("<details"))
         #expect(!MailQuotes.fold.lowercased().contains("script") && !MailQuotes.fold.contains("on"))

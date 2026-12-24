@@ -45,6 +45,27 @@ struct MailTimelineTests {
         #expect(entries(turned).map(\.number) == [3, 2, 1])
     }
 
+    @Test func aMailAfterAStackGetsItsOwnDay() {
+        // Two mails on the first day, two on the second, three on the third, one on the fourth (open).
+        // Mails 2 to 6 go behind one line. Mail 7 is of the third day and must say so.
+        let hours: [Double] = [0, 1, 24, 25, 48, 49, 50, 72]
+        let mails = hours.enumerated().map { index, hour in
+            row(Int64(index + 1), from: index % 2 == 0 ? mira : ben, to: [me, mira, ben], answers: index == 0 ? nil : Int64(index), hours: hour)
+        }
+        let items = MailTimeline.items(mails, expanded: [8], own: [me.address], calendar: calendar)
+        let day = { (hour: Double) in self.calendar.startOfDay(for: self.start.addingTimeInterval(hour * 3600)) }
+        var shape: [String] = []
+        for item in items {
+            switch item {
+            case .day(let date): shape.append("day \(Int(date.timeIntervalSince(day(0)) / 86400))")
+            case .folded(let entry): shape.append("mail \(entry.number)")
+            case .open(let entry): shape.append("open \(entry.number)")
+            case .stack(let entries): shape.append("stack \(entries.first!.number)-\(entries.last!.number)")
+            }
+        }
+        #expect(shape == ["day 0", "mail 1", "stack 2-6", "day 2", "mail 7", "day 3", "open 8"])
+    }
+
     @Test func anAnswerToAnOlderMailSaysSo() {
         // Ben and Dana both answer Mira's first mail.
         let mails = [row(1, from: mira, to: [me, ben, dana], hours: 0), row(2, from: ben, to: [mira, me, dana], answers: 1, hours: 1),

@@ -31,6 +31,16 @@ import Testing
         #expect(MailRichText([]).paragraphs.count == 1)
     }
 
+    @Test func aSizeThatIsNoNumberIsDropped() {
+        let page = MailRichText([Paragraph([Run("Big", size: 18)])]).html().replacingOccurrences(of: "font-size:18px", with: "font-size:nanpx")
+        #expect(page.contains("font-size:nanpx"))
+        if let read = MailRichText(html: page) {
+            #expect(read.paragraphs[0].runs.allSatisfy { $0.size == nil })
+            #expect(!read.html().contains("nan"))
+        }
+        #expect(Run("x", size: .nan).checked().size == nil)
+    }
+
     @Test func thePageSaysTheStyles() {
         let rich = MailRichText([
             Paragraph([Run("Hello "), Run("bold", bold: true), Run(" and "), Run("slanted", italic: true), Run(" & "), Run("both", bold: true, italic: true, underline: true, strike: true)]),

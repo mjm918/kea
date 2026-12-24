@@ -112,9 +112,11 @@ public struct MailRichText: Equatable, Sendable {
             var run = self
             run.text = text.replacingOccurrences(of: Run.pictureMark, with: "")
             run.font = font.flatMap { MailFonts.named($0)?.name }
-            if let points = size {
+            if let points = size, points.isFinite {
                 let fitted = (min(max(points, 8), 72) * 2).rounded() / 2
                 run.size = fitted == MailFonts.plainSize ? nil : fitted
+            } else {
+                run.size = nil
             }
             run.color = color.flatMap(MailRichText.hex)
             run.link = link.flatMap(MailRichText.safeLink)
@@ -484,7 +486,7 @@ public struct MailRichText: Equatable, Sendable {
                             let first = (value.components(separatedBy: ",").first ?? "").trimmingCharacters(in: CharacterSet(charactersIn: " '\""))
                             next.font = MailFonts.named(first)?.name
                         case "font-size":
-                            if value.lowercased().hasSuffix("px"), let points = Double(value.dropLast(2).trimmingCharacters(in: .whitespaces)) { next.size = points }
+                            if value.lowercased().hasSuffix("px"), let points = Double(value.dropLast(2).trimmingCharacters(in: .whitespaces)), points.isFinite { next.size = points }
                         case "color":
                             next.color = MailRichText.hex(value)
                         default: break

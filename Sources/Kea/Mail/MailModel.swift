@@ -652,6 +652,9 @@ final class MailModel {
     @ObservationIgnored private var reloadTask: Task<Void, Never>?
     /// Goes up with every refresh done at once: a quiet refresh that was under way then is thrown away.
     @ObservationIgnored private var reloadTurn = 0
+    /// The quiet refresh is reading the store, and something changed in the store since that read began.
+    @ObservationIgnored private var reloadReading = false
+    @ObservationIgnored private var reloadAgain = false
     /// What the inbox looked like when the groups last took in new mail.
     @ObservationIgnored var groupStamp = ""
     /// The Mac's model is being asked which mail fits a group.
@@ -687,7 +690,11 @@ final class MailModel {
     /// show in the lists a moment later, all at once. The store is read away from the screen's work, and only
     /// what really changed is given to the views: with a great deal of mail a read takes long enough to feel.
     func reloadSoon() {
-        guard reloadTask == nil else { return }
+        guard reloadTask == nil else {
+            // The store is being read right now: what changed after that would be missed. Read once more after.
+            if reloadReading { reloadAgain = true }
+            return
+        }
         reloadTask = Task { [weak self] in
             try? await Task.sleep(nanoseconds: 300_000_000)
             // Not in the middle of a scroll or of typing: the list would stutter under the hand.
@@ -703,8 +710,14 @@ final class MailModel {
                 return
             }
             let ask = self.listAsk(), store = self.store, turn = self.reloadTurn
+            self.reloadReading = true
+            self.reloadAgain = false
             let answer = await Task.detached(priority: .userInitiated) { MailModel.read(ask, store: store, rows: nil) }.value
+            // Cancelled: a reload by hand took over, and has set these straight already.
             guard !Task.isCancelled else { return }
+            let again = self.reloadAgain
+            self.reloadReading = false
+            self.reloadAgain = false
             self.reloadTask = nil
             // Something was done by hand meanwhile, or another list is shown: what was read is old.
             guard turn == self.reloadTurn, ask == self.listAsk() else {
@@ -713,6 +726,7 @@ final class MailModel {
             }
             self.groupNewMail()
             self.apply(answer)
+            if again { self.reloadSoon() }
         }
     }
 
@@ -823,6 +837,8 @@ final class MailModel {
         reloadTurn += 1
         reloadTask?.cancel()
         reloadTask = nil
+        reloadReading = false
+        reloadAgain = false
         groupNewMail()
         if place != .search, found != nil { found = nil; findPlan = nil; closeIDs = [] }
         apply(Self.read(listAsk(), store: store, rows: place == .search ? searchRows() : nil))
