@@ -90,7 +90,7 @@ extension AssistantModel {
     private func sendPress(_ title: String, hidden: String) {
         let app = AppModel.shared
         guard !run.state.isActive, let client = AIHub.shared.assistantClient() else { return }
-        run.client = client
+        take(client)
         run.send(title, hidden: hidden)
         watchRun()
     }

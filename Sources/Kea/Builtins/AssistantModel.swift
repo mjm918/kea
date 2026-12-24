@@ -26,7 +26,17 @@ final class AssistantModel {
     /// What the Assistant was last told about a press in parts it drew. For checking a test build.
     @ObservationIgnored var lastPartReport: String?
 
+    /// Whether the model of the turn under way runs on this Mac. Noted when the turn gets its model: the mail
+    /// tools go by the model that really reads their answer, not by what Settings says a moment later.
+    @ObservationIgnored private(set) var modelOnThisMac = false
+
     private var app: AppModel { AppModel.shared }
+
+    /// Hands the next turn its model.
+    func take(_ client: any ChatModel) {
+        run.client = client
+        modelOnThisMac = AIHub.shared.assistantProvider?.onThisMac ?? false
+    }
 
     init() {
         run = AgentRun(client: ClaudeClient(config: ClaudeConfig()), tools: { [] }, system: { "" })
@@ -120,7 +130,7 @@ final class AssistantModel {
             }
             return
         }
-        run.client = client
+        take(client)
         attachments = []
         self.note = nil
         MailAssist.joinedHistory(quotedMail)

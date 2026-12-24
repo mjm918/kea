@@ -227,6 +227,26 @@ final class MailStoreTests: XCTestCase {
         XCTAssertEqual(Set(store.threads(.site("harbor.example"), now: now).map(\.latest.messageID)), ["<a@x>", "<b@x>"])
     }
 
+    func testAReaderCanBeKeptToSomeAccounts() {
+        add([mail(1, id: "<a@x>", subject: "Contract for the harbour", ago: 7200), mail(2, id: "<b@x>", subject: "Lunch", ago: 600)])
+        add([mail(1, id: "<c@y>", subject: "Contract for the flat", ago: 3600), mail(2, id: "<d@y>", subject: "Dentist", ago: 60)], account: "home")
+        func found(_ accounts: [String]?) -> [String] { store.threads(.search("contract"), now: now, accounts: accounts).map(\.latest.messageID) }
+        XCTAssertEqual(found(nil), ["<c@y>", "<a@x>"])
+        XCTAssertEqual(found(["work"]), ["<a@x>"])
+        XCTAssertEqual(found(["home"]), ["<c@y>"])
+        XCTAssertEqual(found(["work", "home"]), ["<c@y>", "<a@x>"])
+        XCTAssertEqual(found([]), [], "no account at all is no mail at all, not all of it")
+        XCTAssertEqual(found(["someone-else"]), [])
+
+        XCTAssertEqual(store.newest(limit: 10).map(\.messageID), ["<d@y>", "<b@x>", "<c@y>", "<a@x>"])
+        XCTAssertEqual(store.newest(limit: 10, accounts: ["work"]).map(\.messageID), ["<b@x>", "<a@x>"])
+        XCTAssertEqual(store.newest(limit: 1, accounts: ["work"]).map(\.messageID), ["<b@x>"], "the newest of that account, not of all")
+        XCTAssertEqual(store.newest(limit: 10, accounts: []).map(\.messageID), [])
+
+        // The inbox list too, by the plain path.
+        XCTAssertEqual(store.threads(.inbox(account: nil), now: now, accounts: ["home"]).map(\.latest.messageID), ["<d@y>", "<c@y>"])
+    }
+
     func testForgettingAnAccountLeavesTheOthers() {
         let ids = add([mail(1, id: "<a@x>")])
         store.saveBody(id: ids[0], raw: Data("x".utf8), facts: .init(text: "x", snippet: "x"))

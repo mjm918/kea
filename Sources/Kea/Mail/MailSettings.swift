@@ -82,7 +82,13 @@ struct MailPane: View {
                     Text(mail.oldLine)
                 }
                 .onChange(of: mail.prefs.keepsOldMail) { _, _ in mail.oldSwitched() }
-                .onAppear { mail.oldCount() }
+                .onAppear {
+                    mail.oldCount()
+                    #if DEBUG
+                    // A test opens one account's details, for a picture of them.
+                    if let name = DebugState.mailAccountOpen { picked = mail.accounts.first { $0.name == name }?.id }
+                    #endif
+                }
                 LabeledContent {
                     Text(claudeNote).foregroundStyle(.secondary)
                 } label: {
@@ -262,12 +268,12 @@ struct MailPane: View {
                 Text("A POP server cannot say when mail lands, so Kea asks it.")
             }
         }
+        // The switch is there with no provider too: agents you connect from outside go by it as well.
         Toggle(isOn: bound.claude) {
             Text("Let AI outside this Mac read mail from this account")
-            Text(AIHub.shared.hasOutside ? "Claude, or another provider you added. Only when you ask for a summary or ask a question, and only the mails it needs. A model on this Mac needs no leave."
-                 : "Add a provider under Settings › AI first. A model on this Mac needs no leave.")
+            Text(AIHub.shared.hasOutside ? "Claude or another provider you added, the Assistant when it runs on one, and agents and plugins you let read mail. Only when you ask, and only the mails it needs. A model on this Mac needs no leave."
+                 : "For agents and plugins you let read mail. Kea’s own summaries and answers also need a provider from Settings › AI. A model on this Mac needs no leave.")
         }
-        .disabled(!AIHub.shared.hasOutside)
         Toggle(isOn: bound.sortOutside) {
             Text("Let it sort this account’s mail too")
             Text("Each new mail of this account then goes to the model picked for sorting in Settings › AI. It says what the mail is and if it needs your answer. Off: only a model on this Mac sorts it.")

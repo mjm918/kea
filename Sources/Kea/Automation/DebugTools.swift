@@ -2009,8 +2009,23 @@ enum DebugTools {
                 default: note += "unknown \(kv[0]) "
                 }
             }
-        case "outside":  // "outside|1": the first account lets AI outside this Mac read its mail
-            if var first = mail.accounts.first { first.claude = part(1) == "1"; mail.update(first) }
+        case "outside":  // "outside|1": the first account lets AI outside this Mac read its mail; "outside|0|Home": the one by that name
+            if var one = part(2).isEmpty ? mail.accounts.first : mail.accounts.first(where: { $0.name == part(2) }) { one.claude = part(1) == "1"; mail.update(one) }
+        case "account_open": DebugState.mailAccountOpen = part(1).isEmpty ? nil : part(1)  // "account_open|work": Settings › Mail shows that account's details when it opens
+        case "open_to":  // which accounts' mail the Assistant, and an agent from outside, would be handed now
+            if let client = AIHub.shared.assistantClient() { app.assistant.take(client) }
+            note = "assistant(onThisMac=\(app.assistant.modelOnThisMac))=\(MailPlugin.open(to: .assistant).map(\.name)) agent=\(MailPlugin.open(to: .agent("x")).map(\.name)) "
+                + "switches=\(mail.accounts.map { "\($0.name):\($0.claude ? "on" : "off")" })\n"
+        case "tool_as":  // "tool_as|mail_search|{json}": the Assistant calls a tool, with the model Settings name now. Its answer: "tool_answer"
+            DebugState.toolAnswer = "(waiting)"
+            if let client = AIHub.shared.assistantClient() { app.assistant.take(client) }
+            let input = (try? JSONValue.parse(parts.dropFirst(2).joined(separator: "|"))) ?? .object([:])
+            if let tool = app.host.registry.tools().first(where: { $0.name == part(1) }) {
+                Task { @MainActor in DebugState.toolAnswer = await tool.run(input, .assistant).text }
+            } else {
+                DebugState.toolAnswer = "no such tool"
+            }
+        case "tool_answer": note = DebugState.toolAnswer + "\n"
         case "form_go": mail.adding?.go()
         case "form_find": mail.adding?.findSettings()
         case "form_trust": if let shown = mail.adding?.report?.certificate { mail.adding?.trust(shown) } else { note = "no certificate shown\n" }
@@ -2502,6 +2517,10 @@ final class CannedModel: LineTransport, @unchecked Sendable {
     /// A reason to hold the fetch of old mail, for a test that cannot pull the power cable.
     static var oldHold: MailOldState?
     static var mailJudgeLog: [String] = []
+    /// The account whose details Settings › Mail shows when it opens, by name.
+    static var mailAccountOpen: String?
+    /// What a tool answered the Assistant in a test.
+    static var toolAnswer = ""
     /// Tests answer "yes" to Mail's "are you sure" questions, which would stop a test in its tracks.
     static var mailSkipAsk = false
     /// What the second look at the sorting found, mail by mail.

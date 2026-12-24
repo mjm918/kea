@@ -1290,11 +1290,17 @@ public final class MailStore: @unchecked Sendable {
     }
 
     /// The conversations of a list, newest first.
-    public func threads(_ query: MailListQuery, limit: Int = 200, offset: Int = 0, now: Date = Date()) -> [MailThreadRow] {
+    /// - Parameter accounts: only mail of these accounts (for a reader who may not see the others). Nil for all.
+    public func threads(_ query: MailListQuery, limit: Int = 200, offset: Int = 0, now: Date = Date(), accounts: [String]? = nil) -> [MailThreadRow] {
         lock.lock(); defer { lock.unlock() }
         let stamp = now.timeIntervalSince1970
         if case .snoozed = query, !anySnoozed(stamp) { return [] }
-        let (where_, args) = scope(query, now: stamp)
+        if let accounts, accounts.isEmpty { return [] }
+        var (where_, args) = scope(query, now: stamp)
+        if let accounts {
+            where_ = "(\(where_)) AND m.account IN (\(accounts.map { _ in "?" }.joined(separator: ", ")))"
+            args += accounts as [Any]
+        }
         let columns = Self.columns.split(separator: ",").map { "m." + $0.trimmingCharacters(in: .whitespacesAndNewlines) }.joined(separator: ", ")
         let picked = """
             SELECT \(columns), t.total, t.unread, t.flagged, t.attach,
@@ -1317,7 +1323,7 @@ public final class MailStore: @unchecked Sendable {
         // A list shows its newest conversations, and a folder can hold all the mail there ever was. So only the
         // newest mail is read: as much of it as fills the list. The conversations it belongs to are then counted
         // whole, each found by its own name.
-        if Self.listsByDate(query) {
+        if Self.listsByDate(query), accounts == nil {
             let parts = scopeParts(query, now: stamp)
             let wanted = limit + offset
             var take = max(2000, wanted * 5)
@@ -1392,9 +1398,13 @@ public final class MailStore: @unchecked Sendable {
     }
 
     /// The newest mail of all inboxes (for the sidebar's Mail section and new-mail notices).
-    public func newest(limit: Int, unreadOnly: Bool = false) -> [MailRow] {
+    /// - Parameter accounts: only mail of these accounts. Nil for all.
+    public func newest(limit: Int, unreadOnly: Bool = false, accounts: [String]? = nil) -> [MailRow] {
         lock.lock(); defer { lock.unlock() }
-        return rows("WHERE role = 'inbox' \(unreadOnly ? "AND seen = 0 " : "")AND from_addr NOT IN (SELECT address FROM senders WHERE verdict = 'no') ORDER BY date DESC LIMIT ?", [limit])
+        if let accounts, accounts.isEmpty { return [] }
+        let only = accounts.map { "AND account IN (\($0.map { _ in "?" }.joined(separator: ", "))) " } ?? ""
+        return rows("WHERE role = 'inbox' \(unreadOnly ? "AND seen = 0 " : "")\(only)AND from_addr NOT IN (SELECT address FROM senders WHERE verdict = 'no') ORDER BY date DESC LIMIT ?",
+                    (accounts ?? []) as [Any] + [limit])
     }
 
     /// Unread inbox mail that came since a time, newest first: what the morning brief counts.
