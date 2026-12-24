@@ -26,7 +26,14 @@ final class MailComposer: Identifiable {
     var bcc: [MailPerson] = []
     var showCc = false
     var subject: String
-    var text: String
+    /// The text of the mail with its styles: bold, a font, a list. This is what the editor shows and changes.
+    var styled: NSAttributedString
+    /// The styles at the cursor, and what the format bar does.
+    @ObservationIgnored let format = MailFormatter()
+    /// The saved signature under this mail, if any.
+    var signature: String?
+    /// The words of that signature as they were put in: that is how it is found again in the text.
+    var signatureIn = ""
     var files: [MailDraftFile] = []
     /// The mail this answers, so the answer lands in the same conversation.
     var inReplyTo = ""
@@ -54,8 +61,42 @@ final class MailComposer: Identifiable {
         self.account = account
         self.to = to
         self.subject = subject
-        let signature = MailModel.shared.account(account)?.signature ?? ""
-        self.text = text + (signature.isEmpty ? "" : "\n\n" + signature)
+        let body = NSMutableAttributedString(attributedString: MailRichCodec.attributed(plain: text))
+        // The account's signature goes under it, with its styles.
+        if let saved = MailModel.shared.signature(for: account) {
+            let lines = saved.styled
+            if lines.length > 0 {
+                body.append(MailRichCodec.attributed(plain: "\n\n"))
+                body.append(lines)
+                signature = saved.id
+                signatureIn = lines.string
+            }
+        }
+        styled = body
+    }
+
+    /// The mail's text without its styles. Setting it changes only the part that differs and leaves the styles
+    /// of the rest alone: a new signature or a saved reply does not undo the bold you set further up.
+    var text: String {
+        get { styled.string }
+        set {
+            let old = styled.string as NSString, new = newValue as NSString
+            guard !old.isEqual(to: newValue) else { return }
+            let most = min(old.length, new.length)
+            var head = 0
+            while head < most, old.character(at: head) == new.character(at: head) { head += 1 }
+            var tail = 0
+            while tail < most - head, old.character(at: old.length - 1 - tail) == new.character(at: new.length - 1 - tail) { tail += 1 }
+            // Never cut through a letter made of two parts (an emoji, a letter with its accent).
+            if head > 0, head < old.length { head = min(head, old.rangeOfComposedCharacterSequence(at: head).location) }
+            if head > 0, head < new.length { head = min(head, new.rangeOfComposedCharacterSequence(at: head).location) }
+            while tail > 0, old.rangeOfComposedCharacterSequence(at: old.length - tail).location != old.length - tail
+                    || new.rangeOfComposedCharacterSequence(at: new.length - tail).location != new.length - tail { tail -= 1 }
+            let changed = NSMutableAttributedString(attributedString: styled)
+            let middle = new.substring(with: NSRange(location: head, length: new.length - head - tail))
+            changed.replaceCharacters(in: NSRange(location: head, length: old.length - head - tail), with: MailRichCodec.attributed(plain: middle))
+            styled = changed
+        }
     }
 
     /// Opens a mail that waited to go out (Undo Send, a draft, Send Later) for writing again.
@@ -69,7 +110,12 @@ final class MailComposer: Identifiable {
         bcc = parts.bcc
         showCc = !parts.cc.isEmpty || !parts.bcc.isEmpty
         subject = parts.subject
-        text = parts.text
+        // A styled mail has its text as a page too. Kea reads its own page back; any other is left as plain text.
+        if let page = parts.html, let rich = MailRichText(html: page) {
+            styled = MailRichCodec.attributed(rich, pictures: parts.pictures)
+        } else {
+            styled = MailRichCodec.attributed(plain: parts.text)
+        }
         files = parts.files
         inReplyTo = parts.inReplyTo
         references = parts.references
@@ -77,21 +123,27 @@ final class MailComposer: Identifiable {
         // A saved draft has its quoted mail inside `text`. This still says whose mail that is.
         quoteAccount = out.origin
         if out.state == "draft" { savedAt = out.created }
+        findSignature()
     }
 
     var from: MailAccount? { MailModel.shared.account(account) }
 
     var isEmpty: Bool {
-        let signature = from?.signature ?? ""
-        let own = text.replacingOccurrences(of: signature, with: "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let own = text.replacingOccurrences(of: signatureIn, with: "").trimmingCharacters(in: .whitespacesAndNewlines)
         return to.isEmpty && cc.isEmpty && bcc.isEmpty && subject.isEmpty && own.isEmpty && files.isEmpty
     }
 
     /// The mail as it goes out.
     func outgoing(sendAt: Date, state: String = "waiting") -> MailOutgoing? {
         guard let from else { return nil }
-        let body = quote.isEmpty ? text : text + "\n\n" + quote
-        let made = MailDraftCodec.write(from: from.person, to: to, cc: cc, bcc: bcc, subject: subject, text: body, files: files,
+        var rich = MailRichCodec.rich(styled)
+        if !quote.isEmpty { rich.append(plain: "\n" + quote) }
+        // With no styles the mail goes out as plain text alone, as it always did. With styles it goes out as a
+        // small page too, and the plain text says the same for readers who show no styles.
+        let plain = rich.isPlain
+        let body = plain ? (quote.isEmpty ? text : text + "\n\n" + quote) : rich.plain
+        let made = MailDraftCodec.write(from: from.person, to: to, cc: cc, bcc: bcc, subject: subject, text: body, html: plain ? nil : rich.html(),
+                                        pictures: plain ? [] : MailRichCodec.pictures(in: styled), files: files,
                                         inReplyTo: inReplyTo, references: references)
         return MailOutgoing(id: id, account: account, sender: from.address, recipients: made.recipients, subject: subject, raw: made.data,
                             sendAt: sendAt, state: state, answering: answering, origin: quoteAccount)
@@ -109,7 +161,8 @@ final class MailComposer: Identifiable {
 
     func keepDraft() {
         guard !isEmpty, let out = outgoing(sendAt: .distantFuture, state: "draft") else { return }
-        let stamp = "\(to)\(cc)\(bcc)\(subject)\(text)\(files.map(\.id))"
+        let rich = MailRichCodec.rich(styled)
+        let stamp = "\(to)\(cc)\(bcc)\(subject)\(text)\(rich.isPlain ? "" : rich.html())\(files.map(\.id))"
         guard stamp != lastSaved else { return }
         lastSaved = stamp
         MailModel.shared.store.queue(out)
@@ -136,10 +189,12 @@ struct MailComposerView: View {
     @Bindable var composer: MailComposer
     private let mail = MailModel.shared
     @FocusState private var focus: Field?
+    /// Goes up to put the cursor into the mail's text.
+    @State private var bodyFocus = 0
     @State private var laterOpen = false
     @State private var later = Date().addingTimeInterval(3600)
 
-    enum Field { case to, cc, bcc, subject, body }
+    enum Field { case to, cc, bcc, subject }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
@@ -161,7 +216,7 @@ struct MailComposerView: View {
             field("From") {
                 Menu {
                     ForEach(mail.accounts) { account in
-                        Button { composer.account = account.id; composer.changed() } label: {
+                        Button { composer.switchAccount(account.id) } label: {
                             Label(account.name + "  " + account.address, systemImage: Symbol.filled(mail.desk(of: account.id)?.symbol ?? "tray"))
                         }
                     }
@@ -198,13 +253,16 @@ struct MailComposerView: View {
                 TextField("", text: $composer.subject)
                     .textFieldStyle(.plain).font(.system(size: 13))
                     .focused($focus, equals: .subject)
-                    .onSubmit { focus = .body }
+                    .onSubmit { bodyFocus += 1 }
             }
 
-            MailBodyEditor(text: $composer.text)
-                .focused($focus, equals: .body)
-                .padding(.horizontal, 23)
+            MailFormatBar(format: composer.format)
+                .padding(.horizontal, 28)
                 .padding(.top, 10)
+
+            MailBodyEditor(text: $composer.styled, formatter: composer.format, focus: bodyFocus) { files in files.forEach { composer.attach($0) } }
+                .padding(.horizontal, 23)
+                .padding(.top, 8)
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
 
             VStack(alignment: .leading, spacing: 10) {
@@ -246,9 +304,9 @@ struct MailComposerView: View {
             .padding(.horizontal, 28)
             .frame(height: 52)
         }
-        .onAppear { focus = composer.to.isEmpty ? .to : .body }
+        .onAppear { if composer.to.isEmpty { focus = .to } else { bodyFocus += 1 } }
         .onChange(of: composer.subject) { _, _ in composer.changed() }
-        .onChange(of: composer.text) { _, _ in composer.changed() }
+        .onChange(of: composer.styled) { _, _ in composer.changed() }
         .onDrop(of: [.fileURL], isTargeted: nil) { providers in
             for provider in providers {
                 _ = provider.loadObject(ofClass: URL.self) { url, _ in
@@ -273,10 +331,9 @@ struct MailComposerView: View {
                     .help("Type a few words about what to say, then click: Kea writes it out the way you write.")
             }
             if size == .wide {
-                Button("Signature") { MailActions.editSignature(composer) }
-                    .buttonStyle(MailBarStyle())
-                    .fixedSize()
-                    .help("The lines added under every mail from this account")
+                Menu { MailSignatureItems(composer: composer) } label: { MailBarMenuLabel(text: "Signature") }
+                    .menuStyle(.button).buttonStyle(.plain).menuIndicator(.hidden).fixedSize()
+                    .help("The lines under this mail. Pick one of your saved signatures, or none.")
                 Menu { MailRepliesItems(composer: composer) } label: { MailBarMenuLabel(text: "Replies") }
                     .menuStyle(.button).buttonStyle(.plain).menuIndicator(.hidden).fixedSize()
                     .help("Answers you saved, to drop into this mail")
@@ -285,7 +342,7 @@ struct MailComposerView: View {
                     if size == .tight {
                         Button("Write for Me") { MailSmart.writeForMe(composer) }.disabled(composer.writing)
                     }
-                    Button("Signature…") { MailActions.editSignature(composer) }
+                    Menu("Signature") { MailSignatureItems(composer: composer) }
                     Menu("Saved Replies") { MailRepliesItems(composer: composer) }
                     MailRemindItems(composer: composer)
                 } label: {
@@ -396,20 +453,6 @@ struct MailBarStyle: ButtonStyle {
     }
 }
 
-/// The body of the message: plain text, with the Mac's spelling and undo.
-struct MailBodyEditor: View {
-    @Binding var text: String
-
-    var body: some View {
-        TextEditor(text: $text)
-            .font(.system(size: 13))
-            .lineSpacing(3)
-            .scrollContentBackground(.hidden)
-            .scrollIndicators(.automatic)
-    }
-}
-
-/// People a mail goes to: each a small box with a name, then a place to type the next one.
 struct MailRecipientsField: View {
     @Binding var people: [MailPerson]
     let prompt: String

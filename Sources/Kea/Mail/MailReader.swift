@@ -2,28 +2,54 @@ import AppKit
 import KeaCore
 import SwiftUI
 
-/// The open conversation: its subject, a line of facts about it, each mail, and a place to answer.
+/// The open conversation: its subject, a line of facts about it, each mail in its place, and a place to answer.
+///
+/// A conversation is read as a row of mails in order. Each has its number, a new day gets a line, read mails
+/// fold to one line (a long row of them to one line for all), and a mail says so when it answers an older mail
+/// or when somebody joined or was left out. What a mail only repeats from the mails before it is folded away
+/// inside the mail itself.
 struct MailReader: View {
     @Environment(\.theme) private var theme
     private let mail = MailModel.shared
+    /// The conversation whose long row of read mails was opened up.
+    @State private var unstacked: String?
 
     var body: some View {
         let messages = mail.messages
-        ScrollView {
-            // Each mail is a card of its own; the space between them does what a line used to.
-            VStack(alignment: .leading, spacing: 8) {
-                header(messages)
-                MailSummaryBox()
-                ForEach(messages) { message in
-                    if mail.expanded.contains(message.id) {
-                        MailMessageCard(message: message, canFold: messages.count > 1)
-                    } else {
-                        MailFoldedRow(message: message)
+        let items = MailTimeline.items(messages, expanded: mail.expanded, own: Set(mail.ownAddresses), newestFirst: mail.prefs.newestFirst,
+                                       stacks: unstacked != mail.openID)
+        // With a line for each day, a folded mail says its time only.
+        let days = items.contains { if case .day = $0 { true } else { false } }
+        ScrollViewReader { proxy in
+            ScrollView {
+                // Each mail is a card of its own; the space between them does what a line used to.
+                VStack(alignment: .leading, spacing: 8) {
+                    header(messages)
+                    MailSummaryBox()
+                    ForEach(items) { item in
+                        switch item {
+                        case .day(let day):
+                            MailDayLine(day: day)
+                        case .stack(let hidden):
+                            MailStackRow(hidden: hidden) { unstacked = mail.openID }
+                        case .folded(let entry):
+                            MailFoldedRow(entry: entry, underDay: days)
+                        case .open(let entry):
+                            MailMessageCard(entry: entry, canFold: messages.count > 1) { wanted in
+                                // The mail this one answers: opened, and brought into view.
+                                unstacked = mail.openID
+                                mail.unfold(wanted)
+                                Task { @MainActor in
+                                    try? await Task.sleep(nanoseconds: 120_000_000)
+                                    withAnimation(.easeOut(duration: 0.2)) { proxy.scrollTo("mail-\(wanted.id)", anchor: .top) }
+                                }
+                            }
+                        }
                     }
                 }
+                .padding(.horizontal, 12)
+                .padding(.bottom, 14)
             }
-            .padding(.horizontal, 12)
-            .padding(.bottom, 14)
         }
         // The reply bar floats: the conversation scrolls under it.
         .safeAreaInset(edge: .bottom, spacing: 0) {
@@ -65,6 +91,7 @@ struct MailReader: View {
                         .help("Tiny hidden pictures that tell the sender when and where you opened the mail. Kea never loads them.")
                 }
                 Spacer(minLength: 0)
+                if messages.count > 1 { orderMenu(messages) }
             }
             .font(.system(size: 12))
             .foregroundStyle(.secondary)
@@ -74,6 +101,32 @@ struct MailReader: View {
         .padding(.horizontal, 16)
         .padding(.top, 20)
         .padding(.bottom, 10)
+    }
+
+    /// Which mail comes first, and all mails open or folded at once.
+    private func orderMenu(_ messages: [MailRow]) -> some View {
+        let allOpen = messages.allSatisfy { mail.expanded.contains($0.id) }
+        return Menu {
+            Picker("Order", selection: Binding(get: { mail.prefs.newestFirst }, set: { mail.prefs.newestFirst = $0 })) {
+                Text("Oldest Mail First").tag(false)
+                Text("Newest Mail First").tag(true)
+            }
+            .pickerStyle(.inline)
+            Divider()
+            Button("Open Every Mail") { unstacked = mail.openID; mail.unfoldAll(true) }.disabled(allOpen)
+            Button("Fold All but the Newest") { mail.unfoldAll(false) }.disabled(mail.expanded.count <= 1)
+        } label: {
+            HStack(spacing: 5) {
+                Text(mail.prefs.newestFirst ? "Newest First" : "Oldest First").font(.system(size: 12, weight: .medium)).lineLimit(1)
+                Image(systemName: "chevron.up.chevron.down").font(.system(size: 8, weight: .semibold))
+            }
+            .foregroundStyle(.primary.opacity(0.8))
+            .padding(.horizontal, 9).frame(height: 22)
+            .background(Color.primary.opacity(0.08), in: RoundedRectangle(cornerRadius: 7, style: .continuous))
+            .contentShape(Rectangle())
+        }
+        .menuStyle(.button).buttonStyle(.plain).menuIndicator(.hidden).fixedSize()
+        .help("The order of the mails in a conversation, and all of them open or folded")
     }
 
     private func people(_ messages: [MailRow]) -> String {
@@ -91,20 +144,102 @@ struct MailReader: View {
     }
 }
 
+/// Where a new day starts in a conversation.
+struct MailDayLine: View {
+    let day: Date
+
+    private static let near: DateFormatter = {
+        let f = DateFormatter()
+        f.setLocalizedDateFormatFromTemplate("EEEE d MMMM")
+        return f
+    }()
+    private static let far: DateFormatter = {
+        let f = DateFormatter()
+        f.setLocalizedDateFormatFromTemplate("EEEE d MMMM yyyy")
+        return f
+    }()
+
+    static func words(_ day: Date, now: Date = Date()) -> String {
+        let calendar = Calendar.current
+        if calendar.isDate(day, inSameDayAs: now) { return "Today" }
+        if calendar.isDateInYesterday(day) { return "Yesterday" }
+        return (calendar.component(.year, from: day) == calendar.component(.year, from: now) ? near : far).string(from: day)
+    }
+
+    var body: some View {
+        Text(Self.words(day))
+            .font(.system(size: 11, weight: .semibold)).foregroundStyle(.secondary)
+            .padding(.horizontal, 16).padding(.top, 10).padding(.bottom, 2)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .accessibilityAddTraits(.isHeader)
+    }
+}
+
+/// Read mails in the middle of a long conversation, behind one line. A click shows them.
+struct MailStackRow: View {
+    let hidden: [MailTimelineEntry]
+    let show: () -> Void
+    @State private var hovering = false
+
+    var body: some View {
+        let numbers = hidden.map(\.number)
+        let from = numbers.min() ?? 0, to = numbers.max() ?? 0
+        var names: [String] = []
+        for entry in hidden {
+            let name = entry.message.mine ? "you" : entry.message.from.shown
+            if !names.contains(name) { names.append(name) }
+        }
+        let who = names.count <= 3 ? names.joined(separator: ", ") : names.prefix(3).joined(separator: ", ") + " and \(names.count - 3) more"
+        return Button(action: show) {
+            HStack(spacing: 10) {
+                Image(systemName: "rectangle.stack.fill").font(.system(size: 11, weight: .medium)).foregroundStyle(.secondary).frame(width: 22)
+                Text("Show Mails \(from) to \(to)").font(.system(size: 13, weight: .medium)).foregroundStyle(.primary).lineLimit(1).layoutPriority(1)
+                Text("from " + who).font(.system(size: 13)).foregroundStyle(.secondary).lineLimit(1)
+                Spacer(minLength: 8)
+            }
+            .padding(.horizontal, 16)
+            .frame(height: 36)
+            .mailBox(radius: 12, lift: hovering ? 1.5 : 0.7)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .onHover { hovering = $0 }
+        .help("\(hidden.count) mails you have read")
+    }
+}
+
+/// The round badge with a sender's letters.
+struct MailFace: View {
+    let message: MailRow
+    var size: CGFloat = 34
+
+    var body: some View {
+        Text(MailFormat.initials(message.mine ? MailPerson(name: "You", address: "") : message.from))
+            .font(.system(size: size * 0.36, weight: .semibold)).foregroundStyle(.primary.opacity(0.8))
+            .frame(width: size, height: size)
+            .background(Color.primary.opacity(0.1), in: Circle())
+            .accessibilityHidden(true)
+    }
+}
+
 /// An earlier mail of the conversation, folded to one line. A click opens it.
 struct MailFoldedRow: View {
-    let message: MailRow
+    let entry: MailTimelineEntry
+    /// The row stands under a line that names its day.
+    var underDay = false
     private let mail = MailModel.shared
     @State private var hovering = false
 
     var body: some View {
+        let message = entry.message
         Button { mail.toggle(message) } label: {
-            HStack(alignment: .firstTextBaseline, spacing: 10) {
+            HStack(alignment: .center, spacing: 10) {
+                MailFace(message: message, size: 22)
                 Text(message.mine ? "You" : message.from.shown).font(.system(size: 13, weight: .medium)).foregroundStyle(.primary).lineLimit(1).layoutPriority(1)
                 Text(message.snippet).font(.system(size: 13)).foregroundStyle(.secondary).lineLimit(1)
                 Spacer(minLength: 8)
                 if message.hasAttachments { Image(systemName: "paperclip").font(.system(size: 10)).foregroundStyle(.secondary) }
-                Text(MailFormat.short(message.date)).font(.system(size: 12)).foregroundStyle(.secondary).lineLimit(1).layoutPriority(1)
+                Text(underDay ? MailFormat.clock(message.date) : MailFormat.short(message.date)).font(.system(size: 12)).monospacedDigit().foregroundStyle(.secondary).lineLimit(1).layoutPriority(1)
             }
             .padding(.horizontal, 16)
             .frame(height: 42)
@@ -113,32 +248,62 @@ struct MailFoldedRow: View {
         }
         .buttonStyle(.plain)
         .onHover { hovering = $0 }
-        .help("Show this mail")
+        .help(entry.count > 1 ? "Mail \(entry.number) of \(entry.count). Click to show it." : "Show this mail")
+        .accessibilityLabel("Mail \(entry.number) of \(entry.count), from \(message.mine ? "you" : message.from.shown). \(message.snippet)")
     }
 }
 
-/// One mail, open: who sent it, what Kea found out about it, the mail itself and its files.
+/// One mail, open: who sent it and to whom, its place in the conversation, what Kea found out about it, the
+/// mail itself and its files.
 struct MailMessageCard: View {
-    let message: MailRow
+    let entry: MailTimelineEntry
     let canFold: Bool
+    /// Brings another mail of the conversation into view.
+    var show: (MailRow) -> Void = { _ in }
+    private var message: MailRow { entry.message }
     private let mail = MailModel.shared
-    @State private var height: CGFloat = 60
+    @State private var height: CGFloat
+    /// Everybody on the mail is listed, each with their address.
+    @State private var showsPeople = false
+
+    init(entry: MailTimelineEntry, canFold: Bool, show: @escaping (MailRow) -> Void = { _ in }) {
+        self.entry = entry
+        self.canFold = canFold
+        self.show = show
+        // A mail that was open before gets its room at once.
+        _height = State(initialValue: MailPageHeights.height(of: entry.message.id) ?? 60)
+        #if DEBUG
+        _showsPeople = State(initialValue: DebugState.mailPeopleOpen)
+        #endif
+    }
 
     var body: some View {
         let body = mail.bodies[message.id]
         VStack(alignment: .leading, spacing: 12) {
             HStack(alignment: .top, spacing: 12) {
-                Text(MailFormat.initials(message.mine ? MailPerson(name: "You", address: "") : message.from))
-                    .font(.system(size: 12, weight: .semibold)).foregroundStyle(.primary.opacity(0.8))
-                    .frame(width: 34, height: 34)
-                    .background(Color.primary.opacity(0.1), in: Circle())
-                    .accessibilityHidden(true)
-                VStack(alignment: .leading, spacing: 2) {
+                MailFace(message: message)
+                VStack(alignment: .leading, spacing: 3) {
                     Text(message.mine ? "You" : message.from.shown).font(.system(size: 14, weight: .semibold)).foregroundStyle(.primary).lineLimit(1)
-                    Text(addressLine).font(.system(size: 12)).foregroundStyle(.secondary).lineLimit(1).textSelection(.enabled)
+                    Button { showsPeople.toggle() } label: {
+                        HStack(spacing: 4) {
+                            Text(addressLine).font(.system(size: 12)).foregroundStyle(.secondary).lineLimit(1)
+                            Image(systemName: "chevron.down").font(.system(size: 8, weight: .semibold)).foregroundStyle(.secondary)
+                                .rotationEffect(.degrees(showsPeople ? 180 : 0))
+                        }
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .help(showsPeople ? "Hide the list of people" : "Show everybody on this mail, with their addresses")
                 }
                 Spacer(minLength: 8)
-                Text(MailFormat.when(message.date)).font(.system(size: 12)).foregroundStyle(.secondary).lineLimit(1)
+                HStack(spacing: 8) {
+                    if entry.count > 1 {
+                        Text("\(entry.number) of \(entry.count)").font(.system(size: 12, weight: .medium)).monospacedDigit().foregroundStyle(.secondary).lineLimit(1)
+                            .help("The place of this mail in the conversation, counted from the oldest")
+                    }
+                    Text(MailFormat.when(message.date)).font(.system(size: 12)).monospacedDigit().foregroundStyle(.secondary).lineLimit(1)
+                }
+                .fixedSize()
                 Menu {
                     Button("Reply") { MailActions.reply(all: false, to: message) }
                     Button("Reply to All") { MailActions.reply(all: true, to: message) }
@@ -161,6 +326,9 @@ struct MailMessageCard: View {
             }
             .contentShape(Rectangle())
             .onTapGesture { if canFold { mail.toggle(message) } }
+
+            if showsPeople { MailPeopleLines(message: message) }
+            if entry.answers != nil || !entry.added.isEmpty || !entry.dropped.isEmpty { placeLines }
 
             if let body {
                 ForEach(body.warnings, id: \.self) { warning in
@@ -185,7 +353,7 @@ struct MailMessageCard: View {
                 if let missing = body.missing {
                     MailNote(symbol: "icloud.slash.fill", text: missing)
                 } else {
-                    MailPage(html: body.html, allowRemote: body.allowRemote, account: message.account, height: $height)
+                    MailPage(html: body.html, allowRemote: body.allowRemote, account: message.account, id: message.id, height: $height)
                         .frame(height: height)
                         .background(body.isPlain ? Color.clear : Color.white, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
                         .clipShape(RoundedRectangle(cornerRadius: body.isPlain ? 0 : 10, style: .continuous))
@@ -219,11 +387,95 @@ struct MailMessageCard: View {
     }
 
     private var addressLine: String {
-        let to = message.to.map { mail.ownAddresses.contains($0.address.lowercased()) ? "you" : $0.shown }
+        let own = mail.ownAddresses
+        let to = (message.to + message.cc).map { own.contains($0.address.lowercased()) ? "you" : $0.shown }
         var names = Array(to.prefix(3))
         if to.count > 3 { names.append("\(to.count - 3) more") }
         let target = names.isEmpty ? "" : " to " + names.joined(separator: ", ")
         return (message.mine ? (mail.account(message.account)?.address ?? message.from.address) : message.from.address) + target
+    }
+
+    /// What sets this mail apart from a plain next step: it answers an older mail, or the people changed.
+    private var placeLines: some View {
+        MailFlow(spacing: 8) {
+            if let parent = entry.answers {
+                Button { show(parent) } label: {
+                    Label("Answers Mail \(entry.answersNumber ?? 0), from \(parent.mine ? "you" : parent.from.shown)", systemImage: "arrowshape.turn.up.left.fill")
+                        .labelStyle(.titleAndIcon).lineLimit(1)
+                }
+                .buttonStyle(BarButtonStyle(small: true)).fixedSize()
+                .help("This mail does not answer the mail before it, but the one of \(MailFormat.when(parent.date)). Click to see that mail.")
+            }
+            if !entry.added.isEmpty {
+                MailPlaceNote(symbol: "person.fill.badge.plus", text: "Added: " + Self.names(entry.added))
+                    .help(entry.added.map(\.address).joined(separator: ", "))
+            }
+            if !entry.dropped.isEmpty {
+                MailPlaceNote(symbol: "person.fill.badge.minus", text: "Left out: " + Self.names(entry.dropped))
+                    .help(entry.dropped.map(\.address).joined(separator: ", "))
+            }
+        }
+        .padding(.leading, 46)
+    }
+
+    private static func names(_ people: [MailPerson]) -> String {
+        let shown = people.prefix(3).map(\.shown).joined(separator: ", ")
+        return people.count > 3 ? shown + " and \(people.count - 3) more" : shown
+    }
+}
+
+/// A short fact about a mail's place in its conversation: who joined, who was left out.
+struct MailPlaceNote: View {
+    let symbol: String
+    let text: String
+
+    var body: some View {
+        HStack(spacing: 5) {
+            Image(systemName: symbol).font(.system(size: 10, weight: .medium))
+            Text(text).font(.system(size: 12)).lineLimit(1)
+        }
+        .foregroundStyle(.secondary)
+        .frame(height: 22)
+    }
+}
+
+/// Everybody on a mail, each with their address: who sent it, who got it, who got a copy, and when.
+struct MailPeopleLines: View {
+    let message: MailRow
+    private let mail = MailModel.shared
+
+    private static let full: DateFormatter = {
+        let f = DateFormatter()
+        f.dateStyle = .full
+        f.timeStyle = .short
+        return f
+    }()
+
+    var body: some View {
+        Grid(alignment: .leadingFirstTextBaseline, horizontalSpacing: 10, verticalSpacing: 4) {
+            row("From", [message.from])
+            if !message.to.isEmpty { row("To", message.to) }
+            if !message.cc.isEmpty { row("Copy", message.cc) }
+            GridRow {
+                Text("Sent").foregroundStyle(.secondary).gridColumnAlignment(.trailing)
+                Text(Self.full.string(from: message.date)).foregroundStyle(.primary.opacity(0.85))
+            }
+        }
+        .font(.system(size: 12))
+        .textSelection(.enabled)
+        .padding(.horizontal, 12).padding(.vertical, 9)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .mailBox(radius: 10)
+        .padding(.leading, 46)
+    }
+
+    private func row(_ title: String, _ people: [MailPerson]) -> some View {
+        GridRow {
+            Text(title).foregroundStyle(.secondary).gridColumnAlignment(.trailing)
+            Text(people.map { $0.name.isEmpty || $0.name == $0.address ? $0.address : "\($0.name) <\($0.address)>" }.joined(separator: ", "))
+                .foregroundStyle(.primary.opacity(0.85))
+                .fixedSize(horizontal: false, vertical: true)
+        }
     }
 }
 

@@ -8,11 +8,14 @@ public struct MailSafeHTML: Equatable, Sendable {
     public var heldBack: Int
     /// How many tracking pictures were dropped. These go even when remote loading is on.
     public var trackers: Int
+    /// The mail ends with a copy of an earlier mail of its conversation, and that copy is folded away.
+    public var folded: Bool
 
-    public init(html: String, heldBack: Int, trackers: Int) {
+    public init(html: String, heldBack: Int, trackers: Int, folded: Bool = false) {
         self.html = html
         self.heldBack = heldBack
         self.trackers = trackers
+        self.folded = folded
     }
 }
 
@@ -50,14 +53,25 @@ public enum MailHTML: Sendable {
     /// - Every link gets `rel="noopener noreferrer"`.
     ///
     /// Every tag is written out fresh from what was read, so odd spelling cannot hide a tag from this cleaner.
-    public static func safe(_ html: String, allowRemote: Bool, cid: (String) -> String?) -> MailSafeHTML {
+    ///
+    /// - Parameter earlier: the mails that came before this one in its conversation. When the mail ends with a
+    ///   copy of one of them, the copy is put behind a button (see `MailQuotes`).
+    public static func safe(_ html: String, allowRemote: Bool, earlier: [MailQuoted] = [], cid: (String) -> String?) -> MailSafeHTML {
         var out = ""
         out.reserveCapacity(html.utf8.count)
         var held = 0
         var trackers = 0
         var skipping: (name: String, depth: Int)?
+        let pieces = MailMarkup.pieces(html)
+        let cut = MailQuotes.cut(pieces, earlier: earlier)
+        var folded = false
 
-        for piece in MailMarkup.pieces(html) {
+        for (index, piece) in pieces.enumerated() {
+            if index == cut, skipping == nil {
+                // The browser closes the box by itself where the element it stands in ends.
+                out += MailQuotes.fold
+                folded = true
+            }
             if let now = skipping {
                 switch piece {
                 case .open(let tag) where tag.name == now.name && !tag.selfClosing:
@@ -101,7 +115,8 @@ public enum MailHTML: Sendable {
                 out += write(tag, allowRemote: allowRemote, cid: cid, held: &held)
             }
         }
-        return MailSafeHTML(html: out, heldBack: held, trackers: trackers)
+        if folded { out += "</details>" }
+        return MailSafeHTML(html: out, heldBack: held, trackers: trackers, folded: folded)
     }
 
     /// The words of an HTML mail as plain text: no tags, no scripts or styles, one line per block.

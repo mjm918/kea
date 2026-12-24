@@ -116,6 +116,7 @@ struct MailPane: View {
 
             MailSenderRules()
             MailRulesSettings()
+            MailSignaturesSettings()
             MailRepliesSettings()
 
             Section {
@@ -246,12 +247,12 @@ struct MailPane: View {
         Picker("Desk", selection: Binding(get: { bound.wrappedValue.deskID ?? "" }, set: { bound.wrappedValue.deskID = $0.isEmpty ? nil : $0 })) {
             ForEach(app.desks) { desk in Label(desk.name, systemImage: Symbol.filled(desk.symbol)).tag(desk.id) }
         }
-        LabeledContent("Signature") {
-            TextEditor(text: bound.signature).font(.system(size: 13)).frame(width: 300, height: 60)
-                .scrollContentBackground(.hidden)
-                .padding(4)
-                .background(Color(nsColor: .textBackgroundColor), in: RoundedRectangle(cornerRadius: 6, style: .continuous))
-                .overlay(RoundedRectangle(cornerRadius: 6, style: .continuous).strokeBorder(Color.primary.opacity(0.15), lineWidth: 1))
+        Picker(selection: Binding(get: { mail.signature(for: account.id)?.id ?? "" }, set: { mail.prefs.signatureOf[account.id] = $0.isEmpty ? nil : $0 })) {
+            Text("None").tag("")
+            ForEach(mail.prefs.signatures) { Text($0.title).tag($0.id) }
+        } label: {
+            Text("Signature")
+            Text("New mail from this account starts with it. Make and change signatures under Signatures, further down.")
         }
         Toggle(isOn: Binding(get: { !bound.wrappedValue.quiet }, set: { bound.wrappedValue.quiet = !$0 })) {
             Text("Tell me about new mail of this account")

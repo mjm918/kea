@@ -1645,9 +1645,11 @@ enum DebugTools {
             // The window drawn by Kea itself into a file, for when the screen is locked and cannot be captured.
             // Glass and blur do not show this way; text, layout and web content do.
             // "path" draws the browser window; "path|Settings" draws the window with that word in its title.
-            let asked = value.split(separator: "|", maxSplits: 1).map(String.init)
+            // "path||webs" draws web content over the window, for pages that sit on a filled ground (a mail's white page).
+            let asked = value.split(separator: "|", maxSplits: 2, omittingEmptySubsequences: false).map(String.init)
             let value = asked.first ?? value
-            let picked = asked.count > 1 ? NSApp.windows.first { $0.isVisible && $0.title.localizedCaseInsensitiveContains(asked[1]) } : app.browser.window
+            let websOnTop = asked.count > 2 && asked[2] == "webs"
+            let picked = asked.count > 1 && !asked[1].isEmpty ? NSApp.windows.first { $0.isVisible && $0.title.localizedCaseInsensitiveContains(asked[1]) } : app.browser.window
             guard let window = picked, let view = window.contentView?.superview ?? window.contentView,
                   let bitmap = view.bitmapImageRepForCachingDisplay(in: view.bounds) else { return .error("No window") }
             view.cacheDisplay(in: view.bounds, to: bitmap)
@@ -1672,11 +1674,15 @@ enum DebugTools {
             // A plain ground stands in for the window's glass.
             (app.theme.scheme == .dark ? NSColor(white: 0.16, alpha: 1) : NSColor(white: 0.93, alpha: 1)).setFill()
             NSRect(origin: .zero, size: view.bounds.size).fill()
-            for (frame, shot) in shots {
-                let y = view.isFlipped ? view.bounds.height - frame.maxY : frame.minY
-                shot.draw(in: NSRect(x: frame.minX, y: y, width: frame.width, height: frame.height))
+            func drawWebs() {
+                for (frame, shot) in shots {
+                    let y = view.isFlipped ? view.bounds.height - frame.maxY : frame.minY
+                    shot.draw(in: NSRect(x: frame.minX, y: y, width: frame.width, height: frame.height))
+                }
             }
+            if !websOnTop { drawWebs() }
             image.draw(in: NSRect(origin: .zero, size: view.bounds.size))
+            if websOnTop { drawWebs() }
             NSGraphicsContext.restoreGraphicsState()
             guard let png = out.representation(using: .png, properties: [:]) else { return .error("No picture") }
             try? png.write(to: URL(fileURLWithPath: value))
@@ -1938,6 +1944,120 @@ enum DebugTools {
         case "pictures": if let last = mail.messages.last { mail.showPictures(last, always: part(1) == "always") }
         case "compose":
             mail.newMessage(to: MailDraftCodec.people(in: part(1)), subject: part(2), text: part(3))
+        case "rich", "sigrich":
+            // The styled text of the mail being written, driven the way typing and the format bar drive it.
+            // rich|type|words  rich|key|newline|tab|delete  rich|select|3|4  rich|find|words  rich|do|bold|italic|underline|strike|clear
+            // rich|font|Georgia  rich|size|18  rich|color|#d0342c  rich|link|kea.example  rich|list|bullet|number  rich|undo  rich|redo
+            // rich|paste (styled text from another app)  rich|html  rich|plain  rich|raw  rich|key_b (⌘B through Mail's keys)
+            // "sigrich|…" does the same to the signature open in Settings › Mail.
+            guard let format = what == "sigrich" ? DebugState.mailSignatureFormat : mail.composer?.format else { return ToolOutput("no mail is being written") }
+            guard let view = format.view, let storage = view.textStorage else { return ToolOutput("the text view is not there yet") }
+            let kept = what == "sigrich" ? NSAttributedString(attributedString: storage) : (mail.composer?.styled ?? NSAttributedString())
+            switch part(1) {
+            case "type": view.insertText(parts.dropFirst(2).joined(separator: "|"), replacementRange: view.selectedRange())
+            case "key":
+                switch part(2) {
+                case "newline": view.insertNewline(nil)
+                case "tab": view.insertTab(nil)
+                case "delete": view.deleteBackward(nil)
+                case "linebreak": view.insertLineBreak(nil)
+                case "left": view.moveLeft(nil)
+                case "right": view.moveRight(nil)
+                case "up": view.moveUp(nil)
+                case "down": view.moveDown(nil)
+                case "home": view.moveToBeginningOfLine(nil)
+                case "lineend": view.moveToEndOfLine(nil)
+                case "selleft": view.moveLeftAndModifySelection(nil)
+                case "selright": view.moveRightAndModifySelection(nil)
+                case "selup": view.moveUpAndModifySelection(nil)
+                case "fdelete": view.deleteForward(nil)
+                case "break": view.breakUndoCoalescing()
+                default: break
+                }
+            case "select": view.setSelectedRange(NSRange(location: min(Int(part(2)) ?? 0, storage.length), length: min(Int(part(3)) ?? 0, max(0, storage.length - (Int(part(2)) ?? 0)))))
+            case "find":
+                let found = (storage.string as NSString).range(of: part(2))
+                if found.location != NSNotFound { view.setSelectedRange(found) }
+            case "end": view.setSelectedRange(NSRange(location: storage.length, length: 0))
+            case "do":
+                switch part(2) {
+                case "bold": format.toggle(.bold)
+                case "italic": format.toggle(.italic)
+                case "underline": format.toggle(.underline)
+                case "strike": format.toggle(.strike)
+                case "clear": format.clear()
+                default: break
+                }
+            case "font": format.setFont(part(2).isEmpty ? nil : part(2))
+            case "size": format.setSize(Double(part(2)) ?? MailFonts.plainSize)
+            case "color": format.setColor(part(2).isEmpty ? nil : part(2))
+            case "link": format.setLink(part(2).isEmpty ? nil : part(2))
+            case "picture": note = "picture=\(format.addPicture(URL(fileURLWithPath: part(2)))) "
+            case "picsize": format.setPictureWidth(Int(part(2)) ?? 160)
+            case "list": format.toggleList(part(2) == "number" ? .number : .bullet)
+            case "wait":
+                // Lets the app's own loop come round, as it does between two key presses.
+                // "wait|300|event" also puts an event of no meaning through the app, as a key press or a click would be one.
+                if part(3) == "event", let event = NSEvent.otherEvent(with: .applicationDefined, location: .zero, modifierFlags: [], timestamp: ProcessInfo.processInfo.systemUptime,
+                                                                       windowNumber: 0, context: nil, subtype: 0, data1: 0, data2: 0) {
+                    NSApp.postEvent(event, atStart: false)
+                }
+                try? await Task.sleep(for: .milliseconds(Int(part(2)) ?? 300))
+            case "undo": view.undoManager?.undo()
+            case "redo": view.undoManager?.redo()
+            case "focus": view.window?.makeFirstResponder(view)
+            case "paste":
+                // What another app would put on the clipboard: its own font, a colour, a big size, a picture.
+                let made = NSMutableAttributedString(string: "Pasted ", attributes: [.font: NSFont(name: "Papyrus", size: 31) ?? NSFont.systemFont(ofSize: 31), .foregroundColor: NSColor.black])
+                made.append(NSAttributedString(string: "bold", attributes: [.font: NSFont(name: "Georgia-Bold", size: 16) ?? NSFont.boldSystemFont(ofSize: 16), .foregroundColor: NSColor.systemRed, .backgroundColor: NSColor.yellow]))
+                made.append(NSAttributedString(attachment: NSTextAttachment()))
+                made.append(NSAttributedString(string: " end", attributes: [.font: NSFont(name: "Helvetica", size: 12) ?? NSFont.systemFont(ofSize: 12), .underlineStyle: 1]))
+                let board = NSPasteboard(name: NSPasteboard.Name("kea.test.rich"))
+                board.clearContents()
+                board.setData(made.rtf(from: NSRange(location: 0, length: made.length)), forType: .rtf)
+                note = "pasted=\(view.readSelection(from: board, type: .rtf)) "
+            case "html": return ToolOutput(MailRichCodec.rich(kept).html())
+            case "plain": return ToolOutput(MailRichCodec.rich(kept).plain)
+            case "frames":
+                // "frames|/path.png" also draws the text box alone into a file.
+                var drawn = ""
+                if !part(2).isEmpty, let box = view.enclosingScrollView, let bitmap = box.bitmapImageRepForCachingDisplay(in: box.bounds) {
+                    box.cacheDisplay(in: box.bounds, to: bitmap)
+                    try? bitmap.representation(using: .png, properties: [:])?.write(to: URL(fileURLWithPath: part(2)))
+                    drawn = " drawn"
+                }
+                let used = view.layoutManager.flatMap { manager in view.textContainer.map { manager.usedRect(for: $0) } } ?? .zero
+                return ToolOutput("text=\(view.frame) visible=\(view.visibleRect) hidden=\(view.isHiddenOrHasHiddenAncestor) alpha=\(view.alphaValue) layer=\(view.wantsLayer) used=\(used) scroll=\(view.enclosingScrollView?.frame ?? .zero) content=\(view.enclosingScrollView?.contentSize ?? .zero) container=\(view.textContainer?.size ?? .zero) inset=\(view.textContainerInset) color=\(view.textColor.map { String(describing: $0) } ?? "-") window=\(view.window?.title ?? "-")\(drawn)")
+            case "raw": return ToolOutput(storage.string.replacingOccurrences(of: "\n", with: "⏎").replacingOccurrences(of: "\t", with: "⇥"))
+            default: break
+            }
+            format.refresh()
+            let now = what == "sigrich" ? NSAttributedString(attributedString: storage) : (mail.composer?.styled ?? NSAttributedString())
+            let rich = MailRichCodec.rich(now)
+            let lines = rich.paragraphs.map { paragraph -> String in
+                let runs = paragraph.runs.map { run -> String in
+                    var marks = ""
+                    if run.bold { marks += "B" }
+                    if run.italic { marks += "I" }
+                    if run.underline { marks += "U" }
+                    if run.strike { marks += "S" }
+                    if let font = run.font { marks += " " + font }
+                    if let size = run.size { marks += " \(MailFormatBar.words(size))" }
+                    if let color = run.color { marks += " " + color }
+                    if let link = run.link { marks += " →" + link }
+                    if let picture = run.picture { marks += " picture \(picture.width)x\(picture.height)" }
+                    return marks.isEmpty ? "“\(run.text)”" : "“\(run.text)”[\(marks.trimmingCharacters(in: .whitespaces))]"
+                }
+                return (paragraph.list == .none ? "" : (paragraph.list == .bullet ? "• " : "# ")) + runs.joined(separator: " ")
+            }
+            let selected = view.selectedRange()
+            let undo = view.undoManager
+            note += "undo(level=\(undo?.groupingLevel ?? -1) can=\(undo?.canUndo ?? false) byEvent=\(undo?.groupsByEvent ?? false) mode=\(RunLoop.current.currentMode?.rawValue ?? "-") modal=\(NSApp.modalWindow.map { $0.title.isEmpty ? String(describing: type(of: $0)) : $0.title } ?? "-") main=\(Thread.isMainThread)) "
+            return ToolOutput("""
+            \(note)sel=\(selected.location),\(selected.length) cursor: \(format.bold ? "B" : "-")\(format.italic ? "I" : "-")\(format.underline ? "U" : "-")\(format.strike ? "S" : "-") \
+            font=\(format.font ?? "Default") pic=\(format.pictureWidth.map(String.init) ?? "-") size=\(MailFormatBar.words(format.size)) color=\(format.color ?? "-") list=\(format.list.rawValue) link=\(format.link ?? "-") editing=\(format.editing) plain=\(rich.isPlain) synced=\(storage.isEqual(to: now))
+            \(lines.joined(separator: "\n"))
+            """)
         case "send":
             guard let composer = mail.composer, let out = composer.outgoing(sendAt: Date().addingTimeInterval(Double(part(1)) ?? Double(mail.prefs.undoSeconds))) else {
                 return .error("No mail is being written, or it has no one to go to.")
@@ -2011,6 +2131,24 @@ enum DebugTools {
             }
         case "outside":  // "outside|1": the first account lets AI outside this Mac read its mail; "outside|0|Home": the one by that name
             if var one = part(2).isEmpty ? mail.accounts.first : mail.accounts.first(where: { $0.name == part(2) }) { one.claude = part(1) == "1"; mail.update(one) }
+        case "sig":
+            // The saved signatures. sig|list  sig|add|name|plain lines  sig|keep|name (the text of the mail being written becomes one)
+            // sig|default|account|name ("" for none)  sig|use|name (in the mail being written, "" for none)  sig|open|name (Settings shows it)
+            // sig|remove|name  sig|from|account (the mail being written goes out from that account)
+            func named(_ name: String) -> MailSignature? { mail.prefs.signatures.first { $0.name == name } }
+            switch part(1) {
+            case "add": mail.prefs.signatures.append(MailSignature(name: part(2), rich: MailRichText(plain: parts.dropFirst(3).joined(separator: "|").replacingOccurrences(of: "\\n", with: "\n"))))
+            case "keep": if let composer = mail.composer { mail.prefs.signatures.append(MailSignature(name: part(2), rich: MailRichCodec.rich(composer.styled), pictures: MailRichCodec.pictures(in: composer.styled))) }
+            case "default": if let account = mail.accounts.first(where: { $0.name == part(2) }) { mail.prefs.signatureOf[account.id] = named(part(3))?.id }
+            case "use": mail.composer?.useSignature(named(part(2)))
+            case "open": DebugState.mailSignatureOpen = part(2).isEmpty ? nil : part(2)
+            case "remove": if let found = named(part(2)) { mail.removeSignature(found.id) }
+            case "from": if let account = mail.accounts.first(where: { $0.name == part(2) }) { mail.composer?.switchAccount(account.id) }
+            default: break
+            }
+            let all = mail.prefs.signatures.map { "\($0.name)[\($0.page == nil ? "plain" : "styled")\($0.pictures.isEmpty ? "" : ", \($0.pictures.count) picture, \($0.pictures.map(\.data.count).reduce(0, +)) bytes")]: \($0.text.replacingOccurrences(of: "\n", with: "⏎"))" }
+            let defaults = mail.accounts.map { "\($0.name)→\(mail.signature(for: $0.id)?.name ?? "-")" }
+            return ToolOutput("signatures: \(all.joined(separator: " | "))\ndefaults: \(defaults.joined(separator: " "))\nin mail: \(mail.signature(mail.composer?.signature)?.name ?? "-") from=\(mail.composer?.from?.name ?? "-")")
         case "account_open": DebugState.mailAccountOpen = part(1).isEmpty ? nil : part(1)  // "account_open|work": Settings › Mail shows that account's details when it opens
         case "open_to":  // which accounts' mail the Assistant, and an agent from outside, would be handed now
             if let client = AIHub.shared.assistantClient() { app.assistant.take(client) }
@@ -2145,6 +2283,8 @@ enum DebugTools {
         case "picked":
             let found = mail.found.map { "said=\($0.said) count=\($0.count) note=\($0.note) byModel=\($0.byModel) busy=\($0.busy)" } ?? "-"
             return ToolOutput("picked=\(mail.selectedRows.map(\.latest.subject)) acting=\(mail.actingRows.count) done=\(mail.done?.words ?? "-") left=\(mail.doneSecondsLeft) held=\(mail.store.heldCount) place=\(mail.place.title) list=\(mail.threads.map(\.latest.subject))\nfound: \(found)")
+        case "perf":  // "perf|fill|2000", "perf|churn|20", "perf|scroll|0|4", "perf|open|3", "perf|idle|5": how Mail feels, in numbers
+            note = await MailPerfTools.run(Array(parts.dropFirst())) + "\n"
         case "sort_log":
             let by = mail.store.inboxMail(limit: 60).map { "\($0.subject.prefix(34)) = \($0.kind) by '\(mail.store.kindBy($0.id))' asks=\($0.asks ? 1 : 0) why=“\(mail.store.sortNote($0.id).why)”" }.joined(separator: "\n")
             let all = mail.accounts.map(\.id)
@@ -2521,6 +2661,10 @@ final class CannedModel: LineTransport, @unchecked Sendable {
     static var mailJudgeLog: [String] = []
     /// The account whose details Settings › Mail shows when it opens, by name.
     static var mailAccountOpen: String?
+    static var mailSignatureOpen: String?
+    /// Mails opened in the reader list everybody on them, as after a click on the line of people.
+    static var mailPeopleOpen = false
+    static var mailSignatureFormat: MailFormatter?
     /// What a tool answered the Assistant in a test.
     static var toolAnswer = ""
     /// Tests answer "yes" to Mail's "are you sure" questions, which would stop a test in its tracks.

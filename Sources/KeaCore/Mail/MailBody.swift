@@ -98,6 +98,8 @@ public struct MailBody: Equatable, Sendable {
     public var invite: MailInvite?
     /// Days and times the mail speaks of, to put in the calendar.
     public var dates: [MailFoundDate] = []
+    /// The mail ends with a copy of an earlier mail of its conversation. The page keeps it behind a button.
+    public var foldedQuote = false
     /// Set when the mail's text could not be shown, with why.
     public var missing: String?
 
@@ -112,11 +114,14 @@ public struct MailBody: Equatable, Sendable {
         let style = plain
             ? "html{color-scheme:light dark}body{font:13px/1.55 -apple-system,system-ui,sans-serif;margin:0;padding:0;background:transparent;color:CanvasText;white-space:pre-wrap;word-wrap:break-word;overflow-wrap:anywhere}a{color:LinkText}blockquote{margin:6px 0 6px 0;padding-left:10px;border-left:2px solid color-mix(in srgb,CanvasText 22%,transparent);color:color-mix(in srgb,CanvasText 62%,transparent)}"
             : "html{color-scheme:light}body{font:13px/1.5 -apple-system,system-ui,sans-serif;margin:0;padding:12px;background:#fff;color:#1d1d1f;word-wrap:break-word;overflow-wrap:anywhere}img{max-width:100%;height:auto}table{max-width:100%}a{color:#0a66d8}pre{white-space:pre-wrap}blockquote{margin:6px 0;padding-left:10px;border-left:2px solid #d2d2d7;color:#6e6e73}"
-        return "<!doctype html><html><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width\"><style>\(style)</style></head><body>\(inner)</body></html>"
+        return "<!doctype html><html><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width\"><style>\(style)\(MailQuotes.style)</style></head><body>\(inner)</body></html>"
     }
 
     /// A mail's plain text as a page: links can be clicked, quoted lines stand back.
-    static func pageFromText(_ text: String) -> String {
+    ///
+    /// - Parameter earlier: the mails before this one in its conversation. A copy of one of them at the end
+    ///   of the text is put behind a button.
+    static func pageFromText(_ text: String, earlier: [MailQuoted] = []) -> String {
         var out = ""
         var quoted: [String] = []
         func flush() {
@@ -124,7 +129,15 @@ public struct MailBody: Equatable, Sendable {
             out += "<blockquote>" + quoted.joined(separator: "\n") + "</blockquote>"
             quoted = []
         }
-        for line in text.replacingOccurrences(of: "\r\n", with: "\n").components(separatedBy: "\n") {
+        let lines = text.replacingOccurrences(of: "\r\n", with: "\n").components(separatedBy: "\n")
+        let cut = MailQuotes.cut(lines: lines, earlier: earlier)
+        for (index, line) in lines.enumerated() {
+            if index == cut {
+                flush()
+                // The empty lines over the quote go: the button stands right under the mail's own words.
+                while out.hasSuffix("\n\n") { out.removeLast() }
+                out += MailQuotes.fold
+            }
             if line.hasPrefix(">") {
                 var rest = Substring(line)
                 while rest.hasPrefix(">") { rest = rest.dropFirst(); if rest.hasPrefix(" ") { rest = rest.dropFirst() } }
@@ -135,6 +148,7 @@ public struct MailBody: Equatable, Sendable {
             }
         }
         flush()
+        if cut != nil { out += "</details>" }
         return out
     }
 
@@ -161,7 +175,9 @@ public struct MailBody: Equatable, Sendable {
     ///   - own: the person's own addresses.
     ///   - trusted: the names their mail provider signs its sender checks with.
     ///   - knownDomains: domains they write to, to spot look-alikes.
-    public static func read(_ raw: Data, mail: MailRow, allowRemote: Bool, own: [String], trusted: [String], knownDomains: [String]) -> MailBody {
+    ///   - earlier: the mails before this one in its conversation. A copy of one of them at the end of the mail is folded away.
+    public static func read(_ raw: Data, mail: MailRow, allowRemote: Bool, own: [String], trusted: [String], knownDomains: [String],
+                            earlier: [MailQuoted] = []) -> MailBody {
         let message = MIMEMessage.parse(raw)
         let facts = MailDigest.facts(of: message, own: own, date: mail.date)
         var body = MailBody()
@@ -171,7 +187,7 @@ public struct MailBody: Equatable, Sendable {
         if let html = message.html, !html.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             // Pictures that travel inside the mail are shown from the mail itself; nothing is fetched for them.
             let inline = message.partsByContentID
-            let safe = MailHTML.safe(html, allowRemote: allowRemote) { id in
+            let safe = MailHTML.safe(html, allowRemote: allowRemote, earlier: earlier) { id in
                 guard let part = inline[id], part.contentType.lowercased().hasPrefix("image/"), part.contentType.lowercased() != "image/svg+xml",
                       part.body.count <= 6_000_000 else { return nil }
                 let bytes = MIMECoding.decode(part.body, transferEncoding: part.transferEncoding)
@@ -180,9 +196,12 @@ public struct MailBody: Equatable, Sendable {
             body.html = page(safe.html, plain: false)
             body.heldPictures = safe.heldBack
             body.trackers = safe.trackers
+            body.foldedQuote = safe.folded
         } else {
-            body.html = page(pageFromText(message.text), plain: true)
+            let made = pageFromText(message.text, earlier: earlier)
+            body.html = page(made, plain: true)
             body.isPlain = true
+            body.foldedQuote = made.contains(MailQuotes.fold)
         }
 
         // Mail in Sent and Drafts is your own. Everything else is checked, also when it says it is from you.

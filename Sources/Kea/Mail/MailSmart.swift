@@ -244,7 +244,7 @@ enum MailSmart {
     }
 
     private static func notes(_ composer: MailComposer) -> String {
-        let signature = composer.from?.signature ?? ""
+        let signature = composer.signatureIn
         var text = composer.text
         if !signature.isEmpty { text = text.replacingOccurrences(of: signature, with: "") }
         return text.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -296,7 +296,7 @@ enum MailSmart {
             do {
                 let name = composer.from?.displayName ?? ""
                 let made = try await run(prompt, instructions: "You write a mail for the user\(name.isEmpty ? "" : ", whose name is \(name)"). Write only the body, as plain text: no subject line, no signature block. The mail says what the user noted it has to say, and nothing more. The user's earlier mail only shows how they write: take its greeting, length, tone and sign-off, never its content. Simple words." + guardLine, maker: maker)
-                let signature = composer.from?.signature ?? ""
+                let signature = composer.signatureIn
                 if composer.writtenFrom == nil { composer.writtenFrom = rough }
                 composer.writtenBy = maker.label
                 var body = made.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -320,7 +320,7 @@ enum MailSmart {
 
     static func putNotesBack(_ composer: MailComposer) {
         guard let rough = composer.writtenFrom else { return }
-        let signature = composer.from?.signature ?? ""
+        let signature = composer.signatureIn
         composer.text = rough + (signature.isEmpty ? "" : "\n\n" + signature)
         composer.writtenFrom = nil
     }
@@ -874,10 +874,15 @@ final class MailIndexing {
         guard store.isOpen else { return }
         task = Task.detached(priority: .utility) { [weak self] in
             // First the word index that knows a word in its other forms: mail saved before it was there is read into it.
-            while !Task.isCancelled, store.fillStems() { try? await Task.sleep(nanoseconds: 15_000_000) }
+            // Both indexes are made between your scrolls and clicks, not under them.
+            while !Task.isCancelled, store.fillStems() {
+                try? await Task.sleep(nanoseconds: 15_000_000)
+                await MailTouch.quiet(after: 1, longest: 10)
+            }
             var last: Int64 = -1
             var counted = Date.distantPast
             while !Task.isCancelled, MailMeaning.ready {
+                await MailTouch.quiet(after: 1, longest: 10)
                 // On battery only the last two months: all the old mail waits until the Mac is on power.
                 let since = await MailModel.onBattery ? Date().addingTimeInterval(-60 * 86400) : nil
                 let batch = store.withoutMeaning(limit: 48, since: since)

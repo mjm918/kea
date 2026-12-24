@@ -24,6 +24,8 @@ struct MailPrefs: Codable, Equatable {
     var listGroup = "day"
     /// Rows of three lines ("roomy") or two ("compact").
     var listSize = "roomy"
+    /// An open conversation shows its newest mail first. Off: the oldest first, the way it was written.
+    var newestFirst = false
     /// Groups the person made by saying what goes in them.
     var groups: [MailGroup] = []
     /// Sorts of mail Kea knows by itself ("receipt") that are taken off the sidebar.
@@ -48,6 +50,12 @@ struct MailPrefs: Codable, Equatable {
     var rules: [MailRule] = []
     /// Answers you send often, to drop into a mail with one click.
     var replies: [MailSavedReply] = []
+    /// Lines to put under a mail, each with its own styles.
+    var signatures: [MailSignature] = []
+    /// The signature each account starts its mail with: account to signature. No entry means none.
+    var signatureOf: [String: String] = [:]
+    /// The accounts whose old plain signature was already made a saved one.
+    var signaturesMoved: [String] = []
     /// A short card each morning: what came overnight and what waits for you.
     var morningBrief = true
     /// The day the last morning card was made for, so there is one a day.
@@ -72,6 +80,7 @@ struct MailPrefs: Codable, Equatable {
         soundInFront = try c.decodeIfPresent(Bool.self, forKey: .soundInFront) ?? false
         listGroup = try c.decodeIfPresent(String.self, forKey: .listGroup) ?? "day"
         listSize = try c.decodeIfPresent(String.self, forKey: .listSize) ?? "roomy"
+        newestFirst = try c.decodeIfPresent(Bool.self, forKey: .newestFirst) ?? false
         groups = try c.decodeIfPresent([MailGroup].self, forKey: .groups) ?? []
         kindsHidden = try c.decodeIfPresent([String].self, forKey: .kindsHidden) ?? []
         kindsOut = try c.decodeIfPresent([String].self, forKey: .kindsOut) ?? []
@@ -86,6 +95,9 @@ struct MailPrefs: Codable, Equatable {
         fastmailClientID = try c.decodeIfPresent(String.self, forKey: .fastmailClientID) ?? ""
         rules = ((try? c.decodeIfPresent([MailRule].self, forKey: .rules)) ?? nil) ?? []
         replies = ((try? c.decodeIfPresent([MailSavedReply].self, forKey: .replies)) ?? nil) ?? []
+        signatures = ((try? c.decodeIfPresent([MailSignature].self, forKey: .signatures)) ?? nil) ?? []
+        signatureOf = ((try? c.decodeIfPresent([String: String].self, forKey: .signatureOf)) ?? nil) ?? [:]
+        signaturesMoved = ((try? c.decodeIfPresent([String].self, forKey: .signaturesMoved)) ?? nil) ?? []
         morningBrief = try c.decodeIfPresent(Bool.self, forKey: .morningBrief) ?? true
         briefDay = try c.decodeIfPresent(String.self, forKey: .briefDay) ?? ""
     }
@@ -95,7 +107,7 @@ struct MailPrefs: Codable, Equatable {
 
 /// A list you can pick in the Mail sidebar.
 /// A way to narrow the list on screen.
-enum MailFilter: String, CaseIterable {
+enum MailFilter: String, CaseIterable, Sendable {
     case all, unread, files, people
 
     /// The row in the filter menu.
@@ -119,7 +131,7 @@ enum MailFilter: String, CaseIterable {
     }
 }
 
-enum MailPlace: Hashable {
+enum MailPlace: Hashable, Sendable {
     case inbox(String?)
     case needsReply, waiting, snoozed, sendLater, followUps
     case kind(String)
@@ -395,9 +407,11 @@ final class MailModel {
             accounts = saved.accounts
             prefs = saved.prefs
         }
+        moveOldSignatures()
         syncPins()
         MailNotices.start()
         MailActions.clearOpened()
+        MailTouch.watch()
         // With the saved mail shut there is nowhere to put mail: wait for the lock to open.
         guard store.isOpen else { return }
         begin()
@@ -499,6 +513,7 @@ final class MailModel {
         Self.keep(secret, for: account.id)
         store.admit(account: account.id)
         accounts.append(account)
+        moveOldSignatures()
         saveFile()
         connect(account)
         reload()
@@ -526,6 +541,8 @@ final class MailModel {
         let session = sessions.removeValue(forKey: account.id)
         Task { await session?.stop() }
         accounts.removeAll { $0.id == account.id }
+        prefs.signatureOf[account.id] = nil
+        prefs.signaturesMoved.removeAll { $0 == account.id }
         Self.keep(MailSecret(), for: account.id)
         store.forget(account: account.id)
         health[account.id] = nil
@@ -578,11 +595,16 @@ final class MailModel {
         }
     }
 
+    #if DEBUG
+    /// As if a server told of a change, for tests.
+    func debugHeard(_ change: MailChange) { heard(change) }
+    #endif
+
     private func heard(_ change: MailChange) {
         switch change {
         case .lists:
             MailTies.shared.changed()
-            reload()
+            reloadSoon()
         case .newMail(let account, let ids):
             newMail(ids, account: account)
         case .status(let account, let status):
@@ -599,8 +621,11 @@ final class MailModel {
             oldCame()
         case .body(let id):
             MailIndexing.shared.kick()
-            bodies[id] = nil
-            if messages.contains(where: { $0.id == id }) { loadOpen(keep: true) }
+            // A mail the reader could not show is read again now that its text is here. One that shows already stays.
+            if bodies[id]?.missing != nil {
+                bodies[id] = nil
+                if messages.contains(where: { $0.id == id }) { loadOpen(keep: true) }
+            }
             reloadSoon()
         }
     }
@@ -625,6 +650,8 @@ final class MailModel {
     }
 
     @ObservationIgnored private var reloadTask: Task<Void, Never>?
+    /// Goes up with every refresh done at once: a quiet refresh that was under way then is thrown away.
+    @ObservationIgnored private var reloadTurn = 0
     /// What the inbox looked like when the groups last took in new mail.
     @ObservationIgnored var groupStamp = ""
     /// The Mac's model is being asked which mail fits a group.
@@ -656,72 +683,149 @@ final class MailModel {
     /// The card for making or changing a group, while it is open.
     var grouping: MailGroupDraft?
 
-    /// Many small changes in a row (a sync filling in bodies) reload the lists once.
+    /// Changes that nobody asked for by hand (a sync filling in bodies, old mail coming in, a model sorting)
+    /// show in the lists a moment later, all at once. The store is read away from the screen's work, and only
+    /// what really changed is given to the views: with a great deal of mail a read takes long enough to feel.
     func reloadSoon() {
-        reloadTask?.cancel()
+        guard reloadTask == nil else { return }
         reloadTask = Task { [weak self] in
-            try? await Task.sleep(nanoseconds: 250_000_000)
+            try? await Task.sleep(nanoseconds: 300_000_000)
+            // Not in the middle of a scroll or of typing: the list would stutter under the hand.
+            var waited = 0
+            while MailTouch.justNow, waited < 25 {
+                try? await Task.sleep(nanoseconds: 100_000_000)
+                waited += 1
+            }
+            guard !Task.isCancelled, let self else { return }
+            guard self.place != .search else {
+                self.reloadTask = nil
+                self.reload()
+                return
+            }
+            let ask = self.listAsk(), store = self.store, turn = self.reloadTurn
+            let answer = await Task.detached(priority: .userInitiated) { MailModel.read(ask, store: store, rows: nil) }.value
             guard !Task.isCancelled else { return }
-            self?.reload()
+            self.reloadTask = nil
+            // Something was done by hand meanwhile, or another list is shown: what was read is old.
+            guard turn == self.reloadTurn, ask == self.listAsk() else {
+                self.reloadSoon()
+                return
+            }
+            self.groupNewMail()
+            self.apply(answer)
         }
     }
 
-    func reload() {
-        outbox = store.outbox()
-        groupNewMail()
-        if place != .search, found != nil { found = nil; findPlan = nil; closeIDs = [] }
-        if let query = query(for: place) {
-            var rows = place == .search ? searchRows() : store.threads(query, limit: 400)
-            unsubscribes = 0
-            if place == .role("sent") {
+    /// What a refresh of the lists asks the store.
+    struct ListAsk: Equatable, Sendable {
+        var place: MailPlace
+        var query: MailListQuery?
+        var filter: MailFilter
+        var showsUnsubscribes: Bool
+        var accounts: [String]
+        var groups: [String]
+        var waitingDays: Int
+        var undoSeconds: Int
+        var openID: String?
+        var withTrash: Bool
+    }
+
+    /// What it gets back.
+    struct ListAnswer: Sendable {
+        var outbox: [MailOutgoing] = []
+        var threads: [MailThreadRow] = []
+        var unfiltered = 0
+        var unsubscribes = 0
+        var needsReply: Set<String> = []
+        var counts: [MailPlace: Int] = [:]
+        var followUps: [MailFollowUp] = []
+        var screenerCount = 0
+        /// The mails of the open conversation.
+        var open: [MailRow]?
+    }
+
+    private func listAsk() -> ListAsk {
+        ListAsk(place: place, query: query(for: place), filter: filter, showsUnsubscribes: showsUnsubscribes, accounts: accounts.map(\.id),
+                groups: prefs.groups.map(\.id), waitingDays: prefs.waitingDays, undoSeconds: prefs.undoSeconds, openID: openID,
+                withTrash: place == .role("trash") || place == .role("junk"))
+    }
+
+    /// Reads the lists. Nothing here touches the model: it can run on any thread.
+    /// - Parameter rows: the list itself when it was made another way (a search).
+    nonisolated static func read(_ ask: ListAsk, store: MailStore, rows given: [MailThreadRow]?) -> ListAnswer {
+        var answer = ListAnswer()
+        answer.outbox = store.outbox()
+        if let query = ask.query {
+            var rows = given ?? store.threads(query, limit: 400)
+            if ask.place == .role("sent") {
                 let asks: (MailThreadRow) -> Bool = { $0.count == 1 && MailUnsubscribe.isRequest($0.latest) }
-                unsubscribes = rows.filter(asks).count
-                if !showsUnsubscribes { rows.removeAll(where: asks) }
+                answer.unsubscribes = rows.filter(asks).count
+                if !ask.showsUnsubscribes { rows.removeAll(where: asks) }
             }
-            unfiltered = rows.count
-            switch filter {
+            answer.unfiltered = rows.count
+            switch ask.filter {
             case .all: break
             case .unread: rows = rows.filter { $0.unread > 0 }
             case .files: rows = rows.filter(\.hasAttachments)
             case .people: rows = rows.filter { $0.latest.kind == "person" }
             }
-            threads = rows
-        } else {
-            threads = []
-            unfiltered = 0
-            unsubscribes = 0
+            answer.threads = rows
         }
-        if !selection.isEmpty { selection.formIntersection(Set(threads.map(\.id))) }
-        if found != nil { found?.count = threads.count }
-        if case .inbox = place {
-            needsReply = Set(store.threads(.needsReply, limit: 100).map(\.id))
-        } else {
-            needsReply = []
-        }
+        if case .inbox = ask.place { answer.needsReply = Set(store.threads(.needsReply, limit: 100).map(\.id)) }
         var next: [MailPlace: Int] = [:]
         // One look at the unread mail gives the number for every inbox.
         let unreadIn = store.unreadInboxes()
         next[.inbox(nil)] = unreadIn.values.reduce(0, +)
-        for account in accounts { next[.inbox(account.id)] = unreadIn[account.id] ?? 0 }
+        for account in ask.accounts { next[.inbox(account)] = unreadIn[account] ?? 0 }
         next[.needsReply] = store.count(.needsReply)
-        next[.waiting] = store.count(.waiting(olderThan: Double(prefs.waitingDays) * 86400))
+        next[.waiting] = store.count(.waiting(olderThan: Double(ask.waitingDays) * 86400))
         next[.snoozed] = store.count(.snoozed)
-        next[.sendLater] = outbox.filter { $0.state != "draft" && ($0.sendAt.timeIntervalSinceNow > Double(prefs.undoSeconds) + 1 || $0.state == "failed") }.count
-        followUps = store.followUps()
-        next[.followUps] = followUps.filter(\.isDue).count
+        next[.sendLater] = answer.outbox.filter { $0.state != "draft" && ($0.sendAt.timeIntervalSinceNow > Double(ask.undoSeconds) + 1 || $0.state == "failed") }.count
+        answer.followUps = store.followUps()
+        next[.followUps] = answer.followUps.filter(\.isDue).count
         next[.kind("newsletter")] = store.count(.kind("newsletter", account: nil), unreadOnly: true)
-        for group in prefs.groups { next[.group(group.id)] = store.count(.group(group.id), unreadOnly: true) }
-        next[.role("drafts")] = store.count(.role("drafts", account: nil)) + outbox.filter { $0.state == "draft" }.count
-        counts = next
-        unread = next[.inbox(nil)] ?? 0
-        screenerCount = store.count(.screener)
-        if let openID, !threads.contains(where: { $0.id == openID }), composer == nil {
-            // The open conversation left this list (archived, or answered): the reader keeps showing it until you move on.
-            loadOpen(keep: true)
-        } else if openID != nil {
-            loadOpen(keep: true)
+        for group in ask.groups { next[.group(group)] = store.count(.group(group), unreadOnly: true) }
+        next[.role("drafts")] = store.count(.role("drafts", account: nil)) + answer.outbox.filter { $0.state == "draft" }.count
+        answer.counts = next
+        answer.screenerCount = store.count(.screener)
+        if let openID = ask.openID {
+            let parts = openID.split(separator: "\u{1}", maxSplits: 1).map(String.init)
+            if parts.count == 2 { answer.open = store.messages(thread: parts[1], account: parts[0], withTrash: ask.withTrash) }
+        }
+        return answer
+    }
+
+    /// Gives the views what was read. A list that did not change is left alone, so nothing is drawn again for it.
+    private func apply(_ answer: ListAnswer) {
+        if outbox != answer.outbox { outbox = answer.outbox }
+        if threads != answer.threads { threads = answer.threads }
+        if unfiltered != answer.unfiltered { unfiltered = answer.unfiltered }
+        if unsubscribes != answer.unsubscribes { unsubscribes = answer.unsubscribes }
+        if !selection.isEmpty { selection.formIntersection(Set(threads.map(\.id))) }
+        if found != nil, found?.count != threads.count { found?.count = threads.count }
+        if needsReply != answer.needsReply { needsReply = answer.needsReply }
+        if followUps != answer.followUps { followUps = answer.followUps }
+        if counts != answer.counts { counts = answer.counts }
+        let inboxes = answer.counts[.inbox(nil)] ?? 0
+        if unread != inboxes { unread = inboxes }
+        if screenerCount != answer.screenerCount { screenerCount = answer.screenerCount }
+        // The open conversation may have left this list (archived, or answered): the reader keeps showing it
+        // until you move on.
+        if openID != nil, let open = answer.open {
+            if messages != open { messages = open }
+            for mail in open where expanded.contains(mail.id) { loadBody(mail) }
         }
         MailNotices.settle()
+    }
+
+    func reload() {
+        // What a quiet refresh is reading right now is older than this.
+        reloadTurn += 1
+        reloadTask?.cancel()
+        reloadTask = nil
+        groupNewMail()
+        if place != .search, found != nil { found = nil; findPlan = nil; closeIDs = [] }
+        apply(Self.read(listAsk(), store: store, rows: place == .search ? searchRows() : nil))
     }
 
     private func searchChanged() {
@@ -790,6 +894,7 @@ final class MailModel {
         guard parts.count == 2 else { return }
         let all = store.messages(thread: parts[1], account: parts[0], withTrash: place == .role("trash") || place == .role("junk"))
         messages = all
+        MailPerf.mark("conversation read: \(all.count) mails")
         if !keep {
             // The newest mail opens, and every mail you have not read yet.
             expanded = Set(all.filter { !$0.seen }.map(\.id))
@@ -804,31 +909,59 @@ final class MailModel {
         if expanded.contains(mail.id) { expanded.remove(mail.id) } else { expanded.insert(mail.id); loadBody(mail) }
     }
 
+    /// Shows a mail of the open conversation in full.
+    func unfold(_ mail: MailRow) {
+        guard !expanded.contains(mail.id) else { return }
+        expanded.insert(mail.id)
+        loadBody(mail)
+    }
+
+    /// Every mail of the open conversation in full, or only its newest.
+    func unfoldAll(_ all: Bool) {
+        if all {
+            expanded = Set(messages.map(\.id))
+            messages.forEach(loadBody)
+        } else {
+            expanded = Set(messages.last.map { [$0.id] } ?? [])
+        }
+    }
+
     /// Reads a mail's source into what the reader shows. Fetches it first when it is not on this Mac yet.
+    /// The reading (opening the locked file, taking the mail apart, cleaning its page) is done away from the
+    /// screen's work.
     func loadBody(_ mail: MailRow) {
         guard bodies[mail.id] == nil, !loading.contains(mail.id) else { return }
         loading.insert(mail.id)
-        let store = store, prefs = prefs, own = ownAddresses
+        let store = store, own = ownAddresses
         let session = sessions[mail.account]
         let trusted = account(mail.account)?.trustedServers ?? []
-        let allowed = !prefs.blockRemote || store.picturesAllowed(for: mail.from.address) || picturesOnce.contains(mail.id)
+        let open = !prefs.blockRemote || picturesOnce.contains(mail.id)
+        // The mails before it in the conversation: a copy of one of them at the end of this mail is folded away.
+        let before = messages.contains { $0.id == mail.id } ? messages.filter { $0.id != mail.id && $0.date <= mail.date } : []
+        let read: @Sendable () -> MailBody? = {
+            guard let raw = store.raw(id: mail.id) else { return nil }
+            let row = store.message(id: mail.id) ?? mail
+            let earlier = before.compactMap { one -> MailQuoted? in
+                let words = store.words(of: one.id, limit: 600)
+                return words.isEmpty ? nil : MailQuoted(text: words, from: one.from)
+            }
+            return MailBody.read(raw, mail: row, allowRemote: open || store.picturesAllowed(for: mail.from.address), own: own, trusted: trusted,
+                                 knownDomains: store.knownDomains(), earlier: earlier)
+        }
+        MailPerf.mark("mail \(mail.id) asked for")
+        // The reading starts now, while the window is still busy drawing the conversation.
+        let first = Task.detached(priority: .userInitiated, operation: read)
         Task {
-            var raw = store.raw(id: mail.id)
+            var body = await first.value
+            MailPerf.mark("mail \(mail.id) read from this Mac: \(body == nil ? "not here" : "here")")
             var problem: String?
-            if raw == nil {
+            if body == nil {
                 do { try await session?.body(for: mail.id) } catch { problem = (error as? LocalizedError)?.errorDescription ?? error.localizedDescription }
-                raw = store.raw(id: mail.id)
+                body = await Task.detached(priority: .userInitiated, operation: read).value
             }
-            let body: MailBody
-            if let raw {
-                let row = store.message(id: mail.id) ?? mail
-                let domains = store.knownDomains()
-                body = await Task.detached { MailBody.read(raw, mail: row, allowRemote: allowed, own: own, trusted: trusted, knownDomains: domains) }.value
-            } else {
-                body = MailBody.missing(problem ?? "This mail is not on this Mac yet. Kea will get it when you are online.")
-            }
+            MailPerf.mark("body \(mail.id) ready")
             self.loading.remove(mail.id)
-            self.bodies[mail.id] = body
+            self.bodies[mail.id] = body ?? MailBody.missing(problem ?? "This mail is not on this Mac yet. Kea will get it when you are online.")
         }
     }
 
@@ -1131,6 +1264,9 @@ enum MailFormat {
         f.setLocalizedDateFormatFromTemplate("d MMM yyyy")
         return f
     }()
+
+    /// The time alone, for a mail that stands under a line with its day.
+    static func clock(_ date: Date) -> String { time.string(from: date) }
 
     /// For a list row: the time today, the weekday this week, else the date.
     static func short(_ date: Date, now: Date = Date()) -> String {

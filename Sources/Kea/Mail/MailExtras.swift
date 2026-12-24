@@ -372,14 +372,14 @@ struct MailFollowUpList: View {
 extension MailComposer {
     /// What you typed yourself: without the signature under it.
     var ownText: String {
-        let signature = from?.signature ?? ""
+        let signature = signatureIn
         let own = signature.isEmpty ? text : text.replacingOccurrences(of: signature, with: "")
         return own.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
     /// Puts a saved reply under what is written so far, over the signature.
     func insert(_ reply: MailSavedReply) {
-        let signature = from?.signature ?? ""
+        let signature = signatureIn
         if !signature.isEmpty, let range = text.range(of: signature, options: .backwards) {
             let before = text[..<range.lowerBound].trimmingCharacters(in: .whitespacesAndNewlines)
             text = (before.isEmpty ? "" : before + "\n\n") + reply.text + "\n\n" + text[range.lowerBound...]

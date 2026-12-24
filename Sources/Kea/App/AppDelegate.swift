@@ -171,7 +171,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         settingsWindow?.orderBack(nil)
         guard let y, let root = settingsWindow?.contentView else { return }
         func all(_ view: NSView) -> [NSView] { [view] + view.subviews.flatMap(all) }
-        for scroll in all(root).compactMap({ $0 as? NSScrollView }) {
+        // The page of settings itself, not a text box inside it.
+        for scroll in all(root).compactMap({ $0 as? NSScrollView }) where !(scroll is MailTextScroll) {
             scroll.contentView.scroll(to: NSPoint(x: 0, y: y))
             scroll.reflectScrolledClipView(scroll.contentView)
         }

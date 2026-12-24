@@ -157,7 +157,7 @@ extension MailModel {
             self.oldReload = nil
             MailTies.shared.changed()
             MailIndexing.shared.kick()
-            self.reload()
+            self.reloadSoon()
         }
     }
 

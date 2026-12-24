@@ -76,7 +76,11 @@ struct MailArea: View {
         }
         .animation(reduceMotion ? nil : .spring(duration: 0.3, bounce: 0.12), value: mail.adding == nil)
         .animation(reduceMotion ? nil : .spring(duration: 0.3, bounce: 0.12), value: mail.grouping == nil)
-        .onAppear { mail.start() }
+        .onAppear {
+            mail.start()
+            // The views that show mail are made ahead, so the first mail opens at once.
+            MailPagePool.shared.warm()
+        }
     }
 
     @ViewBuilder

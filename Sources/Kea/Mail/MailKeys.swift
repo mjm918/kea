@@ -35,6 +35,10 @@ enum MailKeys {
         Key(title: "Search Mail", key: "f", flags: .command) { mail.searchFocus += 1 },
         Key(title: "Get New Mail", key: "n", flags: [.command, .option]) { mail.refresh() },
         Key(title: "Attach a File…", key: "a", flags: [.command, .shift]) { if let composer = mail.composer { MailAttachMenu.pickFiles(for: composer) } },
+        Key(title: "Bold", key: "b", flags: .command) { mail.composer?.format.toggle(.bold) },
+        Key(title: "Italic", key: "i", flags: .command) { mail.composer?.format.toggle(.italic) },
+        Key(title: "Underline", key: "u", flags: .command) { mail.composer?.format.toggle(.underline) },
+        Key(title: "Add a Link…", key: "k", flags: .command) { mail.composer?.format.askLink() },
         Key(title: "Undo Send", key: "z", flags: [.command, .shift]) { mail.undoSend() },
         Key(title: "Undo", key: "z", flags: .command, inMenu: false) { mail.undoDone() },
         Key(title: "Select All Conversations", key: "a", flags: .command, inMenu: false) { mail.selectAll() },
@@ -44,6 +48,8 @@ enum MailKeys {
         guard mail.adding == nil else { return false }
         switch key.title {
         case "Attach a File…": return mail.composer != nil
+        // Styles are for the text of the mail: they work while the cursor is in it.
+        case "Bold", "Italic", "Underline", "Add a Link…": return mail.composer?.format.editing == true
         case "Undo Send": return mail.undoable != nil
         case "Undo": return mail.done != nil
         case "Select All Conversations": return mail.composer == nil && !mail.threads.isEmpty
@@ -92,7 +98,7 @@ enum MailKeys {
         menu.addItem(open)
         menu.addItem(.separator())
         for (index, key) in keys.enumerated() where key.inMenu {
-            if [1, 4, 9, 12].contains(index) { menu.addItem(.separator()) }
+            if [1, 4, 9, 12, 13, 17].contains(index) { menu.addItem(.separator()) }
             let item = BlockMenuItem(key.title, key: key.key, flags: key.flags) { key.run() }
             item.check = { item in
                 if key.title == "Flag" { item.title = MailModel.shared.openThread?.flagged == true ? "Remove the Flag" : "Flag" }

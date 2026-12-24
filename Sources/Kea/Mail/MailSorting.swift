@@ -100,6 +100,8 @@ extension MailModel {
                 var moved = false
                 for mail in batch where !away.contains(mail.account) {
                     guard !Task.isCancelled, self.prefs.smartOnMac else { return }
+                    // Old mail waits while you scroll, type or click: a model at work makes the Mac slow under the hand.
+                    if Self.isOld(mail) { await MailTouch.quiet(after: 2, longest: 30) }
                     switch await self.sortRead(mail) {
                     case .moved: moved = true; failed = 0
                     case .same: failed = 0

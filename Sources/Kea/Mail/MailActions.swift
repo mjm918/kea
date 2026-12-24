@@ -12,6 +12,10 @@ enum MailDraftCodec {
         var bcc: [MailPerson] = []
         var subject = ""
         var text = ""
+        /// The text as a page, when the mail has one.
+        var html: String?
+        /// The pictures that page shows.
+        var pictures: [MailPicture] = []
         var files: [MailDraftFile] = []
         var inReplyTo = ""
         var references: [String] = []
@@ -20,11 +24,13 @@ enum MailDraftCodec {
     static func address(_ person: MailPerson) -> MailAddress { MailAddress(name: person.name, address: person.address) }
     static func person(_ address: MailAddress) -> MailPerson { MailPerson(name: address.name, address: address.address) }
 
-    static func write(from: MailPerson, to: [MailPerson], cc: [MailPerson], bcc: [MailPerson], subject: String, text: String,
-                      files: [MailDraftFile], inReplyTo: String, references: [String]) -> (data: Data, recipients: [String]) {
+    static func write(from: MailPerson, to: [MailPerson], cc: [MailPerson], bcc: [MailPerson], subject: String, text: String, html: String? = nil,
+                      pictures: [MailPicture] = [], files: [MailDraftFile], inReplyTo: String, references: [String]) -> (data: Data, recipients: [String]) {
         var draft = MIMEDraft(from: address(from), to: to.map(address), cc: cc.map(address), bcc: bcc.map(address), subject: subject,
-                              text: text.replacingOccurrences(of: "\r\n", with: "\n"),
-                              attachments: files.map { MIMEDraftAttachment(name: $0.name, type: $0.type, data: $0.data) },
+                              text: text.replacingOccurrences(of: "\r\n", with: "\n"), html: html,
+                              attachments: files.map { MIMEDraftAttachment(name: $0.name, type: $0.type, data: $0.data) }
+                                  // A picture of the page goes inside the mail, under the id the page shows it by.
+                                  + (html == nil ? [] : pictures.map { MIMEDraftAttachment(name: $0.fileName, type: $0.type, data: $0.data, contentID: $0.id) }),
                               inReplyTo: inReplyTo.isEmpty ? nil : inReplyTo, references: references)
         draft.stampMessageID()
         return (draft.data(), draft.recipients)
@@ -40,7 +46,11 @@ enum MailDraftCodec {
         parts.bcc = out.recipients.filter { !shown.contains($0.lowercased()) }.map { MailPerson(address: $0) }
         parts.subject = message.subject
         parts.text = message.text
-        parts.files = message.attachments.map { MailDraftFile(name: $0.name, type: $0.contentType, data: $0.data) }
+        parts.html = message.html
+        // A picture the page shows is part of the text, not a file under it.
+        let inPage = message.attachments.filter { $0.isInline && $0.contentID != nil && $0.contentType.hasPrefix("image/") }
+        parts.pictures = inPage.compactMap { file in file.contentID.map { MailPicture(id: $0, type: file.contentType, data: file.data) } }
+        parts.files = message.attachments.filter { file in !inPage.contains(file) }.map { MailDraftFile(name: $0.name, type: $0.contentType, data: $0.data) }
         parts.inReplyTo = message.inReplyTo ?? ""
         parts.references = message.references
         return parts
@@ -183,36 +193,6 @@ enum MailActions {
         composer.bcc = bcc
         composer.showCc = !cc.isEmpty || !bcc.isEmpty
         mail.compose(composer)
-    }
-
-    static func editSignature(_ composer: MailComposer) {
-        guard let account = composer.from else { return }
-        let alert = NSAlert()
-        alert.messageText = "Signature for \(account.name)"
-        alert.informativeText = "These lines go under every new mail from \(account.address)."
-        let field = NSTextView(frame: NSRect(x: 0, y: 0, width: 320, height: 90))
-        field.string = account.signature
-        field.font = .systemFont(ofSize: 13)
-        field.isRichText = false
-        let scroll = NSScrollView(frame: field.frame)
-        scroll.documentView = field
-        scroll.hasVerticalScroller = true
-        scroll.borderType = .bezelBorder
-        alert.accessoryView = scroll
-        alert.addButton(withTitle: "Save")
-        alert.addButton(withTitle: "Cancel")
-        alert.window.initialFirstResponder = field
-        guard alert.runModal() == .alertFirstButtonReturn else { return }
-        let old = account.signature
-        var changed = account
-        changed.signature = field.string.trimmingCharacters(in: .whitespacesAndNewlines)
-        mail.update(changed)
-        // The open mail gets the new lines in place of the old ones.
-        if !old.isEmpty, composer.text.contains(old) {
-            composer.text = composer.text.replacingOccurrences(of: old, with: changed.signature)
-        } else if !changed.signature.isEmpty, !composer.text.contains(changed.signature) {
-            composer.text += "\n\n" + changed.signature
-        }
     }
 
     // MARK: Mailing lists
