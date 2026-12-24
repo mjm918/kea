@@ -170,13 +170,54 @@ public final class MCPServer {
     }
 
     /// Names come from the other program. Keep them short and plain before showing them.
+    ///
+    /// A name is shown in quotes, after Kea's own word for what the caller is. So only what a name needs gets
+    /// through: letters, digits, single spaces and a few plain marks. Everything else is left out, and with it every
+    /// quote mark and everything that looks like one or cannot be seen.
+    ///
+    /// It is picked one Unicode scalar at a time, before scalars are put together into what the eye sees as one
+    /// letter. A quote mark with an accent or a variation selector on it counts as another letter, but it is still
+    /// drawn as a quote mark.
     static func cleanName(_ name: String) -> String {
-        let cleaned = name.unicodeScalars.filter { !CharacterSet.controlCharacters.contains($0) && !CharacterSet.newlines.contains($0) }
-        let text = String(String.UnicodeScalarView(cleaned)).trimmingCharacters(in: .whitespaces)
-        // A name is shown in quotes, after Kea's own word for what the caller is. Its own quote marks are taken out.
-        let plain = String(text.map { "\"“”„‟«»".contains($0) ? "'" : $0 }).trimmingCharacters(in: .whitespaces)
-        return plain.isEmpty ? "An agent" : String(plain.prefix(40))
+        var kept = String.UnicodeScalarView()
+        var marks = 0            // accents in a row on the letter before
+        var onLetter = false     // the last scalar kept is a letter or a digit, or an accent on one
+        for scalar in name.precomposedStringWithCanonicalMapping.unicodeScalars {
+            let properties = scalar.properties
+            if properties.isWhitespace {
+                if let last = kept.last, last != " " { kept.append(" ") }
+                onLetter = false
+                continue
+            }
+            // Never: what cannot be seen, and quote marks.
+            guard !properties.isDefaultIgnorableCodePoint, !properties.isVariationSelector, !properties.isQuotationMark else {
+                onLetter = false
+                continue
+            }
+            switch properties.generalCategory {
+            case .modifierLetter where !Self.wordModifiers.contains(scalar.value):
+                // Small raised letters and ticks (ʺ ˮ ʼ ﾞ) pass for quote marks. Only the few that words are written with stay.
+                onLetter = false
+            case .uppercaseLetter, .lowercaseLetter, .titlecaseLetter, .modifierLetter, .otherLetter, .decimalNumber:
+                kept.append(scalar)
+                onLetter = true
+                marks = 0
+            case .nonspacingMark, .spacingMark:
+                // An accent only on a letter, and not a pile of them.
+                if onLetter, marks < 3 { kept.append(scalar); marks += 1 }
+            default:
+                if Self.plainMarks.contains(scalar) { kept.append(scalar) }
+                onLetter = false
+            }
+        }
+        let text = String(kept).trimmingCharacters(in: .whitespaces)
+        return text.isEmpty ? "An agent" : String(text.prefix(40))
     }
+
+    /// The marks a name may hold besides letters, digits and spaces.
+    private static let plainMarks = Set("-_.()+&/:,@#".unicodeScalars)
+    /// Modifier letters that words are written with: the long-sound and repeat marks of Japanese, Thai, Lao and Arabic.
+    private static let wordModifiers: Set<UInt32> = [0x30FC, 0xFF70, 0x3005, 0x309D, 0x309E, 0x30FD, 0x30FE, 0x0E46, 0x0EC6, 0x0640]
 
     static func result(_ id: JSONValue, _ result: JSONValue) -> JSONValue {
         ["jsonrpc": "2.0", "id": id, "result": result]
