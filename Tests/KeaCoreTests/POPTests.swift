@@ -500,7 +500,9 @@ final class POPSessionTests: XCTestCase {
             let server = FakePOPServer()
             server.deliver("a1", subject: "One")
             server.deliver("b2", subject: "Two")
+            // The same account is set up anew for the second round.
             store.forget(account: "biz")
+            store.admit(account: "biz")
             let session = session(server, account(removeDeleted: removes))
             await session.sync()
             let one = inbox.first { $0.subject == "One" }!

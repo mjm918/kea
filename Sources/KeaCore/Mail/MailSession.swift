@@ -436,6 +436,8 @@ public actor MailSession: MailServing {
                 let selected = try await client.select(path)
                 return selected.exists == 0 ? [] : try await client.fetchFlags(IMAPSet(range))
             }
+            // The account was removed while the server answered: nothing of it is written any more.
+            guard !stopped else { return false }
             let held = store.uids(account: id, mailbox: path, in: range)
             let gone = walk.looked(at: range, alive: flags.map(\.uid), held: held)
             if !gone.isEmpty {
@@ -459,6 +461,7 @@ public actor MailSession: MailServing {
                     for batch in IMAPSet.batches(uids, longest: 400) { found += try await client.fetchSummaries(batch) }
                     return found
                 }
+                guard !stopped else { return false }
                 let added = store.upsert(summaries.sorted { $0.uid < $1.uid }.map { MailDigest.incoming($0, own: own) }, account: id, mailbox: path, own: own)
                 step.listed += added.count
                 if box.role == "inbox" { step.inbox += added }

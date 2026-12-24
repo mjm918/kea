@@ -28,6 +28,10 @@ extension MailModel {
         return pick.outside && !outside ? nil : pick
     }
 
+    /// The model that reads one mail. Whoever hands a mail's text to a model asks here, so the mail's age is
+    /// never left out: mail from before the last weeks does not go to a model outside this Mac.
+    func sorter(for mail: MailRow, length: Int) -> AIPick? { sorter(for: mail.account, length: length, old: Self.isOld(mail)) }
+
     /// Mail from before the last weeks.
     static func isOld(_ mail: MailRow) -> Bool { mail.date < Date().addingTimeInterval(-sortDays * 86400) }
 
@@ -136,7 +140,7 @@ extension MailModel {
             return .same
         }
         let text = MailSmart.words(of: mail, limit: 1400)
-        guard let pick = sorter(for: mail.account, length: text.count + 1000, old: Self.isOld(mail)), pick.outside || !Self.macIsBusy else { return .nobody }
+        guard let pick = sorter(for: mail, length: text.count + 1000), pick.outside || !Self.macIsBusy else { return .nobody }
         sortReading.insert(mail.id)
         defer { sortReading.remove(mail.id) }
         let listMail = MailDigest.isListMail(mail)
@@ -255,7 +259,7 @@ extension MailModel {
                     store.setSentRead(mail.id, waits: false, why: "", version: MailSortCheck.version)
                     continue
                 }
-                guard !text.isEmpty, let pick = sorter(for: mail.account, length: text.count + 600), pick.outside || !Self.macIsBusy else {
+                guard !text.isEmpty, let pick = sorter(for: mail, length: text.count + 600), pick.outside || !Self.macIsBusy else {
                     skipped.insert(mail.id)
                     continue
                 }

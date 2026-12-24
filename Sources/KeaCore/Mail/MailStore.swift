@@ -17,6 +17,9 @@ public final class MailStore: @unchecked Sendable {
     public private(set) var hasStemSearch = false
     /// Some conversations are held back for Undo right now.
     private var holding = false
+    /// Accounts that were removed while Kea runs. A visit to the server that was under way when its account
+    /// went must not write the mail back: nothing is saved for these any more, until `admit` says otherwise.
+    private var forgotten = Set<String>()
 
     /// The database's file. Its bytes are sealed.
     public static let fileName = "mail.locked"
@@ -249,6 +252,7 @@ public final class MailStore: @unchecked Sendable {
     /// Takes the server's list of folders: new ones are added, ones that are gone lose their mail here too.
     public func saveMailboxes(account: String, _ boxes: [MailBox]) {
         lock.lock(); defer { lock.unlock() }
+        guard !forgotten.contains(account) else { return }
         exec("BEGIN")
         let old = Set(queryRows("SELECT path FROM mailboxes WHERE account = ?", [account]).compactMap { $0[0] as? String })
         for box in boxes {
@@ -305,6 +309,7 @@ public final class MailStore: @unchecked Sendable {
     @discardableResult
     public func upsert(_ incoming: [MailIncoming], account: String, mailbox: String, own: [String]) -> [Int64] {
         lock.lock(); defer { lock.unlock() }
+        guard !forgotten.contains(account) else { return [] }
         let role = queryRows("SELECT role FROM mailboxes WHERE account = ? AND path = ?", [account, mailbox]).first.map { text($0[0]) } ?? ""
         let mine = Set(own.map { $0.lowercased() })
         let always = Dictionary(queryRows("SELECT address, kind FROM sender_kinds", []).map { (text($0[0]), text($0[1])) }, uniquingKeysWith: { a, _ in a })
@@ -781,6 +786,7 @@ public final class MailStore: @unchecked Sendable {
     /// Forgets an account: its folders, its mail and what waited to go out.
     public func forget(account: String) {
         lock.lock(); defer { lock.unlock() }
+        forgotten.insert(account)
         exec("BEGIN")
         if hasWordSearch { run("DELETE FROM mail_words WHERE rowid IN (SELECT id FROM messages WHERE account = ?)", [account]) }
         if hasStemSearch { run("DELETE FROM mail_stems WHERE rowid IN (SELECT id FROM messages WHERE account = ?)", [account]) }
@@ -789,6 +795,13 @@ public final class MailStore: @unchecked Sendable {
         for table in ["messages", "mailboxes", "thread_ids", "snoozes", "outbox", "pending", "pop_mail", "followups", "jmap_mail", "jmap_state"] { run("DELETE FROM \(table) WHERE account = ?", [account]) }
         exec("COMMIT")
         try? FileManager.default.removeItem(at: folder.appendingPathComponent("raw").appendingPathComponent(Self.safe(account)))
+    }
+
+    /// An account by this name is set up: its mail is saved from now on. Only needed for a name that was
+    /// forgotten before; a new account gets a new name.
+    public func admit(account: String) {
+        lock.lock(); defer { lock.unlock() }
+        forgotten.remove(account)
     }
 
     // MARK: Bodies
@@ -855,6 +868,8 @@ public final class MailStore: @unchecked Sendable {
         // The mail went while its file was written: the file goes too.
         guard queryRows("SELECT 1 FROM messages WHERE id = ?", [id]).first != nil else {
             try? FileManager.default.removeItem(at: file)
+            // Its account went: the folder that was made again for this file goes too.
+            if forgotten.contains(account) { try? FileManager.default.removeItem(at: file.deletingLastPathComponent()) }
             return
         }
         // What was learned is written in one go: one trip to the disk for a mail, not ten.
@@ -1954,6 +1969,7 @@ public final class MailStore: @unchecked Sendable {
     /// Makes the folders of a POP account when they are not there yet.
     public func makeLocalBoxes(account: String) {
         lock.lock(); defer { lock.unlock() }
+        guard !forgotten.contains(account) else { return }
         for box in Self.localBoxes {
             run("INSERT OR IGNORE INTO mailboxes (account, path, name, role, uidvalidity, uidnext) VALUES (?, ?, ?, ?, 1, 1)",
                 [account, box.path, box.name, box.role])
@@ -2040,6 +2056,7 @@ public final class MailStore: @unchecked Sendable {
     /// Notes what the server lists now: new names are added, known ones get their new place.
     public func popList(account: String, _ items: [POPItem], now: Date = Date()) {
         lock.lock(); defer { lock.unlock() }
+        guard !forgotten.contains(account) else { return }
         exec("BEGIN")
         let when = now.timeIntervalSince1970
         for item in items {
@@ -2109,6 +2126,7 @@ public final class MailStore: @unchecked Sendable {
     /// - Parameter mails: the server's name for each mail, and for its source (the blob). In the order the numbers should rise.
     public func jmapNumbers(account: String, _ mails: [(email: String, blob: String)]) -> [String: UInt32] {
         lock.lock(); defer { lock.unlock() }
+        guard !forgotten.contains(account) else { return [:] }
         var out: [String: UInt32] = [:]
         exec("BEGIN")
         // The highest number ever given is kept apart from the mails: when the newest mail is forgotten, its number
@@ -2194,6 +2212,7 @@ public final class MailStore: @unchecked Sendable {
 
     public func setJMAPState(account: String, kind: String, _ state: String?) {
         lock.lock(); defer { lock.unlock() }
+        guard !forgotten.contains(account) else { return }
         guard let state else {
             run("DELETE FROM jmap_state WHERE account = ? AND kind = ?", [account, kind])
             return
@@ -2218,6 +2237,7 @@ public final class MailStore: @unchecked Sendable {
 
     public func addPending(account: String, mailbox: String, uid: UInt32, kind: String, argument: String = "") {
         lock.lock(); defer { lock.unlock() }
+        guard !forgotten.contains(account) else { return }
         run("INSERT INTO pending (account, mailbox, uid, kind, argument) VALUES (?, ?, ?, ?, ?)", [account, mailbox, Int64(uid), kind, argument])
     }
 

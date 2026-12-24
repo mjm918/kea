@@ -481,7 +481,10 @@ public actor JMAPSession: MailServing {
                 let known = store.jmapKnown(account: id, mailbox: box.path, among: found)
                 let ids = found.filter { !known.contains($0) }
                 for batch in Self.chunks(Array(ids.prefix(count)), min(info.mostInGet, 100)) where !stopped {
-                    let added = put(try await get(client, info, batch), tracked: [], only: box.path)[box.path] ?? []
+                    let got = try await get(client, info, batch)
+                    // The account was removed while the server answered: nothing of it is written any more.
+                    guard !stopped else { return step }
+                    let added = put(got, tracked: [], only: box.path)[box.path] ?? []
                     step.listed += added.count
                     if box.role == "inbox" { step.inbox += added }
                 }

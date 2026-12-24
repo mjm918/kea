@@ -497,6 +497,7 @@ final class MailModel {
 
     func add(_ account: MailAccount, secret: MailSecret) {
         Self.keep(secret, for: account.id)
+        store.admit(account: account.id)
         accounts.append(account)
         saveFile()
         connect(account)

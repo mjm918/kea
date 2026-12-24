@@ -197,6 +197,36 @@ final class MailOldMailTests: XCTestCase {
         XCTAssertEqual(store.withoutMeaning(limit: 10, since: twoMonths).map(\.subject), ["Today", "Last month"], "on battery old mail waits")
     }
 
+    func testNothingIsSavedForAnAccountThatWasRemoved() throws {
+        let store = filled()
+        try giveText(store, mailbox: "INBOX", uid: 4)
+        let waiting = try XCTUnwrap(store.message(account: "work", mailbox: "INBOX", uid: 2))
+        store.forget(account: "work")
+        XCTAssertEqual(store.held(smallerThan: 600_000).mails, 0)
+
+        // A visit to the server that was under way when the account went comes back with its catch.
+        XCTAssertEqual(store.upsert([mail(5, "Late", id: "<late@x>", daysAgo: 500)], account: "work", mailbox: "INBOX", own: [me]), [])
+        store.saveMailboxes(account: "work", [MailBox(account: "work", path: "INBOX", name: "Inbox", role: "inbox")])
+        store.addPending(account: "work", mailbox: "INBOX", uid: 2, kind: "seen")
+        let raw = Data("From: Jon Park <jon@harbor.example>\r\nSubject: Last month\r\n\r\nHello.\r\n".utf8)
+        store.saveBody(id: waiting.id, raw: raw, facts: MailDigest.facts(raw, row: waiting, own: [me]))
+
+        XCTAssertEqual(store.mailboxes(account: "work").count, 0)
+        XCTAssertEqual(store.uids(account: "work", mailbox: "INBOX"), [])
+        XCTAssertEqual(store.threads(.inbox(account: nil), limit: 50).count, 0)
+        let left = (try? FileManager.default.subpathsOfDirectory(atPath: folder.appendingPathComponent("raw").path)) ?? []
+        XCTAssertEqual(left, [], "no sealed text, and no folder for it")
+
+        // The account is set up again under its old name: now its mail is saved.
+        store.admit(account: "work")
+        store.saveMailboxes(account: "work", [MailBox(account: "work", path: "INBOX", name: "Inbox", role: "inbox")])
+        XCTAssertEqual(store.upsert([mail(5, "Late", id: "<late@x>", daysAgo: 500)], account: "work", mailbox: "INBOX", own: [me]).count, 1)
+
+        // Another account is not touched by this.
+        store.saveMailboxes(account: "home", [MailBox(account: "home", path: "INBOX", name: "Inbox", role: "inbox")])
+        XCTAssertEqual(store.upsert([mail(1, "Hello", id: "<h1@x>", daysAgo: 1)], account: "home", mailbox: "INBOX", own: [me]).count, 1)
+    }
+
     func testTheNewestNumbersOfAFolder() {
         let store = filled()
         XCTAssertEqual(store.uids(account: "work", mailbox: "INBOX", newest: 2), [3, 4], "lowest first, like the whole list")
