@@ -176,17 +176,41 @@ public final class AgentRun {
 
     // MARK: Controls
 
+    /// Shows the person's message and marks the run as busy, before it is known who will answer: something still
+    /// has to be read first. `send` or `sendLocal` then takes the turn up with `taking:`. `stop` ends it like any other.
+    /// - Returns: the turn that was started. Nil when the run is busy or there is nothing to show.
+    public func begin(_ text: String, quote: Quote? = nil, activity: String) -> Int? {
+        guard !state.isActive else { return nil }
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        if let quote { entries.append(.quote(id: newID(), quote: quote)) }
+        entries.append(.user(id: newID(), text: trimmed))
+        state = .running
+        currentActivity = activity
+        turn += 1
+        return turn
+    }
+
+    /// True while the turn `begin` started still waits for its answer: it was not stopped and the talk was not cleared.
+    public func isWaiting(_ begun: Int) -> Bool { begun == turn && state == .running }
+
     /// `hidden` goes to the model after the text but is not shown in the talk: a transcript, the
     /// words inside a circle. `quote` is shown over the message and goes to the model before it.
-    public func send(_ text: String, images: [Attachment] = [], hidden: String? = nil, quote: Quote? = nil) {
-        guard !state.isActive else { return }
+    /// - Parameter begun: the turn `begin` started for this message, when it was shown before it was known who answers.
+    public func send(_ text: String, images: [Attachment] = [], hidden: String? = nil, quote: Quote? = nil, taking begun: Int? = nil) {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return }
         var content: [JSONValue] = []
-        if !images.isEmpty { entries.append(.images(id: newID(), attachments: images)) }
+        if let begun {
+            // The message is in the talk already. Stopped or cleared since: nobody answers it.
+            guard isWaiting(begun) else { return }
+        } else {
+            guard !state.isActive else { return }
+            if !images.isEmpty { entries.append(.images(id: newID(), attachments: images)) }
+            if let quote { entries.append(.quote(id: newID(), quote: quote)) }
+            entries.append(.user(id: newID(), text: trimmed))
+        }
         for attachment in images { content.append(attachment.block) }
-        if let quote { entries.append(.quote(id: newID(), quote: quote)) }
-        entries.append(.user(id: newID(), text: trimmed))
         let extra = context()
         let said = quote.map { $0.forModel() + "\n\n" + trimmed } ?? trimmed
         let asked = hidden.map { said + "\n\n" + $0 } ?? said
@@ -203,13 +227,18 @@ public final class AgentRun {
     /// A turn answered by another model, such as Apple's on this Mac: text only, no steps on pages.
     /// `answer` gets the question and calls back with the reply so far.
     /// `quote` is only shown here: the one who answers is handed it by the caller.
-    public func sendLocal(_ text: String, quote: Quote? = nil, notice: String? = nil, activity: String = "Thinking on this Mac",
+    /// - Parameter begun: the turn `begin` started for this message, when it was shown before it was known who answers.
+    public func sendLocal(_ text: String, quote: Quote? = nil, notice: String? = nil, activity: String = "Thinking on this Mac", taking begun: Int? = nil,
                           answer: @escaping @MainActor (String, @escaping @MainActor (String) -> Void) async throws -> Void) {
-        guard !state.isActive else { return }
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return }
-        if let quote { entries.append(.quote(id: newID(), quote: quote)) }
-        entries.append(.user(id: newID(), text: trimmed))
+        if let begun {
+            guard isWaiting(begun) else { return }
+        } else {
+            guard !state.isActive else { return }
+            if let quote { entries.append(.quote(id: newID(), quote: quote)) }
+            entries.append(.user(id: newID(), text: trimmed))
+        }
         state = .running
         currentActivity = activity
         turn += 1
@@ -420,6 +449,19 @@ public final class AgentRun {
     public func addText(_ text: String) {
         guard state == .running, inOwnTurn, !text.isEmpty else { return }
         entries.append(.assistant(id: newID(), text: text))
+    }
+
+    /// Adds the small line under an answer made on this Mac that says who made it. For the `answer` of `sendLocal`,
+    /// when that is known only once the answer is made.
+    public func addNotice(_ text: String) {
+        guard state == .running, inOwnTurn, !text.isEmpty else { return }
+        entries.append(.notice(id: newID(), text: text))
+    }
+
+    /// Says what the turn is doing now, for the line that shows while it works. For the `answer` of `sendLocal`.
+    public func setActivity(_ text: String) {
+        guard state == .running, inOwnTurn else { return }
+        currentActivity = text
     }
 
     /// Puts parts in the chat, after what is already there. Returns the entry's id.

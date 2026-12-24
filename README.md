@@ -124,6 +124,10 @@ The Mail button sits in the top bar. Add Gmail, Outlook, iCloud or any other acc
   in one line you can read. Move a mail by hand and it learns your taste. Sign-in codes are never shown to a model.
 - **Groups you make by saying what goes in them**, like "put all the mail from YouTrack in here". A model turns
   your words into the rule, and Kea shows it to you first.
+- **Rules in plain words**, like "flag anything from Priya about the contract". A model reads your words once and
+  Kea shows what the rule will do before you add it. After that the rule runs on new mail with no model.
+- **Ask your mail** a question, in Mail's search field or in the Assistant. The model on your Mac reads who,
+  when and what you ask about, Kea finds those mails, and the answer lists the mails it used.
 - **Search in plain words**, like "that thing Mira wrote me about the keys". Words are found in any form
   ("payslips" finds "Payslip") the moment you type. Then the model on your Mac reads what you asked for, and adds
   mail that says it another way under **Close in Meaning** ("salary" also finds a payslip). It sees your words
@@ -321,7 +325,8 @@ answers what it can, right on your Mac.
 - Kea does not solve "are you human" checks for anyone. It stops and hands the page to you.
 - The MCP server listens on a file only your Mac account can open, never on the network.
 - Kea never sends mail to a model outside your Mac by itself. That happens only when you ask, and only for the
-  accounts where you allowed it. Rules and the morning card use no AI model at all.
+  accounts where you allowed it. A model reads a rule's words once, when you add it.
+  After that, rules run with no AI model at all, and so does the morning card.
 - A saved AI key goes only to the server it was typed for.
 - A sign-in code from a mail is filled only on the site the code came from.
 - Hold Shift while Kea starts to run it with the built-in plugins only.

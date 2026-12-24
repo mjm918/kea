@@ -26,152 +26,127 @@ public struct MailAskPlan: Equatable, Sendable {
     public var isEmpty: Bool { who.isEmpty && words.isEmpty && after == nil && before == nil }
 }
 
-/// Reads a question about your mail without a model: "what did northwind say about the production API last week?"
-/// is who "northwind", what "production" and "api", and the seven days of last week.
+/// A question about your mail: "what did northwind say about the production API last week?" asks for mail from
+/// "northwind", about "production" and "api", of the seven days of last week. Kea keeps no lists of words to tell
+/// these apart. A model reads the question, and Kea holds what it says to what was typed and to what the mailbox knows.
 public enum MailAsk {
-    static let fillers: Set<String> = ["what", "when", "where", "which", "who", "whom", "whose", "why", "how", "did", "does", "do", "is", "are", "was", "were", "be", "been",
-        "the", "a", "an", "of", "to", "in", "on", "at", "for", "from", "with", "about", "my", "me", "i", "we", "our", "us", "and", "or", "that", "this", "these", "those", "it",
-        "its", "say", "said", "says", "tell", "told", "tells", "show", "find", "mail", "mails", "email", "emails", "e-mail", "message", "messages", "any", "anything", "have",
-        "has", "had", "get", "got", "can", "could", "should", "would", "will", "there", "their", "them", "they", "you", "your", "he", "she", "his", "her", "him", "by", "as",
-        "if", "so", "then", "than", "not", "no", "yes", "up", "out", "all", "some", "much", "many", "more", "most", "very", "just", "also", "please", "know", "need",
-        "want", "sum", "summarise", "summarize", "summary", "regarding", "re", "into", "over", "inbox", "sent", "send", "write", "wrote", "written", "mention", "mentioned",
-        "think", "thinks", "thought", "reply", "replied", "answer", "answered", "ask", "asked", "asks", "something", "someone", "anyone", "everyone", "thing", "things",
-        "team", "people", "guys", "folks", "company", "am", "i'm", "we're", "i've", "we've", "going", "go", "been", "last", "latest", "recent", "new", "newest", "one", "ones"]
+    /// The shape of a model's answer.
+    public static let shape = #"{"who":[],"mine":"","time":"","after":"","before":"","about":[]}"#
 
-    /// Words after which a name is over: "what did northwind SAY …".
-    static let sayVerbs: Set<String> = ["say", "said", "says", "write", "wrote", "send", "sent", "tell", "told", "mention", "mentioned", "think", "thinks", "thought",
-        "reply", "replied", "answer", "answered", "ask", "asked", "want", "wants", "wanted", "need", "needs", "needed", "propose", "proposed", "decide", "decided",
-        "agree", "agreed", "promise", "promised", "quote", "quoted", "share", "shared", "confirm", "confirmed", "report", "reported", "suggest", "suggested",
-        "offer", "offered", "request", "requested", "complain", "complained", "respond", "responded", "explain", "explained", "plan", "planned", "expect", "expects"]
-
-    /// "did northwind say": a name can sit between one of these and a verb. Not "is": "what is the plan" names nobody.
-    static let helpers: Set<String> = ["did", "does", "do", "has", "have", "had", "will", "can", "could", "should", "would"]
-    static let selves: Set<String> = ["i", "we", "you", "they", "he", "she", "it", "anyone", "anybody", "someone", "somebody", "everyone", "who"]
-    /// A name stops here.
-    static let nameEnds: Set<String> = ["about", "regarding", "concerning", "on", "in", "at", "for", "to", "that", "which", "when", "where", "re", "over", "with",
-        "last", "this", "today", "yesterday", "since", "during", "before", "after", "is", "are", "was", "were", "has", "have", "had", "did", "does", "do"]
-    static let nameSkips: Set<String> = ["the", "our", "my", "team", "people", "guys", "folks", "company", "a", "an"]
-
-    public static func read(_ question: String, now: Date = Date(), calendar: Calendar = .current) -> MailAskPlan {
-        var plan = MailAskPlan()
-        var text = " " + question.lowercased().replacingOccurrences(of: "’", with: "'") + " "
-        let time = when(in: text, now: now, calendar: calendar)
-        plan.after = time.after
-        plan.before = time.before
-        plan.when = time.words
-        if !time.words.isEmpty { text = text.replacingOccurrences(of: time.matched, with: " ") }
-
-        let tokens = text.split(whereSeparator: { !($0.isLetter || $0.isNumber || "@.-_'".contains($0)) })
-            .map { $0.trimmingCharacters(in: CharacterSet(charactersIn: ".-_'")) }.filter { !$0.isEmpty }
-        plan.mine = tokens.contains { ["i", "we", "my", "our", "i've", "we've"].contains($0) }
-
-        var taken = Set<Int>()
-        var who: [String] = []
-        /// Takes the name that starts at `start`: "jon park", or "jon" and "mira" for "jon and mira".
-        func name(from start: Int) {
-            var phrase: [String] = []
-            func close() {
-                if !phrase.isEmpty { who.append(phrase.joined(separator: " ")) }
-                phrase = []
-            }
-            var index = start
-            while index < tokens.count {
-                let token = tokens[index]
-                if token == "and" || token == "or" { close(); taken.insert(index); index += 1; continue }
-                if nameEnds.contains(token) || sayVerbs.contains(token) || selves.contains(token) { break }
-                taken.insert(index)
-                if !nameSkips.contains(token) { phrase.append(token.hasSuffix("'s") ? String(token.dropLast(2)) : token) }
-                index += 1
-                if phrase.count == 3 { break }
-            }
-            close()
+    /// What a model is told. It gets the question and today's date. No mail.
+    public static func instructions(now: Date = Date(), calendar: Calendar = .current) -> String {
+        func format(_ pattern: String) -> DateFormatter {
+            let format = DateFormatter()
+            format.calendar = calendar
+            format.timeZone = calendar.timeZone
+            format.locale = Locale(identifier: "en_US_POSIX")
+            format.dateFormat = pattern
+            return format
         }
-        for (index, token) in tokens.enumerated() where !taken.contains(index) {
-            if token == "from" || token == "by" {
-                name(from: index + 1)
-            } else if helpers.contains(token), let verb = tokens[(index + 1)...].prefix(5).firstIndex(where: { sayVerbs.contains($0) }), verb > index + 1 {
-                // "did northwind say": the name sits between the helper and the verb.
-                let between = Array(tokens[(index + 1)..<verb])
-                if between.allSatisfy({ selves.contains($0) }) {
-                    // "what did I tell northwind": the one told is the name.
-                    if between.contains("i") || between.contains("we"), ["tell", "told", "send", "sent", "write", "wrote", "promise", "promised", "reply", "replied", "ask", "asked", "offer", "offered"].contains(tokens[verb]) {
-                        name(from: verb + 1)
-                    }
-                } else if !between.contains(where: { nameEnds.contains($0) }) {
-                    name(from: index + 1)
-                }
-            } else if token.hasSuffix("'s"), token.count > 3, !["what's", "it's", "that's", "who's", "let's", "there's", "here's", "how's", "where's", "when's"].contains(token) {
-                // "northwind's quote"
-                taken.insert(index)
-                who.append(String(token.dropLast(2)))
-            }
-        }
-        var seen = Set<String>()
-        plan.who = who.filter { $0.count >= 2 && !fillers.contains($0) && seen.insert($0).inserted }
-        seen = Set(plan.who)
-        for (index, token) in tokens.enumerated() where !taken.contains(index) {
-            let word = token.hasSuffix("'s") ? String(token.dropLast(2)) : token
-            guard word.count >= 2, !fillers.contains(word), seen.insert(word).inserted else { continue }
-            plan.words.append(word)
-        }
-        return plan
+        let day = format("yyyy-MM-dd")
+        // The examples' times, worked out for today, so the model sees the arithmetic done right.
+        let thisWeek = calendar.dateInterval(of: .weekOfYear, for: now)?.start ?? now
+        let lastWeek = calendar.date(byAdding: .day, value: -7, to: thisWeek) ?? thisWeek
+        let thisMonth = calendar.dateInterval(of: .month, for: now)?.start ?? now
+        return """
+        You read a question someone asks about the mail in their own mailbox. The mails that can answer it are looked up next. Say who the question names, which time it names and what it is about. Answer with JSON only, in this shape:
+        \(shape)
+        Today is \(format("yyyy-MM-dd, EEEE").string(from: now)).
+        who: every person or company the question names, copied from the question. In "what did X say", "did X send", "anything from X", "what did I tell X", X is who. A word like "the bank" or "my landlord" names someone too: copy "bank", "landlord".
+        mine: the exact words of the question that say the asker wrote the mail themselves, like "I tell", "I sent", "my reply". "" otherwise.
+        time: the exact words of the question that name a time, like "last month", "this week", "since monday", "in 2025". after and before: that time as dates, YYYY-MM-DD; before is the first day that is no longer wanted. All three "" when the question names no time. A question that starts with "when" asks for a time: it names none.
+        about: what the question is about: the words a mail on it would hold, copied from the question. Never a name from who, never the words of the time, never the words that only ask ("what", "did", "say", "when", "is", "any", "mail", "about", "me").
+        "what did northwind say about the invoices this month?" gives
+        {"who":["northwind"],"mine":"","time":"this month","after":"\(day.string(from: thisMonth))","before":"","about":["invoices"]}
+        "what did I tell mira about the keys last week" gives
+        {"who":["mira"],"mine":"I tell","time":"last week","after":"\(day.string(from: lastWeek))","before":"\(day.string(from: thisWeek))","about":["keys"]}
+        "when does the server move happen?" gives
+        {"who":[],"mine":"","time":"","after":"","before":"","about":["server move"]}
+        """
     }
 
-    // MARK: When
+    /// Reads a model's answer, and holds it to what the person asked. Nil when it is not the JSON asked for, or
+    /// holds nothing to look for.
+    ///
+    /// A name that is not in the question is dropped. A time counts only when the model copied the words of the
+    /// question that say it. A word nobody typed is only another way to say it, and comes last.
+    /// - Parameter isName: says if this mailbox knows a word as somebody's name. A small model now and then
+    ///   leaves a name out ("has noor answered?"): a word of the question the mailbox knows as a name is who, too.
+    public static func plan(fromModel answer: String, question: String, calendar: Calendar = .current, isName: ((String) -> Bool)? = nil) -> MailAskPlan? {
+        guard let open = answer.firstIndex(of: "{"), let close = answer.lastIndex(of: "}"), open < close,
+              let object = try? JSONSerialization.jsonObject(with: Data(answer[open...close].utf8)) as? [String: Any] else { return nil }
+        // The question's words as they stand, to look a copy up in, and each of them once.
+        let standing = words(of: question, once: false)
+        let said = " " + standing.joined(separator: " ") + " "
+        let typed = words(of: question)
+        /// The same words, in the same order, are in the question.
+        func asked(_ piece: String) -> Bool {
+            let wanted = words(of: piece, once: false)
+            return !wanted.isEmpty && said.contains(" " + wanted.joined(separator: " ") + " ")
+        }
+        func strings(_ key: String) -> [String] {
+            let value = object[key]
+            let list = (value as? [Any])?.compactMap { $0 as? String } ?? (value as? String).map { [$0] } ?? []
+            return list.map { words(of: $0, once: false).joined(separator: " ") }.filter { $0.count >= 2 && $0.count <= 60 }
+        }
+        func day(_ key: String) -> Date? {
+            guard let text = object[key] as? String else { return nil }
+            let parts = text.split(separator: "-").compactMap { Int($0) }
+            guard parts.count == 3, (1990...2100).contains(parts[0]), (1...12).contains(parts[1]), (1...31).contains(parts[2]) else { return nil }
+            return calendar.date(from: DateComponents(year: parts[0], month: parts[1], day: parts[2]))
+        }
+        var plan = MailAskPlan()
+        for name in strings("who") where asked(name) && !plan.who.contains(name) && plan.who.count < 3 { plan.who.append(name) }
+        // A word of the question that the mailbox knows as a name is who, whether or not the model said so.
+        // (A word inside a name the model gave, like "park" in "jon park", is left to that name.)
+        if let isName {
+            let named = Set(plan.who.flatMap { $0.split(separator: " ").map(String.init) })
+            for word in typed where plan.who.count < 4 && !named.contains(word) && isName(word) { plan.who.append(word) }
+        }
+        let time = (object["time"] as? String).map { words(of: $0, once: false) } ?? []
+        if !time.isEmpty, asked(time.joined(separator: " ")) {
+            plan.after = day("after")
+            plan.before = day("before")
+            if let after = plan.after, let before = plan.before, before <= after { plan.before = nil }
+            if plan.after != nil || plan.before != nil { plan.when = time.joined(separator: " ") }
+        }
+        // "I sent" for "did I send": the model writes it a little differently. Half of its words must be the question's.
+        let mine = (object["mine"] as? String).map { words(of: $0, once: false) } ?? []
+        plan.mine = !mine.isEmpty && mine.filter(standing.contains).count * 2 >= mine.count
 
-    private static let months = ["january", "february", "march", "april", "may", "june", "july", "august", "september", "october", "november", "december"]
-    private static let days = ["sunday", "monday", "tuesday", "wednesday", "thursday", "friday", "saturday"]
-    private static let numbers = ["a": 1, "one": 1, "two": 2, "couple of": 2, "three": 3, "few": 3, "four": 4, "five": 5, "six": 6, "seven": 7, "ten": 10]
-
-    /// The time a question names. `matched` is the piece of the question that named it, to take out of the words.
-    static func when(in text: String, now: Date, calendar: Calendar) -> (after: Date?, before: Date?, words: String, matched: String) {
-        let today = calendar.startOfDay(for: now)
-        func add(_ unit: Calendar.Component, _ count: Int, to date: Date) -> Date { calendar.date(byAdding: unit, value: count, to: date) ?? date }
-        func start(of unit: Calendar.Component, _ date: Date) -> Date { calendar.dateInterval(of: unit, for: date)?.start ?? date }
-        func find(_ pattern: String) -> [String]? {
-            guard let regex = try? NSRegularExpression(pattern: pattern), let match = regex.firstMatch(in: text, range: NSRange(text.startIndex..., in: text)) else { return nil }
-            return (0..<match.numberOfRanges).map { Range(match.range(at: $0), in: text).map { String(text[$0]) } ?? "" }
-        }
-        func out(_ after: Date?, _ before: Date?, _ groups: [String]) -> (Date?, Date?, String, String) {
-            (after, before, groups[0].trimmingCharacters(in: CharacterSet(charactersIn: " ?.,!")), groups[0].trimmingCharacters(in: CharacterSet(charactersIn: "?.,!")))
-        }
-        if let g = find(#"\b(today)\b"#) { return out(today, add(.day, 1, to: today), g) }
-        if let g = find(#"\bsince yesterday\b"#) { return out(add(.day, -1, to: today), nil, g) }
-        if let g = find(#"\b(yesterday)\b"#) { return out(add(.day, -1, to: today), today, g) }
-        if let g = find(#"\b(since )?(this|last) (week|month|year)\b"#) {
-            let unit: Calendar.Component = g[3] == "week" ? .weekOfYear : (g[3] == "month" ? .month : .year)
-            let this = start(of: unit, now)
-            if g[2] == "this" { return out(this, nil, g) }
-            return out(add(unit, -1, to: this), g[1].isEmpty ? this : nil, g)
-        }
-        if let g = find(#"\b(?:in the |the |in )?(?:last|past) (\d+|a|one|two|couple of|three|few|four|five|six|seven|ten) (day|week|month|year)s?\b"#) {
-            let count = Int(g[1]) ?? numbers[g[1]] ?? 1
-            let unit: Calendar.Component = g[2] == "day" ? .day : (g[2] == "week" ? .weekOfYear : (g[2] == "month" ? .month : .year))
-            return out(add(unit, -count, to: today), nil, g)
-        }
-        // A month, with or without its year. "may" alone is a month only after "in" or "since".
-        let names = months.joined(separator: "|") + "|jan|feb|mar|apr|jun|jul|aug|sep|sept|oct|nov|dec"
-        if let g = find(#"\b(in |since |during |from )?("# + names + #")(?: (?:of )?((?:19|20)\d\d))?\b"#), g[2] != "may" || !g[1].isEmpty || !g[3].isEmpty, g[2] != "mar" || !g[1].isEmpty {
-            let month = (months.firstIndex { $0.hasPrefix(g[2] == "sept" ? "sep" : g[2]) } ?? 0) + 1
-            var year = Int(g[3]) ?? calendar.component(.year, from: now)
-            // With no year said, it is the newest such month that has begun.
-            if g[3].isEmpty, month > calendar.component(.month, from: now) { year -= 1 }
-            if let first = calendar.date(from: DateComponents(year: year, month: month, day: 1)) {
-                return out(first, g[1] == "since " ? nil : add(.month, 1, to: first), g)
+        // A word that was read as a name or as the time is not also what the mail is about.
+        var used = Set(plan.who.flatMap { $0.split(separator: " ").map(String.init) })
+        if !plan.when.isEmpty { used.formUnion(time) }
+        var other: [String] = []
+        for phrase in strings("about") {
+            for word in phrase.split(separator: " ").map(String.init) where word.count >= 2 && !used.contains(word) {
+                if typed.contains(word) { if !plan.words.contains(word) { plan.words.append(word) } } else if !other.contains(word) { other.append(word) }
             }
         }
-        if let g = find(#"\b(in |since |during )((?:19|20)\d\d)\b"#), let year = Int(g[2]), let first = calendar.date(from: DateComponents(year: year, month: 1, day: 1)) {
-            return out(first, g[1] == "since " ? nil : add(.year, 1, to: first), g)
-        }
-        if let g = find(#"\b(on |since |last )?("# + days.joined(separator: "|") + #")\b"#), let wanted = days.firstIndex(of: g[2]) {
-            // The newest such day before today.
-            var back = (calendar.component(.weekday, from: today) - 1 - wanted + 7) % 7
-            if back == 0 { back = 7 }
-            let day = add(.day, -back, to: today)
-            return out(day, g[1] == "since " ? nil : add(.day, 1, to: day), g)
-        }
-        if let g = find(#"\b(recently|lately|these days)\b"#) { return out(add(.day, -14, to: today), nil, g) }
-        return (nil, nil, "", "")
+        plan.words = Array((plan.words + other).prefix(10))
+        return plan.isEmpty ? nil : plan
+    }
+
+    /// The question's own words, for when no model read it: each word once, as typed, in lower case.
+    /// Which of them say something is for the saved mail to tell (see `plan(words:isName:telling:)`).
+    /// - Parameter once: a word that comes twice is given once. Without it, the words come as they stand, one-letter words too.
+    public static func words(of question: String, once: Bool = true) -> [String] {
+        var seen = Set<String>()
+        return question.lowercased().replacingOccurrences(of: "’", with: "'")
+            .split(whereSeparator: { !($0.isLetter || $0.isNumber || "@.-_'".contains($0)) })
+            .map { $0.trimmingCharacters(in: CharacterSet(charactersIn: ".-_'")) }
+            .map { $0.hasSuffix("'s") ? String($0.dropLast(2)) : $0 }
+            .filter { once ? $0.count >= 2 && seen.insert($0).inserted : !$0.isEmpty }
+    }
+
+    /// A question nobody read, looked up by its own words. The mailbox says which words count: one it knows as
+    /// somebody's name is who, and of the rest only the words that tell mail apart are looked for. A word most
+    /// mail has ("the", "what") says nothing about one of them.
+    /// - Parameter isName: true for a word this mailbox knows as a name.
+    /// - Parameter telling: of these words, the ones that some mail has and most mail does not.
+    public static func plan(words: [String], isName: (String) -> Bool, telling: ([String]) -> [String]) -> MailAskPlan {
+        let who = Array(words.filter(isName).prefix(3))
+        return MailAskPlan(who: who, words: Array(telling(words.filter { !who.contains($0) }).prefix(10)))
     }
 
     // MARK: The part of a mail to read

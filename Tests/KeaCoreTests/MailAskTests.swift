@@ -1,8 +1,8 @@
 import XCTest
 @testable import KeaCore
 
-/// Questions about your mail: how a question is read (who, what, when), which stretch of a mail is given to
-/// a model, and which mails the saved mail finds.
+/// Questions about your mail: what a model's reading of a question asks the saved mail for, what is looked up
+/// when no model read it, which stretch of a mail is given to a model, and which mails the saved mail finds.
 final class MailAskTests: XCTestCase {
     private var folder: URL!
     private let me = "ana@fernhill.example"
@@ -25,92 +25,88 @@ final class MailAskTests: XCTestCase {
     }
 
     private func day(_ year: Int, _ month: Int, _ day: Int) -> Date { calendar.date(from: DateComponents(year: year, month: month, day: day))! }
-    private func read(_ question: String) -> MailAskPlan { MailAsk.read(question, now: now, calendar: calendar) }
+    /// What Ask looks for after a model answered `answer` to the question.
+    private func read(_ question: String, _ answer: String, names: Set<String> = []) -> MailAskPlan? {
+        MailAsk.plan(fromModel: answer, question: question, calendar: calendar, isName: names.contains)
+    }
 
     // MARK: Reading the question
 
-    func testTheUsersOwnQuestion() {
-        let plan = read("what did northwind say about production API?")
+    func testTheUsersOwnQuestion() throws {
+        let plan = try XCTUnwrap(read("what did northwind say about production API?", #"{"who":["northwind"],"mine":"","time":"","after":"","before":"","about":["production API"]}"#))
         XCTAssertEqual(plan.who, ["northwind"])
         XCTAssertEqual(plan.words, ["production", "api"])
         XCTAssertNil(plan.after)
         XCTAssertFalse(plan.mine)
     }
 
-    func testWhoComesAfterFromAndKeepsAFullName() {
-        XCTAssertEqual(read("anything from Jon Park about the firewall?").who, ["jon park"])
-        XCTAssertEqual(read("anything from Jon Park about the firewall?").words, ["firewall"])
-        XCTAssertEqual(read("show me mail from priya and tom on pricing").who, ["priya", "tom"])
-        XCTAssertEqual(read("what is northwind's quote").who, ["northwind"])
-        XCTAssertEqual(read("what is northwind's quote").words, ["quote"])
-    }
-
-    func testWhatYouWroteYourself() {
-        let plan = read("what did I tell Mira about the invoice in November?")
+    func testWhatYouWroteYourself() throws {
+        let plan = try XCTUnwrap(read("what did I tell Mira about the invoice in November?",
+            #"{"who":["Mira"],"mine":"I tell","time":"in November","after":"2026-11-01","before":"2026-12-01","about":["invoice"]}"#))
         XCTAssertTrue(plan.mine)
         XCTAssertEqual(plan.who, ["mira"])
         XCTAssertEqual(plan.words, ["invoice"])
         XCTAssertEqual(plan.after, day(2026, 11, 1))
         XCTAssertEqual(plan.before, day(2026, 12, 1))
+        XCTAssertEqual(plan.when, "in november")
+        // The model writes it a little differently ("I sent" for "did I send"): half of its words are the question's.
+        XCTAssertEqual(read("did I send the contract to priya", #"{"who":["priya"],"mine":"I sent","about":["contract"]}"#)?.mine, true)
+        XCTAssertEqual(read("what did priya send", #"{"who":["priya"],"mine":"my reply","about":[]}"#)?.mine, false, "nothing in the question says so")
     }
 
-    func testAQuestionWithNoNameHasNoWho() {
-        let plan = read("when does the production API go live?")
+    func testATimeCountsOnlyWhenTheQuestionNamesIt() throws {
+        // Dates with no words of the question behind them are the model's own.
+        let made = try XCTUnwrap(read("how much is the invoice from northwind", #"{"who":["northwind"],"time":"","after":"2026-12-01","before":"","about":["invoice"]}"#))
+        XCTAssertNil(made.after)
+        XCTAssertEqual(made.when, "")
+        let wrong = try XCTUnwrap(read("anything from priya?", #"{"who":["priya"],"time":"last week","after":"2026-12-14","before":"2026-12-21","about":[]}"#))
+        XCTAssertNil(wrong.after, "the question says nothing of last week")
+        let open = try XCTUnwrap(read("anything from priya since november?", #"{"who":["priya"],"time":"since november","after":"2026-11-01","before":"2026-10-01","about":[]}"#))
+        XCTAssertEqual(open.after, day(2026, 11, 1))
+        XCTAssertNil(open.before, "an end before the start is no end")
+        // The words of the time are not also what the mail is about.
+        let week = try XCTUnwrap(read("what came from tidepool last week", #"{"who":["tidepool"],"time":"last week","after":"2026-12-14","before":"2026-12-21","about":["last week","tidepool"]}"#))
+        XCTAssertEqual(week.words, [])
+        XCTAssertEqual(week.when, "last week")
+    }
+
+    func testWhatTheModelMadeUpIsNotTakenAsAsked() throws {
+        // A name nobody typed is dropped. A word nobody typed is only another way to say it: it comes last.
+        let plan = try XCTUnwrap(read("anything about the firewall?", #"{"who":["cloudflare"],"about":["security","firewall"]}"#))
         XCTAssertEqual(plan.who, [])
-        XCTAssertEqual(plan.words, ["production", "api", "live"])
-        let pronoun = read("what did they say about the price?")
-        XCTAssertEqual(pronoun.who, [])
-        XCTAssertEqual(pronoun.words, ["price"])
+        XCTAssertEqual(plan.words, ["firewall", "security"])
+        XCTAssertNil(read("hello there", "I cannot help with that."), "no reading: the question's own words are looked up instead")
+        XCTAssertNil(read("hello there", #"{"who":[],"mine":"","time":"","after":"","before":"","about":[""]}"#), "nothing to look for")
+        // "to" is in "tom", and is nobody: a name is whole words of the question.
+        XCTAssertEqual(read("what did tom say", #"{"who":["to","tom"],"about":[]}"#)?.who, ["tom"])
     }
 
-    func testTimesAreReadAndTakenOutOfTheWords() {
-        let today = day(2026, 12, 22)
-        var plan = read("what came in today about billing?")
-        XCTAssertEqual(plan.after, today)
-        XCTAssertEqual(plan.before, day(2026, 12, 23))
-        XCTAssertEqual(plan.words, ["came", "billing"])
+    func testTheMailboxKnowsANameTheModelLeftOut() throws {
+        // "has noor answered?": the model found nobody. The mailbox knows Noor.
+        let plan = try XCTUnwrap(read("has noor answered my question about the invoice?", #"{"who":[],"mine":"my question","about":["invoice","noor"]}"#, names: ["noor"]))
+        XCTAssertEqual(plan.who, ["noor"])
+        XCTAssertEqual(plan.words, ["invoice"], "a name is not also a word to look for")
+        // A word inside a name the model gave is left to that name: not every Jon and every Park.
+        XCTAssertEqual(read("what did jon park say", #"{"who":["Jon Park"],"about":[]}"#, names: ["jon", "park"])?.who, ["jon park"])
+        // With only a name, there is still something to look for.
+        XCTAssertEqual(read("anything from priya", #"{"who":[],"about":[]}"#, names: ["priya"])?.who, ["priya"])
+    }
 
-        plan = read("did anyone write about lunch yesterday")
-        XCTAssertEqual(plan.after, day(2026, 12, 21))
-        XCTAssertEqual(plan.before, today)
+    func testTheQuestionsOwnWords() {
+        XCTAssertEqual(MailAsk.words(of: "What did Northwind's team say, what about the API?"), ["what", "did", "northwind", "team", "say", "about", "the", "api"])
+        XCTAssertEqual(MailAsk.words(of: "mail from billing@harbor.example re: KEA-214"), ["mail", "from", "billing@harbor.example", "re", "kea-214"])
+        XCTAssertEqual(MailAsk.words(of: " ? "), [])
+    }
 
-        plan = read("what did northwind say last week?")
-        XCTAssertEqual(plan.after, day(2026, 12, 14), "the week starts on Monday in this calendar")
-        XCTAssertEqual(plan.before, day(2026, 12, 21))
-        XCTAssertEqual(plan.when, "last week")
+    func testWithNoModelTheMailboxSaysWhichWordsCount() {
+        // No list of small words: a name is what the mailbox knows as one, and a word counts when it tells mail apart.
+        let names: Set<String> = ["northwind"]
+        let common: Set<String> = ["what", "did", "say", "about", "the"]
+        let plan = MailAsk.plan(words: MailAsk.words(of: "what did northwind say about the production api"),
+                                isName: names.contains, telling: { $0.filter { !common.contains($0) } })
         XCTAssertEqual(plan.who, ["northwind"])
-        XCTAssertEqual(plan.words, [])
-
-        plan = read("invoices this month")
-        XCTAssertEqual(plan.after, day(2026, 12, 1))
-        XCTAssertNil(plan.before)
-
-        plan = read("what did jon send in the last 3 days")
-        XCTAssertEqual(plan.after, day(2026, 12, 19))
-        XCTAssertNil(plan.before)
-        XCTAssertEqual(plan.who, ["jon"])
-
-        plan = read("contracts since March 2025")
-        XCTAssertEqual(plan.after, day(2025, 3, 1))
-        XCTAssertNil(plan.before)
-
-        plan = read("what happened in 2025")
-        XCTAssertEqual(plan.after, day(2025, 1, 1))
-        XCTAssertEqual(plan.before, day(2026, 1, 1))
-
-        plan = read("what did mira write on monday")
-        XCTAssertEqual(plan.after, day(2026, 12, 21))
-        XCTAssertEqual(plan.before, today)
-    }
-
-    func testAMonthWithNoYearIsTheNewestOneThatBegan() {
-        XCTAssertEqual(read("orders in january").after, day(2026, 1, 1))
-        XCTAssertEqual(read("orders in december").after, day(2026, 12, 1))
-    }
-
-    func testMayIsAVerbUnlessItIsSaidAsAMonth() {
-        XCTAssertNil(read("who may know about the contract").after)
-        XCTAssertEqual(read("what did tom say in may").after, day(2026, 5, 1))
+        XCTAssertEqual(plan.words, ["production", "api"])
+        XCTAssertNil(plan.after)
     }
 
     // MARK: The part of a mail to read
@@ -180,7 +176,7 @@ final class MailAskTests: XCTestCase {
 
     func testACompanyIsFoundByDomainAndBySignature() {
         let (store, _) = filled()
-        let found = store.ask(read("what did northwind say about production API?"))
+        let found = store.ask(MailAskPlan(who: ["northwind"], words: ["production", "api"]))
         XCTAssertEqual(found.who, ["northwind"])
         XCTAssertEqual(Set(found.senders), ["priya@northwind.example", "tom.baker@northwind.example", "sara.lim@postbox.example"],
                        "the two at the domain, and the one who signs with the company's name; not the one who only named it once")
@@ -191,7 +187,7 @@ final class MailAskTests: XCTestCase {
 
     func testANameThatIsNobodyBecomesAWord() {
         let (store, _) = filled()
-        let found = store.ask(read("what did gateway say about the api"))
+        let found = store.ask(MailAskPlan(who: ["gateway"], words: ["api"]))
         XCTAssertEqual(found.who, [])
         XCTAssertEqual(found.senders, [])
         XCTAssertTrue(found.words.contains("gateway"))
@@ -200,32 +196,52 @@ final class MailAskTests: XCTestCase {
 
     func testTimeNarrowsWhatIsRead() {
         let (store, _) = filled()
-        let found = store.ask(read("what did sara lim write in november"))
+        let found = store.ask(MailAskPlan(who: ["sara lim"], after: day(2026, 11, 1), before: day(2026, 12, 1), when: "in november"))
         XCTAssertEqual(found.senders, ["sara.lim@postbox.example"])
         XCTAssertEqual(found.mails.map(\.subject), ["Delivery"])
-        let none = store.ask(read("what did sara lim write in 2024"))
+        let none = store.ask(MailAskPlan(who: ["sara lim"], after: day(2024, 1, 1), before: day(2025, 1, 1), when: "in 2024"))
         XCTAssertEqual(none.inReach, 0)
         XCTAssertTrue(none.mails.isEmpty)
     }
 
     func testANameWithNoWordsGivesTheirNewestMail() {
         let (store, _) = filled()
-        let found = store.ask(read("what did bo chen say?"), limit: 2)
+        let found = store.ask(MailAskPlan(who: ["bo chen"]), limit: 2)
         XCTAssertEqual(found.mails.map(\.subject), ["Lunch?", "Minutes"])
         XCTAssertEqual(found.inReach, 3)
     }
 
     func testAShortNameIsAWholeWordOnly() {
         let (store, _) = filled()
-        XCTAssertEqual(store.ask(read("what did bo say")).senders, ["bo@harbor.example"])
-        XCTAssertEqual(store.ask(read("mail from to")).senders, [], "“to” is in “tom” and “postbox”, and is nobody")
+        XCTAssertEqual(store.ask(MailAskPlan(who: ["bo"])).senders, ["bo@harbor.example"])
+        XCTAssertEqual(store.ask(MailAskPlan(who: ["to"])).senders, [], "“to” is in “tom” and “postbox”, and is nobody")
+    }
+
+    func testWithNoModelTheSavedMailReadsTheQuestion() {
+        let (store, _) = filled()
+        let plan = MailAsk.plan(words: MailAsk.words(of: "what did northwind say about the production api"), isName: store.isName, telling: store.telling)
+        XCTAssertEqual(plan.who, ["northwind"], "the mailbox knows it as a sender")
+        XCTAssertTrue(plan.words.contains("production") && plan.words.contains("api"))
+        XCTAssertFalse(plan.words.contains("what"), "no mail has it: it tells nothing apart")
+        XCTAssertFalse(plan.words.contains("northwind"), "a name is not also a word")
+        let found = store.ask(plan)
+        XCTAssertEqual(Set(found.mails.prefix(2).map(\.subject)), ["Re: Production API access", "Go-live date"])
+    }
+
+    func testAWordOfANameThatTheMailboxKnowsStandsForIt() {
+        // "the bank": nobody is called that. The mailbox knows "northwind" as a name, so "the northwind" finds its people.
+        let (store, _) = filled()
+        let found = store.ask(MailAskPlan(who: ["the northwind"], words: ["api"]))
+        XCTAssertEqual(found.who, ["northwind"])
+        XCTAssertEqual(Set(found.senders), ["priya@northwind.example", "tom.baker@northwind.example", "sara.lim@postbox.example"])
+        XCTAssertTrue(found.words.contains("the") && found.words.contains("api"), "what is left of the name is a word to look for")
     }
 
     func testMailInTrashIsNotRead() {
         let (store, ids) = filled()
         store.saveMailboxes(account: "work", [MailBox(account: "work", path: "INBOX", name: "Inbox", role: "inbox"), MailBox(account: "work", path: "Trash", name: "Trash", role: "trash")])
         store.moveLocal(ids: [ids[1]], to: "Trash")
-        let found = store.ask(read("when does the production api go live"))
+        let found = store.ask(MailAskPlan(words: ["production", "api", "live"]))
         XCTAssertFalse(found.mails.contains { $0.subject == "Go-live date" })
     }
 

@@ -76,46 +76,45 @@ enum MailAssist {
 
     static let promise = "Answers are made on this Mac. Mail text goes to AI outside this Mac only for accounts where you turned that on. Nothing is sent without your click."
 
-    // MARK: Who gets a message
+    // MARK: What a message wants
 
-    /// Whether a message typed in the Assistant is one for Mail. With a Claude key, a job to do on web pages still goes to Claude.
-    static func takes(_ text: String, hasKey: Bool) -> Bool {
-        guard on else { return false }
-        if !hasKey { return true }
-        if case .writing = scene { return true }
-        let asked = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        return ([sumUp, toDo, draft, catchUp, waiting, receipts] as [String]).contains(asked) || draftNotes(asked) != nil
-            || wantsCatchUp(asked) || OnDeviceModel.isQuestion(asked) || MailSmart.isQuestion(asked)
-    }
-
-    private static func wantsCatchUp(_ text: String) -> Bool {
-        let t = text.lowercased()
-        return ["catch me up", "catch up", "what's new", "what is new", "whats new"].contains { t.contains($0) }
-    }
-
-    /// "Any mail from Priya about the lease?" asks about all mail, even with one conversation open.
-    private static func aboutAllMail(_ text: String) -> Bool {
-        let t = " " + text.lowercased() + " "
-        return [" my mail", " my inbox", " inbox ", " all mail", " any mail", " my emails", " any email", " mail from ", " mails from ", " email from ", " emails from "].contains { t.contains($0) }
-    }
-
-    /// "Draft a reply saying I can come on Friday" → "I can come on Friday". Nil when no reply is asked for.
-    private static func draftNotes(_ text: String) -> String? {
-        let t = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        let low = t.lowercased()
-        let starts = ["draft a reply", "draft a response", "draft an answer", "draft reply", "write a reply", "write a response", "write an answer",
-                      "write back", "reply", "answer them", "answer this", "answer that", "answer with", "answer saying", "say yes", "say no"]
-        guard let start = starts.first(where: { low.hasPrefix($0) }) else { return nil }
-        // "Say yes" and "say no" are themselves what to say.
-        if start.hasPrefix("say ") { return t }
-        var rest = String(t.dropFirst(start.count)).trimmingCharacters(in: CharacterSet(charactersIn: " :,.-–—"))
-        // "Reply" must be the whole word: "replying to this is hard" is no order.
-        if let first = String(t.dropFirst(start.count)).unicodeScalars.first, CharacterSet.letters.contains(first) { return nil }
-        for lead in ["saying that ", "saying ", "to say that ", "to say ", "that says ", "that ", "with "] where rest.lowercased().hasPrefix(lead) {
-            rest = String(rest.dropFirst(lead.count))
-            break
+    /// The scene, as the model that reads a message is told about it.
+    private static func kind(_ scene: Scene) -> MailWishReader.Scene {
+        switch scene {
+        case .writing: .writing
+        case .reading: .reading
+        case .lists: .lists
         }
-        return rest
+    }
+
+    /// How long the model may take to say what a message wants. After that the message is taken as what is usual
+    /// for what is on screen.
+    private static let wishPatience = 6.0
+
+    /// A model on this Mac reads what a typed message wants: to be caught up, a question about all mail or about
+    /// the conversation on screen, an answer to be written, a change to the draft, or nothing to do with mail.
+    /// It is given the message only, never a mail. Kea keeps no lists of words that ask or order.
+    /// - Returns: nil when the model gave nothing usable in time.
+    static func wish(_ asked: String, scene: MailWishReader.Scene, reader: AIPick) async -> MailWishRead? {
+        #if DEBUG
+        if let canned = DebugState.mailWishAnswer { return MailWishReader.read(fromModel: canned, typed: asked, scene: scene) }
+        #endif
+        let instructions = MailWishReader.instructions(scene)
+        let prompt = MailWishReader.prompt(String(asked.prefix(500)))
+        let answer = await MailModel.inTime(wishPatience) {
+            reader.isApple ? try? await OnDeviceModel.mailWish(prompt, instructions: instructions, scene: scene)
+                           : try? await AIHub.shared.run(reader, system: instructions, prompt: prompt)
+        }
+        return MailWishReader.read(fromModel: answer, typed: asked, scene: scene)
+    }
+
+    /// The model that reads what a message wants. Nil when this Mac has none ready.
+    private static func wishReader(_ asked: String) -> AIPick? {
+        #if DEBUG
+        // "(none)" stands for a Mac with no model at all.
+        if let canned = DebugState.mailWishAnswer { return canned == "(none)" ? nil : .apple }
+        #endif
+        return MailModel.readerOnThisMac(for: asked.count + 1500)
     }
 
     // MARK: Answering
@@ -201,19 +200,107 @@ enum MailAssist {
         var work: @MainActor (AgentRun, @escaping Update) async throws -> Void
     }
 
-    static func send(_ text: String, quote: AgentRun.Quote? = nil, run: AgentRun) {
+    /// Takes a message typed in the Assistant while Mail is on screen.
+    ///
+    /// Kea's own buttons say what they want by themselves. Any other message is read by a model on this Mac first.
+    /// The message shows in the talk at once, and whoever answers takes the turn up from there.
+    /// - Parameter hasKey: another model is set up that can do jobs on the web. A message that is not about mail
+    ///   goes on to it, through `elsewhere`. With no such model, and while a mail is being written, every message
+    ///   is one for Mail.
+    /// - Parameter elsewhere: sends the message on. It is handed the turn that was started for it, if one was.
+    static func send(_ text: String, quote: AgentRun.Quote? = nil, run: AgentRun, hasKey: Bool = false,
+                     elsewhere: @escaping @MainActor (_ begun: Int?) -> Void = { _ in }) {
+        let asked = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        let scene = scene
+        var mayLeave = hasKey
+        if case .writing = scene { mayLeave = false }
+        // Known without reading: a question about words highlighted in this talk that has nowhere else to go, and
+        // Kea's own buttons.
+        if quote != nil, !mayLeave {
+            start(text, quote: quote, run: run) { plan(for: asked, scene: scene, wish: MailWishRead(kind(scene).usual), quote: quote) }
+            return
+        }
+        if quote == nil, isButton(asked, scene) {
+            start(text, quote: nil, run: run) { button(asked, scene) ?? fixed("") }
+            return
+        }
+        // A model on this Mac reads what the message wants.
+        guard let reader = wishReader(asked) else {
+            // Nobody here can read it. The model that does jobs can look into mail too, where an account allows it.
+            if mayLeave {
+                elsewhere(nil)
+            } else {
+                start(text, quote: quote, run: run) { plan(for: asked, scene: scene, wish: MailWishRead(kind(scene).usual), quote: quote) }
+            }
+            return
+        }
+        guard let begun = run.begin(text, quote: quote, activity: "Reading what you asked") else { return }
+        Task { @MainActor [weak run] in
+            let read = await wish(asked, scene: kind(scene), reader: reader)
+            // Stopped, or the talk was cleared, while the message was read.
+            guard let run, run.isWaiting(begun) else { return }
+            if mayLeave, read?.wish == .other {
+                elsewhere(begun)
+                return
+            }
+            // Not about mail, and no one else to hand it to: Mail's helper does what it can with it.
+            let wish = read.flatMap { $0.wish == .other ? nil : $0 } ?? MailWishRead(kind(scene).usual)
+            start(text, quote: quote, run: run, taking: begun) { plan(for: asked, scene: scene, wish: wish, quote: quote) }
+        }
+    }
+
+    /// Builds the plan and starts its turn. Which accounts' mail the plan reads is noted while it is built.
+    private static func start(_ text: String, quote: AgentRun.Quote?, run: AgentRun, taking begun: Int? = nil, _ build: () -> Plan) {
         reading = []
         quoted = accounts(of: quote)
-        let plan = plan(for: text.trimmingCharacters(in: .whitespacesAndNewlines), quote: quote)
+        let plan = build()
         let accounts = reading
         quoted = []
-        run.sendLocal(text, quote: quote, notice: plan.notice, activity: plan.activity) { [weak run] _, update in
+        run.sendLocal(text, quote: quote, notice: plan.notice, activity: plan.activity, taking: begun) { [weak run] _, update in
             guard let run else { return }
             try await marking(accounts, in: run) { try await plan.work(run, update) }
         }
     }
 
-    private static func plan(for asked: String, quote: AgentRun.Quote? = nil) -> Plan {
+    /// True for the words of one of Kea's own buttons, where that button is shown.
+    private static func isButton(_ asked: String, _ scene: Scene) -> Bool {
+        if [catchUp, waiting, receipts].contains(asked) { return true }
+        switch scene {
+        case .writing: return [write, shorter, friendlier].contains(asked)
+        case .reading: return [sumUp, toDo, draft].contains(asked)
+        case .lists: return false
+        }
+    }
+
+    /// What one of Kea's own buttons does. The words are Kea's, so there is nothing to read.
+    private static func button(_ asked: String, _ scene: Scene) -> Plan? {
+        switch asked {
+        case catchUp: return answering(MailSmart.catchUpJob())
+        case waiting: return answering(MailSmart.waitingJob())
+        case receipts: return answering(MailSmart.receiptsJob())
+        default: break
+        }
+        switch scene {
+        case .writing(let composer):
+            switch asked {
+            case write: return writing(composer, twist: "")
+            case shorter: return writing(composer, twist: "Make it shorter: fewer words, the same points.")
+            case friendlier: return writing(composer, twist: "Make it friendlier and warmer, without changing what it says.")
+            default: return nil
+            }
+        case .reading(let rows):
+            switch asked {
+            case sumUp, toDo: return asking(asked, about: rows)
+            case draft: return drafting(notes: "")
+            default: return nil
+            }
+        case .lists:
+            return nil
+        }
+    }
+
+    /// What to do with a typed message, once it is known what it wants.
+    private static func plan(for asked: String, scene: Scene, wish: MailWishRead, quote: AgentRun.Quote? = nil) -> Plan {
         // A question about something said earlier in this talk: it is answered from that text, with the mail on screen beside it.
         if let quote {
             let rows: [MailRow] = switch scene {
@@ -223,31 +310,38 @@ enum MailAssist {
             return asking(asked, about: rows, quote: quote)
         }
         // Some questions are about all your mail, whatever is open.
-        switch asked {
-        case catchUp: return answering(MailSmart.catchUpJob())
-        case waiting: return answering(MailSmart.waitingJob())
-        case receipts: return answering(MailSmart.receiptsJob())
-        default:
-            if wantsCatchUp(asked) { return answering(MailSmart.catchUpJob()) }
-            if aboutAllMail(asked) { return answering(MailSmart.askMailJob(asked)) }
+        switch wish.wish {
+        case .catchUp: return answering(MailSmart.catchUpJob())
+        case .allMail: return askingAllMail(asked)
+        default: break
         }
         switch scene {
         case .writing(let composer):
             // A question while you write is about the mail you answer; anything else says how to change the draft.
-            if asked != write, asked != shorter, asked != friendlier, OnDeviceModel.isQuestion(asked) || MailSmart.isQuestion(asked) {
-                return mail.messages.isEmpty ? answering(MailSmart.askMailJob(asked)) : asking(asked, about: mail.messages)
-            }
-            switch asked {
-            case write: return writing(composer, twist: "")
-            case shorter: return writing(composer, twist: "Make it shorter: fewer words, the same points.")
-            case friendlier: return writing(composer, twist: "Make it friendlier and warmer, without changing what it says.")
-            default: return writing(composer, twist: asked)
-            }
+            if wish.wish == .thisMail { return mail.messages.isEmpty ? askingAllMail(asked) : asking(asked, about: mail.messages) }
+            return writing(composer, twist: asked)
         case .reading(let rows):
-            if let notes = draftNotes(asked) { return drafting(notes: notes) }
+            if wish.wish == .reply { return drafting(notes: wish.say) }
             return asking(asked, about: rows)
         case .lists:
-            return answering(MailSmart.askMailJob(asked))
+            return askingAllMail(asked)
+        }
+    }
+
+    /// A question over all your mail. A model on this Mac reads it first (who, when, what), then the saved mail
+    /// finds what fits. Whose mail the answer is made from, and who may read it, is known only then.
+    private static func askingAllMail(_ asked: String) -> Plan {
+        Plan(notice: nil, activity: "Reading your question on this Mac") { run, update in
+            let read = await MailSmart.readQuestion(asked)
+            // Stopped while the question was read: no mail is looked up, and none is handed to a model.
+            try Task.checkCancellation()
+            reading = []
+            quoted = []
+            let plan = answering(MailSmart.askMailJob(asked, plan: read))
+            let accounts = reading
+            run.setActivity(plan.activity)
+            try await marking(accounts, in: run) { try await plan.work(run, update) }
+            if let notice = plan.notice { run.addNotice(notice) }
         }
     }
 

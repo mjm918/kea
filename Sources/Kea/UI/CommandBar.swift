@@ -263,8 +263,9 @@ struct CommandBar: View {
             }
         }
 
-        // A question typed anywhere can be asked of your mail: Mail opens with the answer.
-        if !inMail, MailModel.shared.enabled, !MailModel.shared.accounts.isEmpty, MailSmart.isQuestion(text) {
+        // A question typed anywhere can be asked of your mail: Mail opens with the answer. A question is what ends
+        // in a question mark, the same as in Mail's own search field.
+        if !inMail, MailModel.shared.enabled, !MailModel.shared.accounts.isEmpty, MailSmart.asksByMark(text) {
             rows.append(Row(id: "ask-mail", group: "Ask your mail", symbol: "envelope.fill", title: text) {
                 browser.showMail()
                 MailModel.shared.composer = nil

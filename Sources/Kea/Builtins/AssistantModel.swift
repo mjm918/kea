@@ -52,14 +52,25 @@ final class AssistantModel {
         let images = attachments
         let quote = quote
         let message = typed.isEmpty && quote != nil ? Self.quoteAlone : (typed.isEmpty && !images.isEmpty ? "Take a look at this." : text)
-        var hidden = note
         self.quote = nil
-        // With Mail on screen, questions are about your mail, and Mail's own rules say who may read it.
-        if images.isEmpty, MailAssist.takes(message, hasKey: ready) {
+        // With Mail on screen, a message is one about your mail, and Mail's own rules say who may read it. Only a
+        // message that is not about mail goes on from there, when another model is set up to take it.
+        if images.isEmpty, MailAssist.on {
+            let hidden = note
             note = nil
-            MailAssist.send(message, quote: quote, run: run)
+            MailAssist.send(message, quote: quote, run: run, hasKey: ready) { [weak self] begun in
+                self?.sendOn(message, images: [], hidden: hidden, quote: quote, ready: ready, taking: begun)
+            }
             return
         }
+        sendOn(message, images: images, hidden: note, quote: quote, ready: ready)
+    }
+
+    /// Sends a message that is not for Mail's helper: to Apple's model for a quick question about the page, or to
+    /// the chosen model.
+    /// - Parameter begun: the turn the message was already shown in, while it was read to see who it is for.
+    private func sendOn(_ message: String, images: [AgentRun.Attachment], hidden note: String?, quote: AgentRun.Quote?, ready: Bool, taking begun: Int? = nil) {
+        var hidden = note
         // Text highlighted in an answer about mail is mail text. It follows Mail's rule: it goes to a model outside this
         // Mac only when every account it came from allows that. So does mail text that is already in this talk's
         // history, which goes along with every question.
@@ -68,15 +79,15 @@ final class AssistantModel {
         let outside = !(AIHub.shared.assistantProvider?.onThisMac ?? false)
         let staysHere = !mailText.isEmpty && outside && !MailSmart.outsideAllowed(mailText)
         if staysHere, !app.onDevice.ready {
-            note = nil
-            run.sendLocal(message, quote: quote) { _, update in update(MailSmart.whyNot) }
+            self.note = nil
+            run.sendLocal(message, quote: quote, taking: begun) { _, update in update(MailSmart.whyNot) }
             return
         }
         // Apple's model answers quick questions about the open page. A question about quoted words is not one of
         // those: it goes to the chosen model, unless the words have to stay here or there is no other model.
         if staysHere || app.onDevice.shouldAnswer(message, images: !images.isEmpty || quote != nil, hasKey: ready) {
             attachments = []
-            note = nil
+            self.note = nil
             let tab = app.browser.tab
             // Apple's model reads text files, but not pictures or PDFs.
             let texts = images.filter { $0.mediaType == "text/plain" }
@@ -87,7 +98,7 @@ final class AssistantModel {
             let notice = staysHere ? "Answered on this Mac by Apple's model: this chat holds text from mail that stays on this Mac."
                        : images.count > texts.count ? "Answered on this Mac by Apple's model, which cannot see pictures or PDFs."
                                                     : "Answered on this Mac by Apple's model."
-            run.sendLocal(message, quote: quote, notice: notice) { [weak self] question, update in
+            run.sendLocal(message, quote: quote, notice: notice, taking: begun) { [weak self] question, update in
                 guard let self else { return }
                 // An answer about quoted mail text is mail text too, if it is highlighted later.
                 try await MailAssist.marking(quotedMail, in: self.run) {
@@ -102,12 +113,18 @@ final class AssistantModel {
             }
             return
         }
-        guard let client = AIHub.shared.assistantClient() else { return }
+        guard let client = AIHub.shared.assistantClient() else {
+            // The message is in the talk already: it gets a line that says why nobody answers it.
+            if begun != nil {
+                run.sendLocal(message, quote: quote, taking: begun) { _, update in update("No model is set up to answer this. Add one in Settings, under AI.") }
+            }
+            return
+        }
         run.client = client
         attachments = []
-        note = nil
+        self.note = nil
         MailAssist.joinedHistory(quotedMail)
-        run.send(message, images: images, hidden: hidden, quote: quote)
+        run.send(message, images: images, hidden: hidden, quote: quote, taking: begun)
         // What it answers was made with that mail text in front of it. Highlighted later, it is mail text too.
         MailAssist.markComing(MailAssist.inHistory, in: run)
         watch()

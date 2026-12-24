@@ -117,6 +117,97 @@ import Testing
     }
 
     /// A run with one tool that waits until it is told to go on.
+    // MARK: A message that is shown before it is known who answers
+
+    private func shown(_ run: AgentRun) -> [String] {
+        run.entries.map { entry -> String in
+            switch entry {
+            case .assistant(_, let text): return "a:" + text
+            case .user(_, let text): return "u:" + text
+            case .notice(_, let text): return "n:" + text
+            default: return "other"
+            }
+        }
+    }
+
+    @Test func aMessageShownEarlyIsNotShownTwice() async throws {
+        let run = makeRun(FakeTransport([]), Recorder())
+        let begun = try #require(run.begin("Anything new?", activity: "Reading what you asked"))
+        #expect(shown(run) == ["u:Anything new?"])
+        #expect(run.state == .running)
+        #expect(run.currentActivity == "Reading what you asked")
+        #expect(run.isWaiting(begun))
+        #expect(run.begin("And this?", activity: "x") == nil, "one message at a time")
+        run.sendLocal("Anything new?", taking: begun) { _, update in
+            run.setActivity("Reading your mail on this Mac")
+            update("Two new mails.")
+            run.addNotice("Answered on this Mac by Apple's model.")
+        }
+        await waitUntil { run.state == .finished }
+        #expect(shown(run) == ["u:Anything new?", "a:Two new mails.", "n:Answered on this Mac by Apple's model."])
+    }
+
+    @Test func aMessageShownEarlyCanGoToTheChosenModel() async throws {
+        let transport = FakeTransport([textReply("Booked.")])
+        let run = makeRun(transport, Recorder())
+        let begun = try #require(run.begin("Book a table for two", activity: "Reading what you asked"))
+        run.send("Book a table for two", taking: begun)
+        await waitUntil { run.state == .finished }
+        #expect(shown(run) == ["u:Book a table for two", "a:Booked."])
+        #expect(lastUserText(transport.requests[0]).contains("Book a table for two"))
+    }
+
+    @Test func aMessageStoppedWhileItWasReadIsNotAnswered() async throws {
+        let transport = FakeTransport([textReply("never asked for")])
+        let run = makeRun(transport, Recorder())
+        let begun = try #require(run.begin("What did Priya say?", activity: "Reading what you asked"))
+        run.stop()
+        #expect(!run.isWaiting(begun))
+        var ran = false
+        run.sendLocal("What did Priya say?", taking: begun) { _, update in ran = true; update("She said yes.") }
+        run.send("What did Priya say?", taking: begun)
+        try? await Task.sleep(nanoseconds: 80_000_000)
+        #expect(!ran)
+        #expect(transport.requests.isEmpty)
+        #expect(shown(run) == ["u:What did Priya say?", "n:Stopped."])
+        // The talk was cleared and a new message is being read: the old one may not take that turn.
+        run.reset()
+        let next = try #require(run.begin("Hello", activity: "Reading what you asked"))
+        run.sendLocal("What did Priya say?", taking: begun) { _, update in ran = true; update("She said yes.") }
+        try? await Task.sleep(nanoseconds: 80_000_000)
+        #expect(!ran)
+        #expect(run.isWaiting(next))
+        #expect(shown(run) == ["u:Hello"])
+    }
+
+    @Test func aLineUnderAnAnswerIsWrittenOnlyInItsOwnTurn() async {
+        let run = makeRun(FakeTransport([]), Recorder())
+        run.addNotice("Answered on this Mac.")
+        run.setActivity("Busy")
+        #expect(run.entries.isEmpty && run.currentActivity.isEmpty, "nothing is running")
+        var goOn: CheckedContinuation<Void, Never>?
+        var ended = false
+        run.sendLocal("What does the invoice say?") { _, update in
+            await withCheckedContinuation { goOn = $0 }
+            run.addNotice("Answered on this Mac by Apple's model.")
+            run.setActivity("Old work")
+            ended = true
+        }
+        await waitUntil { goOn != nil }
+        run.reset()
+        var release: CheckedContinuation<Void, Never>?
+        run.sendLocal("Hello", activity: "New work") { _, update in
+            update("Hi.")
+            await withCheckedContinuation { release = $0 }
+        }
+        await waitUntil { release != nil }
+        goOn?.resume()
+        await waitUntil { ended }
+        #expect(shown(run) == ["u:Hello", "a:Hi."])
+        #expect(run.currentActivity == "New work")
+        release?.resume()
+    }
+
     private func runWithASlowStep(_ transport: FakeTransport, _ step: SlowStep) -> AgentRun {
         let wait = ToolSpec(name: "wait", description: "Wait", inputSchema: ToolSpec.schema(["ref": ["type": "string"]], required: [])) { _, _ in
             await withCheckedContinuation { step.goOn = $0 }

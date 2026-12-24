@@ -65,6 +65,92 @@ struct MailAlsoAnswer {
     var also: [String]
 }
 
+/// The shape Apple's model answers in when it reads a question about your mail: who, when and what about.
+@Generable
+struct MailAskAnswer {
+    @Guide(description: "Every person or company the question names, copied from the question: the one who wrote or sent the mail, or the one it went to. Empty when the question names nobody.", .maximumCount(3))
+    var who: [String]
+    @Guide(description: "The exact words of the question that say the asker wrote or sent the mail themselves, like: I told, I sent, my reply. Empty when it does not say so.")
+    var mine: String
+    @Guide(description: "The exact words of the question that name a time, like: last month, this week, since monday, today. Empty when it names no time.")
+    var time: String
+    @Guide(description: "The first day of that time, as YYYY-MM-DD. Empty when the question names no time.")
+    var after: String
+    @Guide(description: "The first day after that time, as YYYY-MM-DD. Empty when the question names no time, or the time has no end.")
+    var before: String
+    @Guide(description: "What the question is about: the words a mail on it would hold, copied from the question. Never a name from who, never the words of the time, never the words that only ask.", .maximumCount(5))
+    var about: [String]
+}
+
+/// The shapes Apple's model answers in when it reads what a message to Mail's helper wants. There is one for each
+/// thing that can be on screen, so the model can only name a wish that makes sense there.
+@Generable
+struct MailWishInLists {
+    @Generable
+    enum Want: String { case catch_up, all_mail, other }
+    @Guide(description: "What the message wants, as the instructions explain each name.")
+    var want: Want
+}
+
+@Generable
+struct MailWishInReading {
+    @Generable
+    enum Want: String { case catch_up, all_mail, this_mail, reply, other }
+    @Guide(description: "What the message wants, as the instructions explain each name.")
+    var want: Want
+    @Guide(description: "Only when want is reply: the words of the message that say what the answer should tell, copied just as typed. Empty when the message does not say what to tell, and for every other want.")
+    var say: String
+}
+
+@Generable
+struct MailWishInWriting {
+    @Generable
+    enum Want: String { case catch_up, all_mail, this_mail, change }
+    @Guide(description: "What the message wants, as the instructions explain each name.")
+    var want: Want
+}
+
+/// The shape Apple's model answers in when it says which mail a rule written in plain words is about.
+@Generable
+struct MailRuleWhich {
+    @Generable
+    struct Entry {
+        @Guide(description: "Names, mail addresses or domains of the senders the rule names, copied from the rule. Empty when the rule names no sender.", .maximumCount(4))
+        var from: [String]
+        @Guide(description: "Words the mail must have in its subject or its text, copied from the rule. Never the words that say what to do with the mail. Empty when the rule names none.", .maximumCount(4))
+        var words: [String]
+        @Guide(description: "Words the mail must have in its subject line, only when the rule itself says subject or title. Empty otherwise.", .maximumCount(4))
+        var subject: [String]
+    }
+
+    @Guide(description: "Which mail the rule is about. Empty when the rule does not say which mail.", .maximumCount(3))
+    var any: [Entry]
+}
+
+/// The shape Apple's model answers in when it says what a rule written in plain words does with the mail. What
+/// the rule said comes first, so it has looked before it says yes or no, and Kea can check those words.
+@Generable
+struct MailRuleDoes {
+    @Generable
+    enum Group: String { case none, person, receipt, travel, newsletter, notification, promotion }
+    @Guide(description: "The words of the rule that say what to do with the mail, copied from the rule as written. Empty when the rule only says which mail it is about.")
+    var said: String
+    @Guide(description: "True only when the rule says to mark the mail as read.")
+    var read: Bool
+    @Guide(description: "True only when the rule says to flag or star the mail.")
+    var flag: Bool
+    @Guide(description: "True only when the rule says to show no notice for the mail, to stay quiet about it, or not to tell the person.")
+    var quiet: Bool
+    @Guide(description: "True only when the rule says to always show a notice for the mail or always tell the person.")
+    var loud: Bool
+    @Guide(description: "True only when the rule says to archive the mail, to keep it out of the inbox, or that it should skip the inbox.")
+    var archive: Bool
+    @Guide(description: "True only when the rule says to delete the mail, throw it away or move it to the trash.")
+    var trash: Bool
+    @Guide(description: "The group the rule moves or sorts the mail into, only when the rule names that group. Otherwise none.")
+    var moveTo: Group
+}
+
 /// The model will not read this one mail: its language, its length, or words Apple's model stays away from.
 /// The model itself is fine, so the mail keeps the rules' guess and the next mail gets its turn.
 struct MailSortRefused: Error {}
@@ -84,6 +170,51 @@ extension OnDeviceModel {
         let made = try await LanguageModelSession(instructions: instructions)
             .respond(to: String(topic.prefix(200)), generating: MailAlsoAnswer.self, options: options).content
         return String(decoding: (try? JSONSerialization.data(withJSONObject: ["also": made.also])) ?? Data(), as: UTF8.self)
+    }
+
+    /// Apple's model reads a question about your mail: who, when and what about. It is given the question only.
+    nonisolated static func mailQuestion(_ question: String, instructions: String) async throws -> String {
+        let options = GenerationOptions(sampling: .greedy, maximumResponseTokens: 220)
+        let made = try await LanguageModelSession(instructions: instructions)
+            .respond(to: String(question.prefix(500)), generating: MailAskAnswer.self, options: options).content
+        let object: [String: Any] = ["who": made.who, "mine": made.mine, "time": made.time, "after": made.after, "before": made.before, "about": made.about]
+        return String(decoding: (try? JSONSerialization.data(withJSONObject: object)) ?? Data(), as: UTF8.self)
+    }
+
+    /// Apple's model reads what a message to Mail's helper wants. It is given the message only.
+    nonisolated static func mailWish(_ prompt: String, instructions: String, scene: MailWishReader.Scene) async throws -> String {
+        let options = GenerationOptions(sampling: .greedy, maximumResponseTokens: 120)
+        let session = LanguageModelSession(instructions: instructions)
+        let asked = String(prompt.prefix(600))
+        var want = "", say = ""
+        switch scene {
+        case .lists: want = try await session.respond(to: asked, generating: MailWishInLists.self, options: options).content.want.rawValue
+        case .writing: want = try await session.respond(to: asked, generating: MailWishInWriting.self, options: options).content.want.rawValue
+        case .reading:
+            let made = try await session.respond(to: asked, generating: MailWishInReading.self, options: options).content
+            want = made.want.rawValue
+            say = made.say
+        }
+        return String(decoding: (try? JSONSerialization.data(withJSONObject: ["want": want, "say": say])) ?? Data(), as: UTF8.self)
+    }
+
+    /// Apple's model says which mail a rule written in plain words is about. It is given the rule only, never a mail.
+    nonisolated static func mailRuleWhich(_ prompt: String, instructions: String) async throws -> String {
+        let options = GenerationOptions(sampling: .greedy, maximumResponseTokens: 200)
+        let made = try await LanguageModelSession(instructions: instructions)
+            .respond(to: String(prompt.prefix(600)), generating: MailRuleWhich.self, options: options).content
+        let any = made.any.map { ["from": $0.from, "words": $0.words, "subject": $0.subject] }
+        return String(decoding: (try? JSONSerialization.data(withJSONObject: ["any": any])) ?? Data(), as: UTF8.self)
+    }
+
+    /// Apple's model says what a rule written in plain words does with the mail. It is given the rule only.
+    nonisolated static func mailRuleDoes(_ prompt: String, instructions: String) async throws -> String {
+        let options = GenerationOptions(sampling: .greedy, maximumResponseTokens: 220)
+        let made = try await LanguageModelSession(instructions: instructions)
+            .respond(to: String(prompt.prefix(600)), generating: MailRuleDoes.self, options: options).content
+        let object: [String: Any] = ["said": made.said, "read": made.read, "flag": made.flag, "quiet": made.quiet, "loud": made.loud, "archive": made.archive,
+                                     "trash": made.trash, "moveTo": made.moveTo.rawValue]
+        return String(decoding: (try? JSONSerialization.data(withJSONObject: object)) ?? Data(), as: UTF8.self)
     }
 
     /// Apple's model reads a search typed in plain words. What it says comes back as the JSON any other model writes.

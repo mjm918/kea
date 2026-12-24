@@ -321,7 +321,7 @@ extension MailModel {
     }
 
     /// How long a model may take to read a search. After that the words as typed stand.
-    static let findPatience = 12.0
+    nonisolated static let findPatience = 12.0
 
     /// One question about typed words to a model: how to read them, or with `also`, other ways to say them.
     /// Apple's model is handed the shape of the answer; any other writes it out. Nil when it gave no answer in
@@ -334,25 +334,38 @@ extension MailModel {
             return canned.isEmpty ? nil : canned
         }
         #endif
-        return await withCheckedContinuation { (done: CheckedContinuation<String?, Never>) in
+        return await inTime {
+            if also {
+                return pick.isApple ? try? await OnDeviceModel.alsoWords(typed, instructions: MailFind.alsoInstructions)
+                                    : try? await AIHub.shared.run(pick, system: MailFind.alsoInstructions, prompt: typed)
+            }
+            return pick.isApple ? try? await OnDeviceModel.findMail(typed, instructions: MailFind.instructions())
+                                : try? await AIHub.shared.run(pick, system: MailFind.instructions(), prompt: typed)
+        }
+    }
+
+    /// Waits for one short answer of a model, but no longer than `patience` seconds. Nil when it took longer or gave
+    /// nothing: whoever asked goes on without it.
+    static func inTime(_ patience: Double = findPatience, _ question: @escaping @MainActor () async -> String?) async -> String? {
+        await withCheckedContinuation { (done: CheckedContinuation<String?, Never>) in
             var answered = false
             let work = Task {
-                let answer: String?
-                if also {
-                    answer = pick.isApple ? try? await OnDeviceModel.alsoWords(typed, instructions: MailFind.alsoInstructions)
-                                          : try? await AIHub.shared.run(pick, system: MailFind.alsoInstructions, prompt: typed)
-                } else {
-                    answer = pick.isApple ? try? await OnDeviceModel.findMail(typed, instructions: MailFind.instructions())
-                                          : try? await AIHub.shared.run(pick, system: MailFind.instructions(), prompt: typed)
-                }
+                let answer = await question()
                 if !answered { answered = true; done.resume(returning: answer) }
             }
             Task {
-                try? await Task.sleep(nanoseconds: UInt64(findPatience * 1_000_000_000))
+                try? await Task.sleep(nanoseconds: UInt64(patience * 1_000_000_000))
                 work.cancel()
                 if !answered { answered = true; done.resume(returning: nil) }
             }
         }
+    }
+
+    /// The model that reads what you typed: a search, a question, a message to Mail's helper. Only one on this
+    /// Mac: what you type stays here. Nil when this Mac has none ready.
+    static func readerOnThisMac(for length: Int) -> AIPick? {
+        guard let pick = AIHub.shared.pick(job: .sort, length: length, outsideAllowed: false), !pick.outside else { return nil }
+        return pick
     }
 
     static func said(_ plan: MailFindPlan) -> String {
@@ -366,7 +379,7 @@ extension MailModel {
         let typed = searchText.trimmingCharacters(in: .whitespaces)
         // The search's own short forms ("from:", "is:unread") say exactly what is wanted. Nothing to read there.
         guard place == .search, typed.count >= 3, findReads[typed] == nil, findReading == nil, !MailStore.usesShortForms(typed) else { return }
-        guard let pick = AIHub.shared.pick(job: .sort, length: typed.count, outsideAllowed: false), !pick.outside else { return }
+        guard let pick = Self.readerOnThisMac(for: typed.count) else { return }
         findReading = typed
         found?.busy = true
         Task { [weak self] in

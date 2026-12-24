@@ -1248,9 +1248,14 @@ public final class MailStore: @unchecked Sendable {
     /// at least half as often there as in what the mail says. "lucia" is one, "mail" and "may" are not, though a
     /// sender is called Mail Delivery and another May.
     public func isName(_ word: String) -> Bool {
+        lock.lock(); defer { lock.unlock() }
+        return knowsName(word)
+    }
+
+    /// `isName`, for callers that hold the lock already.
+    private func knowsName(_ word: String) -> Bool {
         let wanted = String(word.lowercased().unicodeScalars.filter { CharacterSet.alphanumerics.contains($0) })
         guard wanted.count >= 3, wanted == word.lowercased() else { return false }
-        lock.lock(); defer { lock.unlock() }
         guard hasWordSearch else { return false }
         func count(_ columns: String) -> Int {
             queryRows("SELECT COUNT(*) FROM mail_words WHERE mail_words MATCH ?", [columns + " : \"" + wanted + "\""]).first.map { Int(int($0[0])) } ?? 0
@@ -1306,12 +1311,21 @@ public final class MailStore: @unchecked Sendable {
         var senders: [String] = []
         for name in plan.who {
             let matched = self.senders(named: name)
-            if matched.isEmpty {
-                // Nobody by that name: it is a word to look for.
-                words += name.split(separator: " ").map(String.init).filter { !words.contains($0) }
-            } else {
+            if !matched.isEmpty {
                 found.who.append(name)
                 senders += matched.filter { !senders.contains($0) }
+                continue
+            }
+            // Nobody by the whole of it. In "the bank" or "my landlord", the word this mailbox knows as a name
+            // stands for it. What is left is a word to look for.
+            for part in name.split(separator: " ").map(String.init) {
+                let known = name.contains(" ") && knowsName(part) ? self.senders(named: part) : []
+                if known.isEmpty {
+                    if !words.contains(part) { words.append(part) }
+                } else {
+                    found.who.append(part)
+                    senders += known.filter { !senders.contains($0) }
+                }
             }
         }
         senders = Array(senders.prefix(300))

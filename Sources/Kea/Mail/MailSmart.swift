@@ -327,15 +327,35 @@ enum MailSmart {
 
     // MARK: Ask your mail
 
-    private static let fillers: Set<String> = ["what", "when", "where", "which", "who", "whom", "why", "how", "did", "does", "do", "is", "are", "was", "were", "the", "a", "an", "of",
-                                               "to", "in", "on", "at", "for", "from", "with", "about", "my", "me", "i", "and", "or", "that", "this", "it", "say", "said", "tell", "told",
-                                               "show", "find", "mail", "mails", "email", "emails", "any", "have", "has", "had", "get", "got", "can", "could", "should", "would", "will", "there", "their", "them", "they", "you", "your", "much", "many", "long", "last", "latest"]
+    /// True for words that end in a question mark. The mark is the person's own sign that they ask: Kea keeps
+    /// no list of words that ask.
+    static func asksByMark(_ text: String) -> Bool {
+        let asked = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard asked.count > 3, let last = asked.last else { return false }
+        return "?？؟".contains(last)
+    }
 
-    static func isQuestion(_ text: String) -> Bool {
-        let t = text.lowercased().trimmingCharacters(in: .whitespaces)
-        guard t.split(separator: " ").count >= 3, !t.contains("from:"), !t.contains("subject:"), !t.contains("is:"), !t.contains("has:") else { return false }
-        let starts = ["what", "when", "where", "which", "who", "why", "how", "did ", "does ", "do ", "is ", "are ", "was ", "were ", "can ", "has ", "have ", "show me", "find ", "tell me", "sum up", "summarise", "summarize"]
-        return t.hasSuffix("?") || starts.contains { t.hasPrefix($0) }
+    /// What a question asks your mail for: who, when and what. A model on this Mac reads it, and is given the
+    /// question only, never a mail. With no model on this Mac, or no answer in time, the question's own words are
+    /// looked up: the names this mailbox knows, and the words that tell mail apart in it.
+    static func readQuestion(_ question: String) async -> MailAskPlan {
+        let asked = question.trimmingCharacters(in: .whitespacesAndNewlines)
+        let store = mail.store
+        if let answer = await questionAnswer(asked), let plan = MailAsk.plan(fromModel: answer, question: asked, isName: store.isName) { return plan }
+        return MailAsk.plan(words: MailAsk.words(of: asked), isName: store.isName, telling: store.telling)
+    }
+
+    /// What the model on this Mac says about a question, letter for letter. Nil when there is none, or it gave no answer in time.
+    static func questionAnswer(_ asked: String) async -> String? {
+        #if DEBUG
+        if let canned = DebugState.mailAskAnswer { return canned.isEmpty ? nil : canned }
+        #endif
+        guard let pick = MailModel.readerOnThisMac(for: asked.count + 2000) else { return nil }
+        let instructions = MailAsk.instructions()
+        return await MailModel.inTime {
+            pick.isApple ? try? await OnDeviceModel.mailQuestion(asked, instructions: instructions)
+                         : try? await AIHub.shared.run(pick, system: instructions, prompt: asked)
+        }
     }
 
     /// A question about some of your mail, ready for a model: the mails it may use, and what to tell the model.
@@ -380,9 +400,10 @@ enum MailSmart {
 
     /// A question to answer from your own mail. The saved mail finds what fits: by who wrote it and when, by its
     /// words and by its meaning. The best of that is given to the model, which names the mails it used.
+    /// - Parameter read: what the question asks for, from `readQuestion`.
     /// - Parameter earlier: the answer this question follows up on, so "and what about the price?" still knows who.
-    static func askMailJob(_ question: String, after earlier: MailSmartState.Answer? = nil) -> Job {
-        var plan = MailAsk.read(question)
+    static func askMailJob(_ question: String, plan read: MailAskPlan, after earlier: MailSmartState.Answer? = nil) -> Job {
+        var plan = read
         if let old = earlier?.plan {
             if plan.who.isEmpty { plan.who = old.who }
             if plan.after == nil, plan.before == nil {
@@ -518,8 +539,20 @@ enum MailSmart {
         guard !asked.isEmpty else { return }
         var turns = earlier?.earlier ?? []
         if let earlier, !earlier.text.isEmpty { turns.append((earlier.question, earlier.text)) }
-        show(askMailJob(asked, after: earlier), earlier: turns)
+        // The pane opens at once. The question is read first, then the saved mail is looked through.
+        asks += 1
+        let mine = asks
+        state.answer = .init(title: "From Your Mail", question: asked, earlier: turns, accounts: earlier.map { $0.text.isEmpty ? [] : $0.accounts } ?? [])
+        Task {
+            let read = await readQuestion(asked)
+            // The pane may have been closed, or asked something new, in the meantime.
+            guard mine == asks, state.answer?.question == asked, state.answer?.busy == true else { return }
+            show(askMailJob(asked, plan: read, after: earlier), earlier: turns)
+        }
     }
+
+    /// Counts the questions asked in the answer pane, so a reading that comes late is not shown over a newer one.
+    private static var asks = 0
 
     /// The catch-up, in Mail's answer pane.
     static func catchUp() { show(catchUpJob()) }
@@ -578,7 +611,7 @@ enum MailSmartPanel {
     @discardableResult
     static func askIfQuestion(_ text: String) -> Bool {
         let asked = text.trimmingCharacters(in: .whitespaces)
-        guard asked.count > 3, let last = asked.last, "?？؟".contains(last) else { return false }
+        guard MailSmart.asksByMark(asked) else { return false }
         MailModel.shared.composer = nil
         MailSmart.askMail(asked)
         return true

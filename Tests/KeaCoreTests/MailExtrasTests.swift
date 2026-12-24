@@ -20,8 +20,25 @@ final class MailExtrasTests: XCTestCase {
 
     // MARK: Rules
 
-    func testTheUsersOwnRule() {
-        let read = MailRuleReader.read("When mail from YouTrack comes, mark it read and skip the notice")
+    private let groups: [(kind: String, title: String)] = [("person", "People"), ("receipt", "Receipts"), ("travel", "Travel"), ("newsletter", "Newsletters"),
+                                                           ("notification", "Notifications"), ("promotion", "Offers")]
+    /// What Kea takes from a model's two answers about a rule: which mail, and what to do with it.
+    private func read(_ said: String, which: String, doing: String) -> (when: MailGroupRule, acts: [String])? {
+        guard let when = MailRuleReader.which(fromModel: which, said: said), let acts = MailRuleReader.acts(fromModel: doing, said: said, groups: groups) else { return nil }
+        return MailRuleReader.rule(which: when, doing: acts)
+    }
+    private func from(_ who: String) -> String { #"{"any":[{"from":["\#(who)"],"words":[],"subject":[]}]}"# }
+    private func acts(_ said: String, _ doing: String) -> [String]? { MailRuleReader.acts(fromModel: doing, said: said, groups: groups)?.acts }
+
+    /// A model's answer to "what does the rule do": what it says the rule said, and what it said yes to.
+    private func does(_ said: String, _ yes: String..., moveTo: String = "none") -> String {
+        let all = ["read", "flag", "quiet", "loud", "archive", "trash"].map { "\"\($0)\":\(yes.contains($0))" }.joined(separator: ",")
+        return "{\"said\":\"\(said)\",\(all),\"moveTo\":\"\(moveTo)\"}"
+    }
+
+    func testTheUsersOwnRule() throws {
+        let read = try XCTUnwrap(read("When mail from YouTrack comes, mark it read and skip the notice", which: from("youtrack"),
+                                      doing: does("mark it read and skip the notice", "read", "quiet")))
         XCTAssertEqual(read.acts, ["read", "quiet"])
         XCTAssertEqual(read.when.any, [MailGroupClause(from: ["youtrack"])])
         XCTAssertTrue(read.when.matches(row(1, "YouTrack", "no-reply@youtrack.example", "KEA-12 was updated")))
@@ -29,23 +46,91 @@ final class MailExtrasTests: XCTestCase {
     }
 
     func testOtherThingsARuleCanDo() {
-        XCTAssertEqual(MailRuleReader.read("if mail from billing@harbor.example arrives, move it to receipts").acts, ["kind:receipt"])
-        XCTAssertEqual(MailRuleReader.read("mail from harbor.example: archive it and don't notify me").acts, ["archive", "quiet"])
-        XCTAssertEqual(MailRuleReader.read("when mira writes, always notify me and flag it").acts, ["flag", "loud"])
-        XCTAssertEqual(MailRuleReader.read("mail from spammy.example: delete it").acts, ["trash"])
-        XCTAssertEqual(MailRuleReader.read("Whenever mail with “standup” in the subject comes in, mark as read").acts, ["read"])
+        XCTAssertEqual(acts("if mail from billing@harbor.example arrives, move it to receipts", does("move it to receipts", moveTo: "receipt")), ["kind:receipt"])
+        XCTAssertEqual(acts("mail from harbor.example goes to offers", does("goes to offers", moveTo: "Offers")), ["kind:promotion"], "Kea's own name for the group is taken too")
+        XCTAssertEqual(acts("mail from harbor.example: archive it and don't notify me", does("archive it and don't notify me", "quiet", "archive")), ["archive", "quiet"])
+        XCTAssertEqual(acts("when mira writes, always notify me and flag it", does("always notify me and flag it", "loud", "flag")), ["flag", "loud"], "shown in Kea's own order")
+        XCTAssertEqual(acts("mail from spammy.example: delete it", does("delete it", "trash")), ["trash"])
+        XCTAssertEqual(acts("Mail from Harbor: Don’t notify me!", does("don't notify me", "quiet")), ["quiet"], "marks and capitals do not count")
+        XCTAssertEqual(acts("mail from harbor: flag it", #"{"said":"flag it","flag":"yes","read":"no"}"#), ["flag"], "a model that writes yes and no is read too")
+        let subject = read("Whenever mail with “standup” in the subject comes in, mark as read",
+                           which: #"{"any":[{"from":[],"words":["standup"],"subject":["standup"]}]}"#, doing: does("mark it read", "read"))
+        XCTAssertEqual(subject?.acts, ["read"], "the model wrote it a little differently: most of its words are the rule's")
+        XCTAssertEqual(subject?.when.any, [MailGroupClause(subject: ["standup"])], "the same word as subject and as text: the subject is what the rule said")
     }
 
     func testTheStrongerWishStands() {
         // Told to be quiet and to speak up: quiet. Told to archive and to delete: delete.
-        XCTAssertEqual(MailRuleReader.read("mail from youtrack: notify me, but skip the notice").acts, ["quiet"])
-        XCTAssertEqual(MailRuleReader.read("mail from youtrack: archive it and delete it").acts, ["trash"])
+        XCTAssertEqual(acts("mail from youtrack: notify me, but skip the notice", does("notify me, but skip the notice", "loud", "quiet")), ["quiet"])
+        XCTAssertEqual(acts("mail from youtrack: archive it and delete it", does("archive it and delete it", "archive", "trash")), ["trash"])
     }
 
-    func testNoDoingAndNoMailAreSeen() {
-        XCTAssertEqual(MailRuleReader.read("mail from youtrack").acts, [])
-        XCTAssertTrue(MailRuleReader.read("mark it read and skip the notice").when.isEmpty, "no mail was named: such a rule would take every mail")
+    func testNoDoingAndNoMailAreSeen() throws {
+        XCTAssertEqual(acts("mail from youtrack", does("")), [])
+        let noMail = try XCTUnwrap(read("mark it read and skip the notice", which: #"{"any":[]}"#, doing: does("mark it read and skip the notice", "read", "quiet")))
+        XCTAssertTrue(noMail.when.isEmpty, "no mail was named: such a rule would take every mail")
+        XCTAssertEqual(noMail.acts, ["read", "quiet"])
         XCTAssertFalse(MailGroupRule().matches(row(1, "Anyone", "a@b.example", "Hello")))
+        // No answer at all is told apart from a part that is missing.
+        XCTAssertNil(MailRuleReader.which(fromModel: "Sure! I can help with that.", said: "mail from youtrack: mark it read"))
+        XCTAssertNil(MailRuleReader.which(fromModel: nil, said: "mail from youtrack: mark it read"))
+        XCTAssertNil(MailRuleReader.acts(fromModel: "I am not sure.", said: "mail from youtrack: mark it read"))
+        XCTAssertNil(MailRuleReader.acts(fromModel: nil, said: "mail from youtrack: mark it read"))
+    }
+
+    func testAModelIsKeptHonest() throws {
+        // A sender or a word the person did not write is dropped.
+        let made = try XCTUnwrap(MailRuleReader.which(fromModel: #"{"any":[{"from":["youtrack","jetbrains.com"],"words":["ticket"],"subject":[]}]}"#, said: "mail from youtrack: mark it read"))
+        XCTAssertEqual(made.any, [MailGroupClause(from: ["youtrack"])])
+        // Only senders it made up: then no mail was named, and the rule is not one.
+        XCTAssertEqual(MailRuleReader.which(fromModel: from("jetbrains.com"), said: "mark the bug tracker mail read")?.isEmpty, true)
+        // A rule runs with no model: a question to ask about each mail is not kept.
+        let judged = try XCTUnwrap(MailRuleReader.which(fromModel: #"{"any":[],"judge":"Does this mail sound angry?"}"#, said: "flag mail that sounds angry"))
+        XCTAssertTrue(judged.isEmpty)
+        XCTAssertFalse(judged.needsModel)
+
+        // What the model says the rule said must be words of the rule. A small model that finds nothing to do
+        // repeats an example: those words are not in the rule, so the rule does nothing.
+        XCTAssertEqual(acts("mail from the build server", does("mark it read and skip the notice", "read", "quiet")), [])
+        XCTAssertEqual(acts("when jon park writes about the invoice", does("star it and always tell me", "flag", "loud")), [])
+        XCTAssertEqual(acts("mail from youtrack", does("read", "read")), [])
+        XCTAssertEqual(acts("travel mail from booking.com", does("go to travel", moveTo: "travel")), [], "one word in three is the rule's")
+        XCTAssertEqual(acts("mail from youtrack: flag it", does("", "flag")), [], "said nothing about what the rule says: nothing is done")
+        XCTAssertEqual(acts("mail from youtrack: flag it", #"{"said":"flag it","flag":true,"forward":true,"read":"maybe"}"#), ["flag"], "a doing Kea does not have is not one")
+        // A group counts only by Kea's own name for it, named in the rule's own words.
+        XCTAssertEqual(acts("mail from youtrack: file it under invoices", does("file it under invoices", moveTo: "Invoices")), [], "no such group")
+        XCTAssertEqual(acts("mail from youtrack: file it under invoices", does("file it under invoices", moveTo: "receipt")), [], "the rule does not name Receipts")
+        XCTAssertEqual(acts("mail from youtrack is a sign-in code", does("is a sign-in code", moveTo: "code")), [], "only Kea's own rules make sign-in mail")
+        XCTAssertEqual(acts("put youtrack mail in the offer group", does("put in the offer group", moveTo: "promotion")), ["kind:promotion"])
+
+        // The name of the group the mail moves to is not also a word the mail must hold.
+        let both = try XCTUnwrap(read("mail from harbor about invoices: move it to receipts and mark as read",
+                                      which: #"{"any":[{"from":["harbor"],"words":["invoices","receipts"],"subject":[]}]}"#,
+                                      doing: does("move it to receipts and mark as read", "read", moveTo: "receipt")))
+        XCTAssertEqual(both.when.any, [MailGroupClause(from: ["harbor"], words: ["invoices"])])
+        XCTAssertEqual(both.acts, ["kind:receipt", "read"])
+        // What the model is told names the groups as Kea shows them.
+        XCTAssertTrue(MailRuleReader.doInstructions(groups: groups).contains("receipt (shown as Receipts)"))
+    }
+
+    func testAGroupsNameThatSaysWhichMailIsNotWhereItGoes() throws {
+        // The model copied the whole rule as "what to do", and took "newsletters" as a word of the mail: the mail is not also moved.
+        let said = "archive newsletters from tidepool and mark them read"
+        let kept = try XCTUnwrap(read(said, which: #"{"any":[{"from":["tidepool"],"words":["newsletters"],"subject":[]}]}"#,
+                                      doing: does(said, "archive", "read", moveTo: "newsletter")))
+        XCTAssertEqual(kept.acts, ["archive", "read"])
+        XCTAssertEqual(kept.when.any, [MailGroupClause(from: ["tidepool"], words: ["newsletters"])])
+        let flag = try XCTUnwrap(read("flag travel mail from booking.com", which: #"{"any":[{"from":["booking.com"],"words":["travel"],"subject":[]}]}"#,
+                                      doing: does("flag travel mail from booking.com", "flag", moveTo: "travel")))
+        XCTAssertEqual(flag.acts, ["flag"])
+        // With nothing else to do, the move is all the rule can mean.
+        let only = try XCTUnwrap(read("newsletters from tidepool", which: #"{"any":[{"from":["tidepool"],"words":["newsletters"],"subject":[]}]}"#,
+                                      doing: does("newsletters from tidepool", moveTo: "newsletter")))
+        XCTAssertEqual(only.acts, ["kind:newsletter"])
+        XCTAssertEqual(only.when.any, [MailGroupClause(from: ["tidepool"])])
+        // A part of an address names no group: "promo" is not Offers.
+        XCTAssertEqual(acts("delete mail from promo@shopmart.example", does("delete mail from promo@shopmart.example", "trash", moveTo: "promotion")), ["trash"])
+        XCTAssertEqual(acts("move mail from promo@shopmart.example to offers.", does("move mail to offers", moveTo: "promotion")), ["kind:promotion"])
     }
 
     func testOnlyKnownDoingsRun() {

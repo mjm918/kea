@@ -1765,15 +1765,32 @@ enum DebugTools {
             mail.add(account, secret: MailSecret(password: part(3)))
         case "remove": if let account = mail.accounts.first(where: { $0.name == part(1) }) { mail.remove(account) }
         case "rule":
-            // rule|add|<words>   rule|read|<words>   rule|list   rule|clear
+            // rule|add|<words>   rule|read|<words>   rule|raw|<words>   rule|answer|<json>, real or (none)   rule|list   rule|clear
             switch part(1) {
-            case "add": return ToolOutput(mail.addRule(part(2)) ? "added" : "not read")
+            case "type":
+                // What stands in the New rule field when Settings opens next, as if typed.
+                DebugState.mailRuleTyped = part(2)
+                return ToolOutput("typed")
+            case "add":
+                guard case .rule(let rule) = await mail.readRule(part(2)) else { return ToolOutput("not read") }
+                mail.addRule(rule)
+                return ToolOutput("added")
             case "read":
-                guard let rule = mail.readRule(part(2)) else {
-                    let read = MailRuleReader.read(part(2))
-                    return ToolOutput("not read | when: \(read.when.words) | acts: \(read.acts.joined(separator: ","))")
-                }
+                let read = await mail.readRule(part(2))
+                guard case .rule(let rule) = read else { return ToolOutput("not read | \(read)") }
                 return ToolOutput(rule.when.words + " -> " + mail.does(rule))
+            case "raw":
+                // What the model answers to the two questions about a rule, letter for letter.
+                guard let pick = MailModel.ruleReader() else { return .error("No model") }
+                let started = Date()
+                let which = await MailModel.askAboutRule(pick, part(2), doing: false)
+                let between = Date()
+                let doing = await MailModel.askAboutRule(pick, part(2), doing: true)
+                return ToolOutput("took=\(String(format: "%.1f+%.1f", between.timeIntervalSince(started), Date().timeIntervalSince(between)))s\nwhich=\(which ?? "nil")\ndoing=\(doing ?? "nil")")
+            case "answer":
+                // "rule|answer|<which json>|<doing json>": what a model would say to the two questions about the next rules.
+                // "rule|answer|real" asks the real one again, "rule|answer|(none)" is a Mac with no model.
+                DebugState.mailRuleAnswer = part(2) == "real" ? nil : parts.dropFirst(2).joined(separator: "|")
             case "clear": mail.prefs.rules = []
             default:
                 let lines = mail.prefs.rules.map { rule -> String in
@@ -1878,11 +1895,13 @@ enum DebugTools {
         case "ask": MailSmart.askMail(part(1))
         case "ask_more": MailSmart.askMail(part(1), after: MailSmartState.shared.answer)
         case "ask_plan":
-            // How a question is read and what the saved mail finds for it, without asking a model.
-            let plan = MailAsk.read(part(1))
+            // How a question is read (by the model on this Mac, or by its own words) and what the saved mail finds for it.
+            let raw = await MailSmart.questionAnswer(part(1))
+            let plan = await MailSmart.readQuestion(part(1))
+            note = "answer=\(raw ?? "nil")\n"
             let found = mail.store.ask(plan, meaning: MailMeaning.vector(for: part(1)), limit: 12)
             let progress = mail.store.meaningProgress()
-            note = "who=\(plan.who) words=\(plan.words) when=\(plan.when) mine=\(plan.mine)\nmatched=\(found.who) senders=\(found.senders) lookFor=\(found.words) inReach=\(found.inReach) meaning=\(MailMeaning.ready ? "ready" : "none") indexed=\(progress.done)/\(progress.all)\n"
+            note += "who=\(plan.who) words=\(plan.words) when=\(plan.when) mine=\(plan.mine)\nmatched=\(found.who) senders=\(found.senders) lookFor=\(found.words) inReach=\(found.inReach) meaning=\(MailMeaning.ready ? "ready" : "none") indexed=\(progress.done)/\(progress.all)\n"
                 + found.mails.map { "  \($0.from.shown) | \($0.subject)" }.joined(separator: "\n")
         case "ask_state":
             let answer = MailSmartState.shared.answer
@@ -1995,6 +2014,24 @@ enum DebugTools {
             // "find_answer|<json>": what a model would say about the next searches. "find_answer|real" asks the real one again.
             DebugState.mailFindAnswer = part(1) == "real" ? nil : parts.dropFirst().joined(separator: "|")
             mail.findReads.removeAll()
+        case "ask_answer":
+            // "ask_answer|<json>": what a model would say about the next questions to your mail. "real" asks the real one again; nothing after the bar is a Mac with no model.
+            DebugState.mailAskAnswer = part(1) == "real" ? nil : parts.dropFirst().joined(separator: "|")
+        case "wish_answer":
+            // "wish_answer|<json>": what a model would say a message to Mail's helper wants. "real" asks the real one, "(none)" is a Mac with no model.
+            DebugState.mailWishAnswer = part(1) == "real" ? nil : parts.dropFirst().joined(separator: "|")
+        case "wish_read":
+            // "wish_read|lists, reading or writing|message": what the model answers, letter for letter, and what Kea takes from it.
+            guard let scene = MailWishReader.Scene(rawValue: part(1)) else { return .error("lists, reading or writing") }
+            guard let pick = MailModel.readerOnThisMac(for: 1500) else { return .error("No model on this Mac") }
+            let message = parts.dropFirst(2).joined(separator: "|")
+            let started = Date()
+            let answer = await MailModel.inTime {
+                pick.isApple ? try? await OnDeviceModel.mailWish(MailWishReader.prompt(message), instructions: MailWishReader.instructions(scene), scene: scene)
+                             : try? await AIHub.shared.run(pick, system: MailWishReader.instructions(scene), prompt: MailWishReader.prompt(message))
+            }
+            let read = MailWishReader.read(fromModel: answer, typed: message, scene: scene)
+            return ToolOutput("took=\(String(format: "%.1f", Date().timeIntervalSince(started)))s answer=\(answer ?? "nil") wish=\(read?.wish.rawValue ?? "nil") say=\(read?.say ?? "")")
         case "find_also":
             // "find_also|<json>": what a model would name as other ways to say it. "find_also|real" asks the real one again.
             DebugState.mailAlsoAnswer = part(1) == "real" ? nil : parts.dropFirst().joined(separator: "|")
@@ -2317,6 +2354,14 @@ final class CannedModel: LineTransport, @unchecked Sendable {
     static var mailFindAnswer: String?
     /// A stand-in for the model that names other ways to say a search. Nil: the real one.
     static var mailAlsoAnswer: String?
+    /// A stand-in for the model that reads a question to your mail. Nil: the real one. Empty: no model.
+    static var mailAskAnswer: String?
+    /// A stand-in for the model that reads what a message to Mail's helper wants. Nil: the real one.
+    static var mailWishAnswer: String?
+    /// A stand-in for the model that reads a rule. Nil: the real one.
+    static var mailRuleAnswer: String?
+    /// What stands in the New rule field of Settings when it opens. Empty: nothing.
+    static var mailRuleTyped = ""
     /// What the Mac's model said about each mail it sorted, for looking at in a test run.
     static var mailJudgeLog: [String] = []
     /// Tests answer "yes" to Mail's "are you sure" questions, which would stop a test in its tracks.

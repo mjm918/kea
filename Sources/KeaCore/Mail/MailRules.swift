@@ -25,130 +25,157 @@ public struct MailRule: Codable, Identifiable, Equatable, Sendable {
     }
 }
 
-/// Reads a rule typed in plain words, without a model: what to do is picked out by its words, and the rest says
-/// which mail, read the same way a group's wish is.
+/// Reads a rule typed in plain words. Kea keeps no lists of words for this: a model reads the sentence, and Kea
+/// keeps only what it can check. The model is asked two short questions, because a small model answers one
+/// thing well and two things badly: which mail the rule is about, and what to do with that mail.
+/// The rule is read once, when it is made. After that it runs on each new mail with no model.
 public enum MailRuleReader {
-    private static let kinds: [String: String] = ["people": "person", "receipts": "receipt", "travel": "travel", "newsletters": "newsletter",
-                                                  "notifications": "notification", "offers": "promotion", "promotions": "promotion"]
+    /// What a rule can do, in the order it is shown.
+    public static let doings = ["trash", "archive", "read", "flag", "quiet", "loud"]
 
-    /// The things a rule can do, in the order they are looked for. Earlier ones take their words first:
-    /// "don't notify me" must not be read as "notify me".
-    private static let acts: [(act: String, pattern: String)] = [
-        ("kind", #"\b(?:move|put|file|sort|send)\s+(?:(?:it|them|that|those|these)\s+)?(?:to|in|into|under|as)\s+(?:the\s+)?(people|receipts|travel|newsletters|notifications|offers|promotions)\b"#),
-        ("trash", #"\b(?:delete|trash|bin)\s+(?:it|them|that|those)\b|\bmove\s+(?:it|them)\s+to\s+(?:the\s+)?(?:trash|bin)\b|\bthrow\s+(?:it|them)\s+away\b"#),
-        ("archive", #"\barchive\s+(?:it|them|that|those)\b|\bskip\s+the\s+inbox\b|\bkeep\s+(?:it|them)\s+out\s+of\s+(?:the|my)\s+inbox\b|\bmove\s+(?:it|them)\s+to\s+(?:the\s+)?archive\b"#),
-        ("read", #"\bmark\s+(?:(?:it|them|that|those)\s+)?(?:as\s+)?read\b"#),
-        ("flag", #"\b(?:flag|star)\s+(?:it|them|that|those)\b"#),
-        ("quiet", #"\b(?:skip|no|without|drop|hide|mute)\s+(?:the\s+|a\s+|any\s+)?(?:notice|notices|notification|notifications|banner|banners|alert|alerts|sound|sounds)\b|\b(?:do\s+not|don't|dont|never)\s+(?:notify|tell|alert|bother|ping)\s+me\b|\b(?:quietly|silently)\b|\bmute\s+(?:it|them)\b"#),
-        ("loud", #"\b(?:always\s+)?(?:notify|tell|alert|ping)\s+me\b|\bshow\s+(?:me\s+)?(?:a|the)\s+(?:notice|banner)\b"#),
-    ]
+    public static func prompt(said: String) -> String { "Rule: \(said)" }
 
-    /// Words that only tie the sentence together, taken out before the "which mail" part is read.
-    private static let glue = #"\b(?:when|whenever|if|every time|each time|as soon as|then|please|also|comes in|comes|come in|come|arrives|arrive|lands|land|shows up|is received|are received|gets here|get here|i get|i receive|there is|there's)\b"#
+    // MARK: Which mail
 
-    public static func read(_ said: String) -> (when: MailGroupRule, acts: [String]) {
-        var text = " " + said.lowercased().replacingOccurrences(of: "’", with: "'") + " "
-        var found: [String] = []
-        for entry in acts {
-            guard let regex = try? NSRegularExpression(pattern: entry.pattern) else { continue }
-            while let match = regex.firstMatch(in: text, range: NSRange(text.startIndex..., in: text)), let range = Range(match.range, in: text) {
-                var act = entry.act
-                if act == "kind" {
-                    guard let name = Range(match.range(at: 1), in: text), let kind = kinds[String(text[name])] else { break }
-                    act = "kind:" + kind
-                }
-                if !found.contains(act) { found.append(act) }
-                text.replaceSubrange(range, with: " , ")
-            }
+    /// What the model is told for the first question. The answer must be JSON and nothing else.
+    public static let whichInstructions = """
+    A person wrote a rule for their mail: which mail it is about, and what to do with that mail. Say only which mail it is about. Answer with JSON only, no other words, in this shape:
+    {"any":[{"from":[],"words":[],"subject":[]}]}
+    "from": names, mail addresses or domains of the senders the rule names. "words": words the mail must have in its subject or its text. "subject": words the mail must have in its subject line.
+    A mail fits when one entry of "any" fits. An entry fits when every list in it that is not empty has one match.
+    Copy names and words from the rule. Do not invent domains or addresses. Leave out what the rule says to do with the mail, and the words that only tie the rule together, like "when", "mail", "comes", "it".
+    For "about X" or "mentioning X" use "words". Use "subject" only when the rule itself says subject or title.
+    When the rule does not say which mail, leave "any" empty.
+    Examples:
+    Rule: When mail from YouTrack comes, mark it read and skip the notice
+    {"any":[{"from":["youtrack"],"words":[],"subject":[]}]}
+    Rule: anything from Jon Park about the invoice: star it and always tell me
+    {"any":[{"from":["jon park"],"words":["invoice"],"subject":[]}]}
+    Rule: mail with standup in the subject should skip the inbox
+    {"any":[{"from":[],"words":[],"subject":["standup"]}]}
+    Rule: flag it and mark it as read
+    {"any":[]}
+    """
+
+    /// Reads the answer to the first question. Nil when it is no answer at all. An empty rule: the model found
+    /// no mail named. A sender or a word must be in what the person wrote, or it is dropped.
+    public static func which(fromModel answer: String?, said: String) -> MailGroupRule? {
+        guard let answer, let start = answer.firstIndex(of: "{"), let end = answer.lastIndex(of: "}"), start < end,
+              (try? JSONSerialization.jsonObject(with: Data(answer[start...end].utf8))) is [String: Any] else { return nil }
+        guard let parsed = MailGroupReader.parse(String(answer[start...end])) else { return MailGroupRule() }
+        var when = MailGroupReader.grounded(parsed, in: said)
+        // A rule runs with no model: a question to ask about each mail is not something it can hold.
+        when.judge = ""
+        when.any = when.any.map { clause in
+            // The same word as "in the subject" and "anywhere": the subject is what the rule said.
+            var clause = clause
+            clause.words.removeAll { clause.subject.contains($0) }
+            return clause
+        }
+        return when.cleaned()
+    }
+
+    // MARK: What to do
+
+    /// What the model is told for the second question. The answer must be JSON and nothing else.
+    ///
+    /// It first copies the words of the rule that say what to do, and only then says yes or no to each thing.
+    /// A small model that has to look first decides far better, and the copy is something Kea can check.
+    /// - Parameter groups: the sorts of mail a rule can move to, with the name Kea shows for each.
+    public static func doInstructions(groups: [(kind: String, title: String)]) -> String {
+        let names = groups.map { "\($0.kind) (shown as \($0.title))" }.joined(separator: ", ")
+        return """
+        A person wrote a rule for their mail: which mail it is about, and what to do with that mail. Say only what the rule says to do with the mail. A rule can ask for several things, and for none. Answer with JSON only, no other words, in this shape:
+        {"said":"","read":false,"flag":false,"quiet":false,"loud":false,"archive":false,"trash":false,"moveTo":"none"}
+        These are the things that can be done:
+        "read": mark the mail as read.
+        "flag": flag it or star it.
+        "quiet": show no notice and play no sound for it.
+        "loud": always show a notice for it.
+        "archive": take it out of the inbox and keep it in the archive. Mail that should skip the inbox or stay out of it is archived.
+        "trash": delete it, move it to the trash.
+        "moveTo": move or sort it into one of the groups: \(names). Use none when the rule names no group.
+        First write "said": the words of the rule that say what to do with the mail, copied from the rule as written. Leave out the words that say which mail. Then decide each thing by those words alone. A rule that only says which mail it is about does nothing: "said" is empty and every thing is false.
+        Examples:
+        Rule: When mail from the build server comes, mark it read and skip the notice
+        {"said":"mark it read and skip the notice","read":true,"flag":false,"quiet":true,"loud":false,"archive":false,"trash":false,"moveTo":"none"}
+        Rule: anything from Jon Park about the invoice: star it and always tell me
+        {"said":"star it and always tell me","read":false,"flag":true,"quiet":false,"loud":true,"archive":false,"trash":false,"moveTo":"none"}
+        Rule: tickets from the airline go to travel
+        {"said":"go to travel","read":false,"flag":false,"quiet":false,"loud":false,"archive":false,"trash":false,"moveTo":"travel"}
+        Rule: mail from the tax office
+        {"said":"","read":false,"flag":false,"quiet":false,"loud":false,"archive":false,"trash":false,"moveTo":"none"}
+        """
+    }
+
+    private static func plainWords(_ text: String) -> [String] {
+        text.lowercased().replacingOccurrences(of: "’", with: "'").split(whereSeparator: { !($0.isLetter || $0.isNumber || $0 == "'") }).map(String.init)
+    }
+
+    /// Reads the answer to the second question. Nil when it is no answer at all.
+    ///
+    /// The model is kept honest by its own copy: what it says the rule said must be words of the rule, at least
+    /// half of them. A small model that finds nothing to do tends to repeat an example, and those words are not
+    /// in the rule: then the rule does nothing. A group counts only when the rule names it as Kea names it.
+    /// - Returns: what to do, in Kea's order, the group's name as the rule wrote it, and the words the model
+    ///   copied as the ones that say what to do.
+    public static func acts(fromModel answer: String?, said: String, groups: [(kind: String, title: String)] = []) -> (acts: [String], group: String, copied: [String])? {
+        guard let answer, let start = answer.firstIndex(of: "{"), let end = answer.lastIndex(of: "}"), start < end,
+              let object = try? JSONSerialization.jsonObject(with: Data(answer[start...end].utf8)) as? [String: Any] else { return nil }
+        let typed = plainWords(said)
+        // The words that stand by themselves: "promo" in "promo@shop.example" is part of an address, and names no group.
+        let free = plainWords(said.split(whereSeparator: \.isWhitespace).filter { piece in
+            let piece = piece.trimmingCharacters(in: CharacterSet(charactersIn: ".,;:!?"))
+            return !piece.contains("@") && !piece.contains(".")
+        }.joined(separator: " "))
+        let copy = plainWords((object["said"] as? String) ?? "")
+        guard !copy.isEmpty, copy.filter(typed.contains).count * 2 >= copy.count else { return ([], "", []) }
+        func yes(_ key: String) -> Bool {
+            if let value = object[key] as? Bool { return value }
+            return ["true", "yes"].contains(((object[key] as? String) ?? "").lowercased())
+        }
+        var found = Set(doings.filter(yes))
+        var acts: [String] = []
+        var named = ""
+        // The group is taken by Kea's own name for it, and only when the rule's own words name it.
+        if let wanted = (object["moveTo"] as? String)?.lowercased().trimmingCharacters(in: .whitespacesAndNewlines), !wanted.isEmpty,
+           let group = groups.first(where: { $0.title.lowercased() == wanted || $0.kind == wanted }), isKnown("kind:" + group.kind),
+           let word = free.first(where: { word in [group.kind, group.title.lowercased()].contains { word.hasPrefix($0) || (word.count >= 4 && $0.hasPrefix(word)) } }) {
+            acts.append("kind:" + group.kind)
+            named = word
         }
         // One mail cannot be told about and kept still, nor archived and deleted: the stronger wish stands.
-        if found.contains("quiet") { found.removeAll { $0 == "loud" } }
-        if found.contains("trash") { found.removeAll { $0 == "archive" } }
-
-        if let regex = try? NSRegularExpression(pattern: glue) {
-            text = regex.stringByReplacingMatches(in: text, range: NSRange(text.startIndex..., in: text), withTemplate: " ")
-        }
-        // What is left of "…, and ," after the doings were taken out.
-        var words = text.split(whereSeparator: { $0 == " " || $0 == "," || $0 == ";" || $0 == "\n" }).map(String.init)
-        while let last = words.last, ["and", "or", "it", "them", ".", "but"].contains(last) || last.allSatisfy({ ".!".contains($0) }) { words.removeLast() }
-        while let first = words.first, ["and", "or"].contains(first) { words.removeFirst() }
-        let rest = words.joined(separator: " ").trimmingCharacters(in: CharacterSet(charactersIn: " .!"))
-        let when = rest.isEmpty ? MailGroupRule() : which(rest)
-        return (when, found)
+        if found.contains("quiet") { found.remove("loud") }
+        if found.contains("trash") { found.remove("archive") }
+        acts += doings.filter(found.contains)
+        return (acts, named, copy)
     }
 
-    /// Words that say nothing about which mail is meant.
-    static let fillers: Set<String> = ["put", "all", "the", "emails", "email", "e-mail", "e-mails", "mails", "mail", "from", "into", "this", "section", "group",
-        "in", "to", "and", "of", "my", "me", "messages", "message", "every", "any", "that", "are", "is", "here", "please", "move", "add", "also", "anything",
-        "everything", "sent", "by", "with", "about", "which", "have", "has", "contain", "contains", "containing", "mention", "mentions", "subject", "them",
-        "those", "these", "it", "a", "an", "or", "i", "get", "got", "come", "comes", "coming", "should", "go", "goes", "want", "would", "like", "be", "there",
-        "for", "on", "at", "as", "their", "its", "one", "ones", "stuff", "things", "thing", "too", "only", "just", "new", "old", "inbox", "folder", "kea"]
-
-    /// Reads which mail a rule is about, from its words: "mail from youtrack" becomes: from "youtrack".
-    static func which(_ said: String) -> MailGroupRule {
-        var from: [String] = [], words: [String] = [], subject: [String] = [], loose: [String] = []
-        // Words in quotes are meant word for word.
-        var rest = said
-        for mark in [("\"", "\""), ("“", "”")] {
-            while let open = rest.range(of: mark.0), let close = rest.range(of: mark.1, range: open.upperBound..<rest.endIndex) {
-                words.append(String(rest[open.upperBound..<close.lowerBound]))
-                rest.removeSubrange(open.lowerBound..<close.upperBound)
-            }
+    /// Puts the two readings together. The name of the group the mail moves to is not also a word the mail must
+    /// hold: "move it to receipts" does not look for mail with "receipts" in it.
+    ///
+    /// And the other way round: in "flag travel mail from the airline" the group's name says which mail it is,
+    /// and the rule does something else with it. Then the mail is not also moved. Kea sees it by this: the first
+    /// answer took the group's name as a word of the mail, and the second answer's copy of "what to do" holds the
+    /// words that say which mail too, so it did not tell the two apart.
+    public static func rule(which: MailGroupRule, doing: (acts: [String], group: String, copied: [String])) -> (when: MailGroupRule, acts: [String]) {
+        guard !doing.group.isEmpty else { return (which, doing.acts) }
+        let others = doing.acts.filter { !$0.hasPrefix("kind:") }
+        let saysWhich = which.any.contains { $0.words.contains { $0.lowercased() == doing.group } }
+        if !others.isEmpty, saysWhich {
+            let whichWords = Set(which.any.flatMap { $0.from + $0.words + $0.subject }.flatMap(plainWords)).subtracting([doing.group])
+            if doing.copied.contains(where: whichWords.contains) { return (which, others) }
         }
-        enum Slot { case from, words, subject, none }
-        var slot = Slot.none
-        // Words that follow each other are one name or one phrase: "jon park", "production api".
-        var phrase: [String] = []
-        func close() {
-            guard !phrase.isEmpty else { return }
-            let text = phrase.joined(separator: " ")
-            phrase = []
-            switch slot {
-            case .from: from.append(text)
-            case .words: words.append(text)
-            case .subject: subject.append(text)
-            case .none: loose.append(text)
-            }
+        var when = which
+        when.any = when.any.map { clause in
+            var clause = clause
+            clause.words.removeAll { $0.lowercased() == doing.group }
+            clause.subject.removeAll { $0.lowercased() == doing.group }
+            clause.list.removeAll { $0.lowercased() == doing.group }
+            return clause
         }
-        let spaced = rest.replacingOccurrences(of: ",", with: " , ").replacingOccurrences(of: ";", with: " , ")
-        let tokens = spaced.split(whereSeparator: { " \n\t!?()".contains($0) }).map { String($0).trimmingCharacters(in: CharacterSet(charactersIn: ".:'’")) }
-        for token in tokens where !token.isEmpty {
-            let lower = token.lowercased()
-            switch lower {
-            case ",", "and", "or": close(); continue
-            case "from", "by": close(); slot = .from; continue
-            case "about", "containing", "contains", "contain", "mention", "mentions", "mentioning", "saying": close(); slot = .words; continue
-            case "subject", "titled", "title": close(); slot = .subject; continue
-            default: break
-            }
-            // An address or a domain is a sender wherever it stands.
-            let plain = lower.unicodeScalars.allSatisfy { CharacterSet.alphanumerics.contains($0) || ".-_@".unicodeScalars.contains($0) }
-            if plain, lower.contains("@") || (lower.contains(".") && lower.unicodeScalars.contains(where: { CharacterSet.letters.contains($0) })) {
-                close()
-                from.append(lower)
-                continue
-            }
-            if fillers.contains(lower) {
-                // "into this section" ends what was being named; a small word inside a phrase does not.
-                if ["into", "in", "to", "here", "this", "section", "group", "folder"].contains(lower) { close(); slot = .none }
-                continue
-            }
-            phrase.append(lower)
-        }
-        close()
-        var clauses: [MailGroupClause] = []
-        let named = MailGroupClause(from: from, subject: subject, words: words)
-        if !named.isEmpty { clauses.append(named) }
-        if named.isEmpty, !loose.isEmpty {
-            // A bare word ("YouTrack") can be who sends it or what it says: both are taken.
-            clauses.append(MailGroupClause(from: loose))
-            clauses.append(MailGroupClause(words: loose))
-        } else if !loose.isEmpty, from.isEmpty {
-            clauses[0].words += loose
-        }
-        return MailGroupRule(any: clauses).cleaned()
+        return (when.cleaned(), doing.acts)
     }
-
 
     public static func title(_ act: String, kindName: (String) -> String = { $0.capitalized }) -> String {
         switch act {

@@ -11,20 +11,76 @@ struct MailSavedReply: Codable, Identifiable, Equatable {
 
 // MARK: - Rules in plain words
 
+/// What came of reading a rule typed in plain words.
+enum MailRuleRead: Equatable {
+    /// It says which mail and what to do: ready to save.
+    case rule(MailRule)
+    /// It does not say what to do with the mail.
+    case noDoing
+    /// It does not say which mail.
+    case noMail
+    /// The model gave no usable answer.
+    case noAnswer
+    /// There is no model to read it.
+    case noModel
+}
+
 extension MailModel {
-    /// Reads what was typed into a rule. Nil until it says both which mail and what to do.
-    func readRule(_ said: String) -> MailRule? {
-        let read = MailRuleReader.read(said)
-        let acts = read.acts.filter(MailRuleReader.isKnown)
-        guard !acts.isEmpty, !read.when.isEmpty, !read.when.needsModel else { return nil }
-        return MailRule(said: said.trimmingCharacters(in: .whitespacesAndNewlines), when: read.when, acts: acts)
+    /// The sorts of mail a rule can move to, with Kea's own names for them.
+    static var ruleGroups: [(kind: String, title: String)] {
+        MailSortCheck.kinds.map { ($0.rawValue, MailPlace.kind($0.rawValue).title) }
     }
 
-    @discardableResult
-    func addRule(_ said: String) -> Bool {
-        guard let rule = readRule(said) else { return false }
+    /// The model that reads a rule. One outside this Mac only where an account lets such a model help with mail.
+    /// Only the rule's own words are sent, never a mail.
+    static func ruleReader(for length: Int = 1500) -> AIPick? {
+        #if DEBUG
+        // "(none)" stands for a Mac with no model at all.
+        if let canned = DebugState.mailRuleAnswer { return canned == "(none)" ? nil : .apple }
+        #endif
+        return AIHub.shared.pick(job: .sort, length: length, outsideAllowed: MailModel.shared.accounts.contains(where: \.claude))
+    }
+
+    /// One of the two questions about a rule, to the model that reads rules.
+    /// - Parameter doing: the second question, what to do with the mail. Otherwise the first: which mail.
+    static func askAboutRule(_ pick: AIPick, _ said: String, doing: Bool) async -> String? {
+        #if DEBUG
+        // "rule|answer|<which json>|<doing json>" stands in for both answers.
+        if let canned = DebugState.mailRuleAnswer {
+            let parts = canned.components(separatedBy: "}|{")
+            guard parts.count == 2 else { return nil }
+            return doing ? "{" + parts[1] : parts[0] + "}"
+        }
+        #endif
+        let prompt = MailRuleReader.prompt(said: String(said.prefix(500)))
+        let instructions = doing ? MailRuleReader.doInstructions(groups: ruleGroups) : MailRuleReader.whichInstructions
+        return await inTime {
+            if pick.isApple {
+                return doing ? try? await OnDeviceModel.mailRuleDoes(prompt, instructions: instructions)
+                             : try? await OnDeviceModel.mailRuleWhich(prompt, instructions: instructions)
+            }
+            return try? await AIHub.shared.run(pick, system: instructions, prompt: prompt)
+        }
+    }
+
+    /// A model reads what was typed into a rule: which mail, and what to do with it. Kea keeps no lists of
+    /// words for this. The rule is read once, here. After that it runs on new mail with no model.
+    func readRule(_ said: String) async -> MailRuleRead {
+        let typed = said.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !typed.isEmpty, let pick = Self.ruleReader() else { return .noModel }
+        // Two short questions: a small model answers one thing well and two things badly.
+        guard let which = MailRuleReader.which(fromModel: await Self.askAboutRule(pick, typed, doing: false), said: typed),
+              let doing = MailRuleReader.acts(fromModel: await Self.askAboutRule(pick, typed, doing: true), said: typed, groups: Self.ruleGroups) else { return .noAnswer }
+        let read = MailRuleReader.rule(which: which, doing: doing)
+        let acts = read.acts.filter(MailRuleReader.isKnown)
+        if read.when.isEmpty { return .noMail }
+        if acts.isEmpty { return .noDoing }
+        return .rule(MailRule(said: typed, when: read.when, acts: acts))
+    }
+
+    func addRule(_ rule: MailRule) {
+        guard !rule.when.isEmpty, !rule.when.needsModel, rule.acts.contains(where: MailRuleReader.isKnown) else { return }
         prefs.rules.append(rule)
-        return true
     }
 
     /// What a rule does, with Kea's own names for the sorts of mail.
@@ -72,6 +128,18 @@ extension MailModel {
 struct MailRulesSettings: View {
     @Bindable private var mail = MailModel.shared
     @State private var said = ""
+    /// What the model read, and the words it read it from.
+    @State private var read: (from: String, result: MailRuleRead)?
+    @State private var busy = false
+    @State private var task: Task<Void, Never>?
+
+    private var typed: String { said.trimmingCharacters(in: .whitespacesAndNewlines) }
+    /// The rule that was read from the words as they stand now.
+    private var ready: MailRule? {
+        if let read, read.from == typed, case .rule(let rule) = read.result { return rule }
+        return nil
+    }
+    private var noReader: Bool { MailModel.ruleReader() == nil }
 
     var body: some View {
         Section {
@@ -92,31 +160,77 @@ struct MailRulesSettings: View {
                     .labelsHidden()
                     .textFieldStyle(.roundedBorder)
                     .lineLimit(1...3)
-                    .onSubmit(add)
+                    .onSubmit { if ready != nil { add() } else { readNow() } }
                 HStack(alignment: .firstTextBaseline) {
                     Text(reading).font(.system(size: 12)).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
                     Spacer(minLength: 12)
-                    Button("Add Rule", action: add).disabled(mail.readRule(said) == nil)
+                    Button("Read It", action: readNow).disabled(typed.isEmpty || busy || noReader || read?.from == typed)
+                    Button("Add Rule", action: add).disabled(ready == nil)
                 }
             }
         } header: {
             Text("Rules")
         } footer: {
-            Text("A rule runs on new mail as it comes in, on this Mac, with no model. It can mark as read, skip or always show the notice, flag, archive, move to Trash, or move to one of the sorts like Receipts.")
+            Text("A model reads a rule once, when you add it. After that the rule runs on new mail as it comes in, on this Mac, with no model. It can mark as read, skip or always show the notice, flag, archive, move to Trash, or move to one of the sorts like Receipts.")
+        }
+        .onChange(of: said) { _, _ in typedOn() }
+        .onDisappear { task?.cancel() }
+        #if DEBUG
+        .onAppear { if said.isEmpty, !DebugState.mailRuleTyped.isEmpty { said = DebugState.mailRuleTyped } }
+        #endif
+    }
+
+    /// The line under the field: what Kea understood, or what is missing.
+    private var reading: String {
+        if typed.isEmpty { return "Say which mail, then what to do with it." }
+        if noReader { return "A rule needs a model to read your words, and this Mac has none ready. Turn on Apple Intelligence in System Settings, or add a model in Kea’s Settings under AI." }
+        if busy { return "Reading your rule…" }
+        guard let read, read.from == typed else { return "Click Read It, and Kea shows what the rule will do before you add it." }
+        switch read.result {
+        case .rule(let rule): return rule.when.words + " " + mail.does(rule) + "."
+        case .noDoing: return "Kea did not find what to do. Try “mark it read”, “skip the notice”, “flag it”, “archive it” or “move it to Receipts”."
+        case .noMail: return "Kea did not find which mail. Say who it is from, or a word in its subject."
+        case .noAnswer: return "The model gave no answer this time. Change the words a little, or click Read It again."
+        case .noModel: return "A rule needs a model to read your words, and this Mac has none ready."
         }
     }
 
-    private var reading: String {
-        let typed = said.trimmingCharacters(in: .whitespacesAndNewlines)
-        if typed.isEmpty { return "Say which mail, then what to do with it." }
-        let read = MailRuleReader.read(typed)
-        if let rule = mail.readRule(typed) { return rule.when.words + " " + mail.does(rule) + "." }
-        if read.acts.isEmpty { return "Kea did not find what to do. Try “mark it read”, “skip the notice”, “flag it”, “archive it” or “move it to Receipts”." }
-        return "Kea did not find which mail. Say who it is from, or a word in its subject."
+    /// The words changed. A model on this Mac reads them when the typing stops. One outside this Mac is asked
+    /// only on Read It or Return, so half-typed words are not sent out.
+    private func typedOn() {
+        task?.cancel()
+        busy = false
+        if read?.result == .noAnswer { read = nil }
+        guard !typed.isEmpty, read?.from != typed, let pick = MailModel.ruleReader(), !pick.outside else { return }
+        let words = typed
+        task = Task {
+            try? await Task.sleep(for: .milliseconds(900))
+            guard !Task.isCancelled, words == typed else { return }
+            await readIt(words)
+        }
+    }
+
+    private func readNow() {
+        guard !typed.isEmpty, !noReader else { return }
+        task?.cancel()
+        let words = typed
+        if read?.from == words, read?.result == .noAnswer { read = nil }
+        task = Task { await readIt(words) }
+    }
+
+    private func readIt(_ words: String) async {
+        busy = true
+        let result = await mail.readRule(words)
+        guard !Task.isCancelled, words == typed else { return }
+        busy = false
+        read = (words, result)
     }
 
     private func add() {
-        if mail.addRule(said) { said = "" }
+        guard let rule = ready else { return }
+        mail.addRule(rule)
+        said = ""
+        read = nil
     }
 }
 
