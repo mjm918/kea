@@ -1,5 +1,25 @@
 import Foundation
 
+/// How far back a model reads an account's inbox right now.
+///
+/// A model on this Mac reads all of it while the Mac is on power, and only the last days on battery: it is heavy.
+/// A model outside this Mac reads the last weeks, on battery too. Older mail never goes to it: a model on this
+/// Mac reads that, on power, when there is one.
+public struct MailReach: Equatable, Sendable {
+    /// Mail newer than this is read by the account's own reader.
+    public var since: Date
+    /// For an account read outside this Mac: how far back a model on this Mac reads the mail older than `since`.
+    /// Nil when nobody reads that mail now.
+    public var oldSince: Date?
+
+    public static func now(outside: Bool, onBattery: Bool, macModel: Bool, now: Date = Date(), recentDays: Double, batteryDays: Double) -> MailReach {
+        if outside {
+            return MailReach(since: now.addingTimeInterval(-recentDays * 86400), oldSince: !onBattery && macModel ? .distantPast : nil)
+        }
+        return MailReach(since: onBattery ? now.addingTimeInterval(-batteryDays * 86400) : .distantPast, oldSince: nil)
+    }
+}
+
 /// A model reads each mail and says what it is, whether the reader has to answer it, and why. The rules only
 /// know the facts in a mail's headers; what it is about is the model's to say.
 public enum MailSortCheck: Sendable {

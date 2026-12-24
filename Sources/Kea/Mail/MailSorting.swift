@@ -7,7 +7,7 @@ import SwiftUI
 /// rules only make the first guess, so no list is empty while the model reads. You can sort mail by hand, once
 /// or always for a sender, and the model takes that as your taste.
 extension MailModel {
-    /// How far back mail is read.
+    /// How far back a model outside this Mac reads. Older mail is read too, by a model on this Mac only.
     static let sortDays = 30.0
     /// How far back a model on this Mac reads while the Mac runs on its battery. The rest waits for the power cable.
     static let batteryDays = 3.0
@@ -19,41 +19,52 @@ extension MailModel {
     enum SortOutcome { case moved, same, skipped, nobody, failed }
 
     /// Who may read mail of this account to sort it. A model outside this Mac only where the account says so in
-    /// so many words: its first switch promises "only when you ask", and nobody asks for this.
-    func sorter(for accountID: String, length: Int = 0) -> AIPick? {
+    /// so many words: its first switch promises "only when you ask", and nobody asks for this. And never for
+    /// `old` mail, from before the last weeks: a whole mailbox of it stays on this Mac.
+    func sorter(for accountID: String, length: Int = 0, old: Bool = false) -> AIPick? {
         guard prefs.smartOnMac else { return nil }
-        let outside = account(accountID).map { $0.claude && $0.sortOutside } ?? false
+        let outside = !old && (account(accountID).map { $0.claude && $0.sortOutside } ?? false)
         guard let pick = AIHub.shared.pick(job: .sort, length: length, outsideAllowed: outside, preferOutside: outside) else { return nil }
         return pick.outside && !outside ? nil : pick
     }
 
+    /// Mail from before the last weeks.
+    static func isOld(_ mail: MailRow) -> Bool { mail.date < Date().addingTimeInterval(-sortDays * 86400) }
+
     /// A model on this Mac is heavy: it waits while the Mac saves power or runs hot. One outside is not.
-    private static var macIsBusy: Bool {
+    static var macIsBusy: Bool {
         let info = ProcessInfo.processInfo
         return info.isLowPowerModeEnabled || info.thermalState == .serious || info.thermalState == .critical
     }
 
-    private static var onBattery: Bool {
+    static var onBattery: Bool {
         guard let info = IOPSCopyPowerSourcesInfo()?.takeRetainedValue(),
               let source = IOPSGetProvidingPowerSourceType(info)?.takeUnretainedValue() else { return false }
         return (source as String) == kIOPMBatteryPowerKey
     }
 
-    /// The mail waiting for a model, newest first. A model on this Mac reads less far back on battery.
+    /// The mail waiting for a model, newest first: all of it, however old. How far back it goes right now is
+    /// `MailReach`'s call: less on battery, and old mail only for a model on this Mac.
     private func waiting(_ accounts: [String], limit: Int) -> (batch: [MailRow], count: Int) {
         let far = accounts.filter { sorter(for: $0)?.outside == true }
         let near = accounts.filter { !far.contains($0) }
-        let full = Date().addingTimeInterval(-Self.sortDays * 86400)
-        let short = Self.onBattery ? Date().addingTimeInterval(-Self.batteryDays * 86400) : full
+        let now = Date(), battery = Self.onBattery
+        let here = MailReach.now(outside: false, onBattery: battery, macModel: true, now: now, recentDays: Self.sortDays, batteryDays: Self.batteryDays)
+        let there = MailReach.now(outside: true, onBattery: battery, macModel: far.first.map { sorter(for: $0, old: true) != nil } ?? false,
+                                  now: now, recentDays: Self.sortDays, batteryDays: Self.batteryDays)
         let version = MailSortCheck.version
         // What shows in Needs Reply by an old guess is read first, on battery too: it is little mail, and it is
         // the list you act on.
-        let shown = store.toRead(since: full, version: version, accounts: accounts, limit: limit, shownOnly: true)
-        let rest = (store.toRead(since: full, version: version, accounts: far, limit: limit) + store.toRead(since: short, version: version, accounts: near, limit: limit))
-            .sorted { $0.date > $1.date }
+        let shown = store.toRead(since: there.since, version: version, accounts: accounts, limit: limit, shownOnly: true)
+        var rest = store.toRead(since: there.since, version: version, accounts: far, limit: limit) + store.toRead(since: here.since, version: version, accounts: near, limit: limit)
+        var count = store.toReadCount(since: there.since, version: version, accounts: far) + store.toReadCount(since: here.since, version: version, accounts: near)
+        if let old = there.oldSince {
+            rest += store.toRead(since: old, before: there.since, version: version, accounts: far, limit: limit)
+            count += store.toReadCount(since: old, before: there.since, version: version, accounts: far)
+        }
+        rest.sort { $0.date > $1.date }
         var seen = Set(shown.map(\.id))
         let batch = shown + rest.filter { seen.insert($0.id).inserted }
-        let count = store.toReadCount(since: full, version: version, accounts: far) + store.toReadCount(since: short, version: version, accounts: near)
         return (Array(batch.prefix(limit)), max(count, shown.count))
     }
 
@@ -102,9 +113,11 @@ extension MailModel {
                         }
                     }
                     self.sortLeft = max(0, self.sortLeft - 1)
-                    // A breath between mails: a model on this Mac is heavy, and the Mac has other work.
-                    let far = self.sorter(for: mail.account)?.outside == true
-                    try? await Task.sleep(nanoseconds: far ? 120_000_000 : 700_000_000)
+                    // A breath between mails: a model on this Mac is heavy, and the Mac has other work. A longer
+                    // one for old mail: there can be a great deal of it, and nobody waits for it.
+                    let old = Self.isOld(mail)
+                    let far = self.sorter(for: mail.account, old: old)?.outside == true
+                    try? await Task.sleep(nanoseconds: far ? 120_000_000 : old ? 1_500_000_000 : 700_000_000)
                 }
                 if moved { self.reloadSoon() }
             }
@@ -123,7 +136,7 @@ extension MailModel {
             return .same
         }
         let text = MailSmart.words(of: mail, limit: 1400)
-        guard let pick = sorter(for: mail.account, length: text.count + 1000), pick.outside || !Self.macIsBusy else { return .nobody }
+        guard let pick = sorter(for: mail.account, length: text.count + 1000, old: Self.isOld(mail)), pick.outside || !Self.macIsBusy else { return .nobody }
         sortReading.insert(mail.id)
         defer { sortReading.remove(mail.id) }
         let listMail = MailDigest.isListMail(mail)
@@ -294,10 +307,10 @@ extension MailModel {
         reloadSoon()
     }
 
-    /// Every mail of the last weeks is read by a model once more: after you changed who sorts, or when the lists look wrong.
-    /// What you sorted by hand keeps its group.
+    /// Every mail is read by a model once more, newest first: after you changed who sorts, or when the lists look
+    /// wrong. What you sorted by hand keeps its group.
     func sortAgain() {
-        store.readAgain(since: Date().addingTimeInterval(-Self.sortDays * 86400))
+        store.readAgain(since: .distantPast)
         sortExamples = nil
         sortRestUntil = .distantPast
         if sorting == nil { sortSoon() }
@@ -307,10 +320,18 @@ extension MailModel {
     /// Older mail that waits for the power cable before a model on this Mac reads it.
     var sortHeld: Int {
         guard prefs.smartOnMac, Self.onBattery else { return 0 }
-        let near = readable().filter { sorter(for: $0)?.outside != true }
+        let all = readable()
+        let far = all.filter { sorter(for: $0)?.outside == true }
+        let near = all.filter { !far.contains($0) }
         let version = MailSortCheck.version
-        return store.toReadCount(since: Date().addingTimeInterval(-Self.sortDays * 86400), version: version, accounts: near)
-            - store.toReadCount(since: Date().addingTimeInterval(-Self.batteryDays * 86400), version: version, accounts: near)
+        let now = Date()
+        var held = store.toReadCount(since: .distantPast, version: version, accounts: near)
+            - store.toReadCount(since: now.addingTimeInterval(-Self.batteryDays * 86400), version: version, accounts: near)
+        // Old mail of an account that is read outside this Mac waits for a model here, and so for the cable too.
+        if let first = far.first, sorter(for: first, old: true) != nil {
+            held += store.toReadCount(since: .distantPast, before: now.addingTimeInterval(-Self.sortDays * 86400), version: version, accounts: far)
+        }
+        return held
     }
 
     /// Who sorts, in a few words for Settings.
@@ -322,8 +343,10 @@ extension MailModel {
         let near = picks.first { !$0.outside }.map { $0.isApple ? "the Mac’s own model" : "your local model" } ?? "a model on this Mac"
         if far.isEmpty { return "Each mail is read by \(near), which says what it is and if it needs your answer." }
         let name = far[0].kind.short
-        if far.count == accounts.count { return "Each mail is read by \(name), which says what it is and if it needs your answer." }
-        return "Each mail is read by a model: \(name) for \(far.count) of \(accounts.count) accounts, \(near) for the rest."
+        // Mail from before the last weeks never goes outside this Mac.
+        let old = " Mail older than \(Int(Self.sortDays)) days is read on this Mac only."
+        if far.count == accounts.count { return "Each mail is read by \(name), which says what it is and if it needs your answer." + old }
+        return "Each mail is read by a model: \(name) for \(far.count) of \(accounts.count) accounts, \(near) for the rest." + old
     }
 
     /// The groups a mail can be put in by hand, in the sidebar's order.

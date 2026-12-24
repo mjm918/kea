@@ -28,6 +28,10 @@ public actor JMAPSession: MailServing {
     private var brokenNews = 0
     /// The server did not take the question for single header lines: mail is listed without them.
     private var plainList = false
+    /// Folders whose old mail is all here.
+    private var oldDone: Set<String> = []
+    /// Mail whose text the server would not hand over. It is not asked for again while Kea runs.
+    private var noText: Set<Int64> = []
 
     /// The folders that are kept in step, most wanted first.
     static let roles = ["inbox", "sent", "drafts", "archive", "all", "trash", "junk"]
@@ -455,25 +459,63 @@ public actor JMAPSession: MailServing {
         return fresh
     }
 
-    /// Fetches older mail of a folder, further back than what is here.
-    public func older(mailbox path: String, count: Int = 200) async {
+    // MARK: Old mail
+
+    /// The server's own list of changes keeps the mail that is here in step, however old it is. So the walk
+    /// only brings in what is not here: the lists of each folder first, then the text.
+    public func walkOld(count: Int, take: Bool, texts: Bool) async -> MailOldStep {
+        guard take, !stopped, count > 0 else { return MailOldStep() }
+        // The first visit fills the folders. Until it is over there is nothing to walk back from.
+        guard syncedOnce else { return MailOldStep(more: true, failed: true) }
         let id = account.id
-        guard let oldest = store.oldestDate(account: id, mailbox: path) else { return }
-        changed(.status(account: id, .working))
+        var step = MailOldStep()
         do {
             let client = try await theClient()
             let info = try await client.session()
-            let known = store.jmapKnown(account: id, mailbox: path)
-            // The oldest mail here comes back too (it is not "before" a second later): it is skipped.
-            let ids = try await query(client, info, box: path, before: oldest.addingTimeInterval(1), limit: count + 50).filter { known[$0] == nil }
-            for batch in Self.chunks(Array(ids.prefix(count)), min(info.mostInGet, 100)) where !stopped {
-                put(try await get(client, info, batch), tracked: [], only: path)
+            let all = store.mailboxes(account: id)
+            let boxes = MailStore.oldRoles.compactMap { role in all.first { $0.role == role } }
+            for box in boxes where !oldDone.contains(box.path) && !stopped {
+                guard let oldest = store.oldestDate(account: id, mailbox: box.path) else { oldDone.insert(box.path); continue }
+                // The oldest mail here comes back too (it is not "before" a second later): it is skipped.
+                let found = try await query(client, info, box: box.path, before: oldest.addingTimeInterval(1), limit: count + 50)
+                let known = store.jmapKnown(account: id, mailbox: box.path, among: found)
+                let ids = found.filter { !known.contains($0) }
+                for batch in Self.chunks(Array(ids.prefix(count)), min(info.mostInGet, 100)) where !stopped {
+                    let added = put(try await get(client, info, batch), tracked: [], only: box.path)[box.path] ?? []
+                    step.listed += added.count
+                    if box.role == "inbox" { step.inbox += added }
+                }
+                // Nothing older, or mail the server lists and will not hand over: this folder is done.
+                guard step.listed > 0 else { oldDone.insert(box.path); continue }
+                step.more = true
+                changed(.old(account: id))
+                return step
             }
-            changed(.lists(account: id))
-            changed(.status(account: id, .idle))
+            guard texts, !stopped else { return step }
+            for box in boxes where !stopped {
+                let rows = store.withoutBody(account: id, mailbox: box.path, limit: count + noText.count, smallerThan: MailSession.biggestUnasked,
+                                             filedOnly: box.role == "all").filter { !noText.contains($0.id) }.prefix(count)
+                guard !rows.isEmpty else { continue }
+                for row in rows where !stopped {
+                    do {
+                        step.bytes += try await fetchBody(client, row).count
+                        step.texts += 1
+                        if box.role == "inbox" { step.inbox.append(row.id) }
+                    } catch let error as JMAPError where error.kind == .method {
+                        // This one mail cannot be had (it is gone). The others still can.
+                        noText.insert(row.id)
+                    }
+                }
+                step.more = true
+                changed(.old(account: id))
+                return step
+            }
         } catch {
-            tell(error)
+            // The usual visit says what is wrong with the server. The walk only waits and comes back.
+            step.failed = true
+            step.more = true
         }
+        return step
     }
 
     // MARK: Bodies
@@ -484,11 +526,15 @@ public actor JMAPSession: MailServing {
         for box in tracked where !stopped {
             let limit = box.role == "inbox" ? 80 : (box.role == "sent" ? 40 : 15)
             var done = 0
-            for row in store.withoutBody(account: id, mailbox: box.path, limit: limit, smallerThan: 600_000) where !stopped {
+            let wanting = store.withoutBody(account: id, mailbox: box.path, limit: limit + noText.count, smallerThan: MailSession.biggestUnasked,
+                                            filedOnly: box.role == "all")
+                .filter { !noText.contains($0.id) }.prefix(limit)
+            for row in wanting where !stopped {
                 do {
                     try await fetchBody(client, row)
                 } catch let error as JMAPError where error.kind == .method {
                     // This one mail cannot be had (it is gone). The others still can.
+                    noText.insert(row.id)
                     continue
                 }
                 done += 1

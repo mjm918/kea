@@ -90,6 +90,24 @@ struct MailList: View {
                 Rectangle().fill(Color.primary.opacity(0.06)).frame(height: 1)
             }
 
+            // Mail that is left out is said in words, with a way to see it.
+            if mail.place == .role("sent"), mail.unsubscribes > 0 {
+                HStack(spacing: 8) {
+                    Image(systemName: "envelope.badge.shield.half.filled.fill").font(.system(size: 12, weight: .medium)).foregroundStyle(.secondary)
+                    Text(mail.showsUnsubscribes ? "Showing \(mail.unsubscribes) unsubscribe \(mail.unsubscribes == 1 ? "mail" : "mails")"
+                                                : "\(mail.unsubscribes) unsubscribe \(mail.unsubscribes == 1 ? "mail" : "mails") left out")
+                        .font(.system(size: 13)).foregroundStyle(.primary).lineLimit(1)
+                        .help("Mail your mail service sent for you when you pressed Unsubscribe.")
+                    Spacer(minLength: 4)
+                    Button(mail.showsUnsubscribes ? "Hide" : "Show") { mail.showsUnsubscribes.toggle() }
+                        .buttonStyle(BarButtonStyle(small: true)).fixedSize()
+                }
+                .padding(.horizontal, 16)
+                .frame(height: 38)
+                .accessibilityElement(children: .combine)
+                Rectangle().fill(Color.primary.opacity(0.06)).frame(height: 1)
+            }
+
             if !mail.selection.isEmpty {
                 MailSelectionBar()
                 Rectangle().fill(Color.primary.opacity(0.06)).frame(height: 1)

@@ -65,10 +65,10 @@ struct MailPane: View {
                 LabeledContent {
                     Button("Sort Again") { mail.sortAgain() }
                         .disabled(!mail.prefs.smartOnMac)
-                        .help("A model reads the mail of the last 60 days once more. What you sorted by hand stays where it is.")
+                        .help("A model reads your mail once more, the newest first. What you sorted by hand stays where it is.")
                 } label: {
                     Text("Sorting")
-                    Text(mail.sortLeft > 0 ? "A model is reading your mail: \(mail.sortLeft) to go. The newest is read first."
+                    Text(mail.sortLeft > 0 ? "A model is reading your mail: \(mail.sortLeft.formatted()) to go. The newest is read first."
                          : mail.sortHeld > 0 ? mail.sortWho + " Older mail is read when the Mac is on power." : mail.sortWho)
                 }
                 LabeledContent {
@@ -77,6 +77,12 @@ struct MailPane: View {
                     Text("Mail saved on this Mac")
                     Text("Sealed with a key from the Mac’s Keychain. Other apps find no mail text in Kea’s files.")
                 }
+                Toggle(isOn: $mail.prefs.keepsOldMail) {
+                    Text("Fetch old mail too")
+                    Text(mail.oldLine)
+                }
+                .onChange(of: mail.prefs.keepsOldMail) { _, _ in mail.oldSwitched() }
+                .onAppear { mail.oldCount() }
                 LabeledContent {
                     Text(claudeNote).foregroundStyle(.secondary)
                 } label: {

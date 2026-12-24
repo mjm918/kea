@@ -555,12 +555,52 @@ final class POPSessionTests: XCTestCase {
         XCTAssertEqual(store.count(.inbox(account: "biz")), POPSession.firstWindow)
         XCTAssertEqual(store.popWaitingCount(account: "biz"), 3)
         XCTAssertNil(store.threads(.search("Mail"), limit: 5).first { $0.latest.subject == "Mail 1" })
-        // Old mail that waits is not news, and a new mail still is.
-        await session.older(mailbox: "INBOX", count: 2)
-        XCTAssertEqual(store.popWaitingCount(account: "biz"), 1)
-        await session.older(mailbox: "INBOX", count: 50)
+        // Old mail is only taken when it is wanted, and when the day's share of the line is not used up.
+        var step = await session.walkOld(count: 1, take: false, texts: true)
+        XCTAssertEqual(step, MailOldStep())
+        step = await session.walkOld(count: 1, take: true, texts: false)
+        XCTAssertEqual(step, MailOldStep(), "a POP mail comes whole: no text, no mail")
+        XCTAssertEqual(store.popWaitingCount(account: "biz"), 3)
+        // One visit takes a good many mails, the newest of the old first.
+        XCTAssertEqual(POPSession.oldVisit, 20)
+        for index in 1...POPSession.oldVisit { server.deliver("x\(index)", subject: "Late \(index)") }
+        await session.sync()
+        XCTAssertEqual(store.popWaitingCount(account: "biz"), 3, "new mail is taken at once, old mail still waits")
+        step = await session.walkOld(count: 1, take: true, texts: true)
+        XCTAssertEqual(step.listed, 3)
+        XCTAssertEqual(step.texts, 3)
+        XCTAssertGreaterThan(step.bytes, 0)
+        XCTAssertFalse(step.more)
+        XCTAssertFalse(step.failed)
         XCTAssertEqual(store.popWaitingCount(account: "biz"), 0)
-        XCTAssertEqual(store.count(.inbox(account: "biz")), POPSession.firstWindow + 3)
+        XCTAssertEqual(store.count(.inbox(account: "biz")), POPSession.firstWindow + 3 + POPSession.oldVisit)
+        XCTAssertNotNil(store.threads(.search("Mail"), limit: 5).first { $0.latest.subject == "Mail 1" }, "the oldest mail is here now, text and all")
+        // With nothing left the server is not asked at all.
+        let visits = server.visits
+        step = await session.walkOld(count: 1, take: true, texts: true)
+        XCTAssertEqual(step, MailOldStep())
+        XCTAssertEqual(server.visits, visits)
+    }
+
+    func testOldMailComesInSteps() async {
+        let server = FakePOPServer()
+        let extra = POPSession.oldVisit * 2 + 5
+        for index in 1...(POPSession.firstWindow + extra) { server.deliver("m\(index)", subject: "Mail \(index)") }
+        let heard = Heard()
+        let session = session(server, account(), heard: heard)
+        // Before the first visit there is nothing to walk back from.
+        var step = await session.walkOld(count: 1, take: true, texts: true)
+        XCTAssertEqual(step, MailOldStep(more: true, failed: true))
+        await session.sync()
+        var steps = 0
+        repeat {
+            step = await session.walkOld(count: 1, take: true, texts: true)
+            steps += 1
+        } while step.more && steps < 10
+        XCTAssertEqual(steps, 3, "two full visits and a short one")
+        XCTAssertEqual(store.popWaitingCount(account: "biz"), 0)
+        XCTAssertEqual(store.count(.inbox(account: "biz")), POPSession.firstWindow + extra)
+        XCTAssertEqual(heard.news, [], "old mail is not news")
     }
 
     func testSentMailIsKeptOnThisMac() async throws {

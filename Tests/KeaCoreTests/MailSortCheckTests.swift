@@ -392,6 +392,59 @@ final class MailSortCheckTests: XCTestCase {
         XCTAssertTrue(store.handCounts(from: "youtrack@harbor.example", accounts: []).isEmpty)
     }
 
+    // MARK: How far back a model reads
+
+    func testAModelOnThisMacReadsAllMailOnPowerAndTheLastDaysOnBattery() {
+        let now = Date(timeIntervalSince1970: 1_800_000_000)
+        let onPower = MailReach.now(outside: false, onBattery: false, macModel: true, now: now, recentDays: 30, batteryDays: 3)
+        XCTAssertEqual(onPower, MailReach(since: .distantPast, oldSince: nil), "no mail is too old")
+        let onBattery = MailReach.now(outside: false, onBattery: true, macModel: true, now: now, recentDays: 30, batteryDays: 3)
+        XCTAssertEqual(onBattery, MailReach(since: now.addingTimeInterval(-3 * 86400), oldSince: nil), "the rest waits for the cable")
+    }
+
+    func testAModelOutsideReadsTheLastWeeksAndOldMailStaysOnThisMac() {
+        let now = Date(timeIntervalSince1970: 1_800_000_000)
+        let month = now.addingTimeInterval(-30 * 86400)
+        XCTAssertEqual(MailReach.now(outside: true, onBattery: false, macModel: true, now: now, recentDays: 30, batteryDays: 3),
+                       MailReach(since: month, oldSince: .distantPast), "old mail is read here, on power")
+        XCTAssertEqual(MailReach.now(outside: true, onBattery: true, macModel: true, now: now, recentDays: 30, batteryDays: 3),
+                       MailReach(since: month, oldSince: nil), "on battery the old mail waits, the last weeks do not")
+        XCTAssertEqual(MailReach.now(outside: true, onBattery: false, macModel: false, now: now, recentDays: 30, batteryDays: 3),
+                       MailReach(since: month, oldSince: nil), "with no model on this Mac, old mail is read by nobody")
+    }
+
+    func testOldMailWaitsForAModelLikeAnyOther() throws {
+        let (store, ids, folder) = try filled()
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let stamp = DateFormatter()
+        stamp.locale = Locale(identifier: "en_US_POSIX")
+        stamp.dateFormat = "EEE, dd MMM yyyy HH:mm:ss Z"
+        func add(daysAgo: Double, _ subject: String) throws -> Int64 {
+            let raw = Data("From: Dana Reyes <dana@fernhill.example>\r\nTo: \(Sample.me)\r\nDate: \(stamp.string(from: Date().addingTimeInterval(-daysAgo * 86400)))\r\nSubject: \(subject)\r\nMessage-ID: <\(UUID().uuidString)@x.example>\r\nContent-Type: text/plain\r\n\r\nHere it is.\r\n".utf8)
+            return try XCTUnwrap(store.addLocal(MailDigest.incoming(source: raw, own: [Sample.me]), raw: raw, account: "work", mailbox: "INBOX", own: [Sample.me]))
+        }
+        let lastYear = try add(daysAgo: 400, "Last year's plan")
+        let twoMonths = try add(daysAgo: 60, "The autumn plan")
+        let month = Date().addingTimeInterval(-30 * 86400)
+
+        // With no limit, mail of any age is in the line, newest first.
+        XCTAssertEqual(store.toRead(since: .distantPast, version: version, accounts: ["work"], limit: 10).map(\.id).suffix(2), [twoMonths, lastYear])
+        XCTAssertEqual(store.toReadCount(since: .distantPast, version: version, accounts: ["work"]), 4)
+        // The last weeks alone, as a model outside this Mac is handed them.
+        XCTAssertEqual(Set(store.toRead(since: month, version: version, accounts: ["work"], limit: 10).map(\.id)), [ids[0], ids[1]])
+        // And only what is older, as a model on this Mac takes over from it.
+        XCTAssertEqual(store.toRead(since: .distantPast, before: month, version: version, accounts: ["work"], limit: 10).map(\.id), [twoMonths, lastYear])
+        XCTAssertEqual(store.toReadCount(since: .distantPast, before: month, version: version, accounts: ["work"]), 2)
+        // No mail is in both halves or in neither.
+        XCTAssertEqual(store.toReadCount(since: month, version: version, accounts: ["work"]) + store.toReadCount(since: .distantPast, before: month, version: version, accounts: ["work"]), 4)
+
+        // Read once, an old mail leaves the line like any other. Sort Again puts all of it back.
+        XCTAssertTrue(store.setRead(lastYear, kind: "notification", asks: false, why: "An old plan", version: version))
+        XCTAssertEqual(store.toReadCount(since: .distantPast, before: month, version: version, accounts: ["work"]), 1)
+        store.readAgain(since: .distantPast)
+        XCTAssertEqual(store.toReadCount(since: .distantPast, before: month, version: version, accounts: ["work"]), 2)
+    }
+
     func testSortAgainReadsEverythingOnceMoreAndKeepsYourSorting() throws {
         let (store, ids, folder) = try filled()
         defer { try? FileManager.default.removeItem(at: folder) }

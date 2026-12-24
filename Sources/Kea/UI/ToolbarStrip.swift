@@ -2,38 +2,64 @@ import AppKit
 import KeaCore
 import SwiftUI
 
+/// How Kea's window is moved.
+///
+/// The top bar is title bar to the Mac: it asks the view under a press whether the press may move the window.
+/// That answer used to depend on things that are not always true at that moment: a marker view laid out behind
+/// each control, and which event was the current one. When they were off, a press on a control (the address,
+/// Mail's buttons) was taken as "move the window" and the control got nothing, until the top bar was built anew.
+/// So the answer is fixed: no part of Kea's content lets the Mac move the window. The empty parts of the top bar
+/// start the move themselves.
+enum WindowDrag {
+    /// What a double click on a title bar does, as chosen in System Settings.
+    @MainActor static func doubleClick(_ window: NSWindow) {
+        switch UserDefaults.standard.string(forKey: "AppleActionOnDoubleClick") {
+        case "Minimize": window.performMiniaturize(nil)
+        case "None": break
+        default: window.performZoom(nil)
+        }
+    }
+}
+
 /// Lets the window be moved by dragging an empty part of the toolbar, and zoomed with a double click.
 struct WindowDragArea: NSViewRepresentable {
     final class DragView: NSView {
-        override var mouseDownCanMoveWindow: Bool {
+        #if DEBUG
+        override var mouseDownCanMoveWindow: Bool { DebugState.noteDragAsk("area", false) }
+        #else
+        override var mouseDownCanMoveWindow: Bool { false }
+        #endif
+        /// Like a real title bar, it moves a window that is behind another one with the first press.
+        override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+        override func mouseDown(with event: NSEvent) {
             #if DEBUG
-            if DebugState.dragAsks.count < 200 { DebugState.dragAsks.append("drag event=\(NSApp.currentEvent?.type.rawValue ?? 0)") }
+            if DebugState.dragAsks.count < 200 { DebugState.dragAsks.append("drag area pressed clicks=\(event.clickCount)") }
             #endif
-            return true
-        }
-        override func mouseUp(with event: NSEvent) {
-            if event.clickCount == 2 { window?.performZoom(nil) }
-            super.mouseUp(with: event)
+            guard let window else { return }
+            if event.clickCount == 2 {
+                WindowDrag.doubleClick(window)
+            } else if event.locationInWindow.y >= window.contentLayoutRect.maxY, NSEvent.pressedMouseButtons & 1 != 0 {
+                // In the title bar only, as the Mac moves windows: some drag areas reach below it. And only while
+                // the button is still down: a press handed over late must not pick the window up.
+                window.performDrag(with: event)
+            }
         }
     }
     func makeNSView(context: Context) -> NSView { DragView() }
     func updateNSView(_ view: NSView, context: Context) {}
 }
 
-/// A spot in the top bar that holds a control. The top bar is title bar, so the Mac takes a press there that moves
-/// even a hair as "move the window", on a button too: the window slides and the press is lost. A spot marked with
-/// this never moves the window.
+/// A spot in the top bar that holds a control. A press on it never moves the window.
 struct WindowDragBlock: NSViewRepresentable {
     final class BlockView: NSView {
         /// Every marked spot that is in a window now.
         static let all = NSHashTable<BlockView>.weakObjects()
 
-        override var mouseDownCanMoveWindow: Bool {
-            #if DEBUG
-            if DebugState.dragAsks.count < 200 { DebugState.dragAsks.append("block event=\(NSApp.currentEvent?.type.rawValue ?? 0)") }
-            #endif
-            return false
-        }
+        #if DEBUG
+        override var mouseDownCanMoveWindow: Bool { DebugState.noteDragAsk("block", false) }
+        #else
+        override var mouseDownCanMoveWindow: Bool { false }
+        #endif
         override func viewDidMoveToWindow() {
             super.viewDidMoveToWindow()
             if window != nil { Self.all.add(self) } else { Self.all.remove(self) }
@@ -53,20 +79,20 @@ extension View {
     func noWindowDrag() -> some View { background(WindowDragBlock()) }
 }
 
-/// The window's content. SwiftUI takes presses on its buttons through this one view, and the Mac asks this view
-/// whether a press may move the window: not when it lands on a control of the top bar.
+/// The window's content. SwiftUI takes presses on its buttons through this one view. A press on it never moves
+/// the window by the Mac's own rule (see `WindowDrag`): the empty parts of the top bar do that.
 final class KeaRootView<Content: View>: NSHostingView<Content> {
-    override var mouseDownCanMoveWindow: Bool {
-        var answer = super.mouseDownCanMoveWindow
-        if let window, let event = NSApp.currentEvent, event.type == .leftMouseDown, event.window === window,
-           WindowDragBlock.BlockView.covers(event.locationInWindow, in: window) {
-            answer = false
-        }
-        #if DEBUG
-        if DebugState.dragAsks.count < 200 { DebugState.dragAsks.append("root event=\(NSApp.currentEvent?.type.rawValue ?? 0) -> \(answer)") }
-        #endif
-        return answer
+    #if DEBUG
+    override var mouseDownCanMoveWindow: Bool { DebugState.noteDragAsk("root", false) }
+    #else
+    override var mouseDownCanMoveWindow: Bool { false }
+    #endif
+    #if DEBUG
+    override func mouseDown(with event: NSEvent) {
+        if DebugState.dragAsks.count < 200 { DebugState.dragAsks.append("root pressed") }
+        super.mouseDown(with: event)
     }
+    #endif
 }
 
 /// The top strip. It has no parts of its own: every item in it comes from a plugin.

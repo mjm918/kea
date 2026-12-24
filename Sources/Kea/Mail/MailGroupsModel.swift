@@ -8,7 +8,8 @@ extension MailModel {
     /// The sorts of mail Kea knows by itself, in the order they show.
     static let builtInKinds = ["person", "receipt", "travel", "newsletter", "code"]
 
-    /// How far back the Mac's model reads mail for a group that needs it.
+    /// How far back the Mac's model reads mail for a group at any time. Older mail is read too, while the Mac is
+    /// on power and has room for it.
     static let judgeDays = 60.0
 
     func group(_ id: String) -> MailGroup? { prefs.groups.first { $0.id == id } }
@@ -209,15 +210,18 @@ extension MailModel {
 
     // MARK: Groups the Mac's model fills
 
-    /// Asks the Mac's model about mail of the last weeks that a group with a question has not seen. One mail at a
-    /// time, in the background. Mail text never leaves this Mac for this.
+    /// Asks the Mac's model about every mail that a group with a question has not seen, newest first. One mail at
+    /// a time, in the background. Mail text never leaves this Mac for this.
     func judgeSoon() {
         guard judging == nil, AppModel.shared.onDevice.ready, prefs.groups.contains(where: \.rule.needsModel) else { return }
         judging = Task { [weak self] in
             defer { self?.judging = nil }
-            let since = Date().addingTimeInterval(-Self.judgeDays * 86400)
             var failed = 0
             while !Task.isCancelled, let self {
+                // Mail of the last weeks is read at any time. The old mail behind it can be a great deal: it waits
+                // for the power cable, and for a Mac that is not hot or saving power.
+                let recent = Date().addingTimeInterval(-Self.judgeDays * 86400)
+                let since = Self.onBattery || Self.macIsBusy ? recent : Date.distantPast
                 let asking = self.prefs.groups.filter(\.rule.needsModel)
                 var asked = 0
                 for group in asking {
@@ -244,8 +248,9 @@ extension MailModel {
                         DebugState.mailJudgeLog.append("\(mail.subject) -> \(answer.prefix(40))")
                         #endif
                         asked += 1
-                        // A breath between mails: the model is heavy, and the Mac has other work.
-                        try? await Task.sleep(nanoseconds: 700_000_000)
+                        // A breath between mails: the model is heavy, and the Mac has other work. A longer one
+                        // for old mail, which nobody waits for.
+                        try? await Task.sleep(nanoseconds: mail.date < recent ? 1_500_000_000 : 700_000_000)
                         self.store.markJudged(group.id, ids: [mail.id])
                         if MailGroupReader.saysYes(answer) {
                             self.store.addGroupMail(group.id, ids: [mail.id])
@@ -523,7 +528,7 @@ struct MailGroupCard: View {
                     .padding(.top, 6)
                 }
             } else if model.rule.needsModel {
-                Text("Kea reads each mail of the last \(Int(MailModel.judgeDays)) days with the model on this Mac. The group fills while you work.")
+                Text("Kea reads your mail with the model on this Mac, the newest first. Mail older than \(Int(MailModel.judgeDays)) days is read while the Mac is on power. The group fills while you work.")
                     .font(.system(size: 12)).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true).padding(.top, 12)
             }
 

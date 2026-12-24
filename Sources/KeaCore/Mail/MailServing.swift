@@ -9,13 +9,104 @@ public protocol MailServing: Actor {
     func stop() async
     /// Asks the server for news now.
     func sync() async
-    /// Fetches older mail of a folder, further back than what is here.
-    func older(mailbox path: String, count: Int) async
+    /// One step of the slow walk through the mail from before the first visit, the newest first.
+    ///
+    /// The lists of every folder come before the text of any mail, so all the mail can be seen and found by
+    /// name at once. On the way, old mail that is here is checked against the server: what was read or removed
+    /// somewhere else.
+    /// - Parameters:
+    ///   - count: the most mails one step lists, or fetches the text of.
+    ///   - take: bring in old mail that is not here yet. Without it only what is here is checked.
+    ///   - texts: fetch the text of old mail too. Without it only the lists grow (the day's share of the
+    ///     line is used up).
+    func walkOld(count: Int, take: Bool, texts: Bool) async -> MailOldStep
     /// Makes sure a mail's body is on this Mac.
     func body(for id: Int64) async throws
     /// Tells the server what was done on this Mac.
     func flush() async
     func send(_ out: MailOutgoing) async throws
+}
+
+/// What one step of the walk through old mail did.
+public struct MailOldStep: Equatable, Sendable {
+    /// Mails that are in the lists now.
+    public var listed = 0
+    /// Mails whose text came.
+    public var texts = 0
+    /// How much came over the line for those texts, in bytes.
+    public var bytes = 0
+    /// More waits on the server, or is left to check.
+    public var more = false
+    /// The server could not be asked. Worth another try later.
+    public var failed = false
+    /// Inbox mail that is new in the lists, or got its text: the groups have to look at it.
+    public var inbox: [Int64] = []
+
+    public init(listed: Int = 0, texts: Int = 0, bytes: Int = 0, more: Bool = false, failed: Bool = false, inbox: [Int64] = []) {
+        self.listed = listed
+        self.texts = texts
+        self.bytes = bytes
+        self.more = more
+        self.failed = failed
+        self.inbox = inbox
+    }
+}
+
+/// Where the walk through a folder's old mail stands on a server that numbers its mail (IMAP).
+///
+/// The walk goes through a folder from its newest mail down, a stretch of numbers at a time. It learns which
+/// mail is on the server and not here, and which is here and gone from the server.
+public struct MailOldWalk: Equatable, Sendable {
+    /// How many numbers one look at the server covers.
+    public static let stretch: UInt32 = 5000
+
+    /// Mail the server has and this Mac has not, the newest last.
+    public private(set) var waiting: [UInt32] = []
+    /// Every number from here up was looked at in this round.
+    public private(set) var below: UInt32
+    /// Mail that is not here is noted on this round, to be fetched.
+    public private(set) var takes: Bool
+    /// When the round came to its end.
+    public var endedAt: Date?
+
+    /// - Parameter top: the highest number the folder has on this Mac. The walk goes down from it.
+    public init(top: UInt32, takes: Bool) {
+        below = top < .max ? top + 1 : top
+        self.takes = takes
+    }
+
+    /// Nothing is left to look at and nothing waits to be fetched.
+    public var isDone: Bool { waiting.isEmpty && below <= 1 }
+
+    /// The next stretch of numbers to ask the server about, or nil at the end.
+    public var next: ClosedRange<UInt32>? {
+        guard below > 1 else { return nil }
+        return (below > Self.stretch ? below - Self.stretch : 1)...(below - 1)
+    }
+
+    /// The server said which mail it has in a stretch.
+    /// - Parameter held: the mail of this folder that is on this Mac.
+    /// - Returns: mail that is here and no longer on the server.
+    public mutating func looked(at range: ClosedRange<UInt32>, alive: [UInt32], held: [UInt32]) -> [UInt32] {
+        let there = Set(alive.filter { range.contains($0) })
+        let here = Set(held.filter { range.contains($0) })
+        if takes { waiting = (waiting + there.subtracting(here)).sorted() }
+        below = min(below, range.lowerBound)
+        return here.subtracting(there).sorted()
+    }
+
+    /// Hands out the newest mail that waits, to fetch now.
+    public mutating func take(_ count: Int) -> [UInt32] {
+        let taken = Array(waiting.suffix(max(0, count)))
+        waiting.removeLast(taken.count)
+        return taken
+    }
+
+    /// Old mail is no longer wanted: what waited is dropped, and the rest of the round only checks.
+    public mutating func stopTaking() {
+        waiting = []
+        takes = false
+    }
 }
 
 /// Sending mail through an account's SMTP server. IMAP and POP accounts send the same way.

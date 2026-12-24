@@ -19,6 +19,8 @@ public enum MailChange: Sendable {
     case status(account: String, MailSessionStatus)
     /// A mail's body is now on this Mac.
     case body(id: Int64)
+    /// Old mail came in, or its text did. Nobody waits for it: the lists may take their time.
+    case old(account: String)
 }
 
 /// Keeps one account's mail on this Mac in step with its server, and sends its mail.
@@ -60,11 +62,20 @@ public actor MailSession: MailServing {
     private var wantsSync = false
     /// Encryption was offered on an open line and did not work: later lines do not ask for it again.
     private var skipUpgrade = false
+    /// Where the walk through each folder's old mail stands.
+    private var oldWalks: [String: MailOldWalk] = [:]
+    /// Mail whose text the server would not hand over. It is not asked for again while Kea runs.
+    private var noText: Set<Int64> = []
 
-    /// How much of a folder is fetched the first time: the last two months, or at least this many.
+    /// How much of a folder is fetched the first time: the last two months, or at least this many. The rest
+    /// comes with the walk through old mail.
     static let firstWindowDays = 60
     static let firstWindowLeast = 300
     static let firstWindowMost = 3000
+    /// Old mail that is here is checked against the server again after this long.
+    static let oldWalkEvery: TimeInterval = 12 * 3600
+    /// Mail bigger than this is fetched when it is opened, not before.
+    public static let biggestUnasked = 600_000
 
     public init(account: MailAccount, store: MailStore, own: [String], secret: @escaping SecretMaker, link: @escaping LinkMaker,
                 changed: @escaping @Sendable (MailChange) -> Void) {
@@ -284,12 +295,15 @@ public actor MailSession: MailServing {
 
     private func syncMailbox(_ path: String, role: String) async throws {
         let id = account.id
-        let have = store.uids(account: id, mailbox: path)
+        // The newest mail is checked on every visit. A folder can hold all the mail there ever was: what lies
+        // further back is checked by the walk through old mail, a stretch at a time.
+        let have = store.uids(account: id, mailbox: path, newest: Self.firstWindowMost)
+        let recent = have.first
         // What the server has now, and which of our mail is new, changed or gone.
         let (selected, summaries, flags) = try await onServer { client -> (IMAPSelected, [IMAPSummary], [IMAPFlagUpdate]?) in
             let selected = try await client.select(path)
             guard selected.exists > 0 else { return (selected, [], []) }
-            if let last = have.last, let first = have.first {
+            if let last = have.last, let first = recent {
                 let fresh = try await client.fetchSummaries(.from(last + 1)).filter { $0.uid > last }
                 let flags = try await client.fetchFlags(IMAPSet(first...last))
                 return (selected, fresh, flags)
@@ -310,14 +324,15 @@ public actor MailSession: MailServing {
         let emptied = store.setMailboxState(account: id, path: path, uidValidity: Int64(selected.uidValidity), uidNext: Int64(selected.uidNext))
         if emptied {
             // The server renumbered the folder: what was here is gone, and it is fetched afresh.
+            oldWalks[path] = nil
             changed(.lists(account: id))
             try await syncMailbox(path, role: role)
             return
         }
-        if selected.exists == 0, !have.isEmpty { store.remove(account: id, mailbox: path, uids: have) }
+        if selected.exists == 0, !have.isEmpty { store.remove(account: id, mailbox: path, uids: store.uids(account: id, mailbox: path)) }
         if let flags {
             let alive = Set(flags.map(\.uid))
-            let gone = have.filter { !alive.contains($0) }
+            let gone = have.filter { $0 >= (recent ?? 0) && !alive.contains($0) }
             if !gone.isEmpty { store.remove(account: id, mailbox: path, uids: gone) }
             store.setFlags(account: id, mailbox: path, flags.map { (uid: $0.uid, flags: $0.flags) })
         }
@@ -327,7 +342,9 @@ public actor MailSession: MailServing {
 
         // Bodies: so mail reads offline, search finds its words, and codes and links are known.
         let limit = role == "inbox" ? 80 : (role == "sent" ? 40 : 15)
-        let wanting = store.withoutBody(account: id, mailbox: path, limit: limit, smallerThan: 600_000)
+        // All Mail holds the inbox and Sent once more: their text comes under those, once.
+        let wanting = store.withoutBody(account: id, mailbox: path, limit: limit + noText.count, smallerThan: Self.biggestUnasked, filedOnly: role == "all")
+            .filter { !noText.contains($0.id) }.prefix(limit)
         var done = 0
         for row in wanting where !stopped {
             _ = try? await fetchBody(row)
@@ -341,25 +358,121 @@ public actor MailSession: MailServing {
         }
     }
 
-    /// Fetches older mail of a folder, further back than what is here.
-    public func older(mailbox path: String, count: Int = 200) async {
+    // MARK: Old mail
+
+    /// The folders that are kept in step, the inbox first.
+    private static let syncedRoles = ["inbox", "sent", "drafts", "archive", "all", "trash", "junk"]
+
+    public func walkOld(count: Int, take: Bool, texts: Bool) async -> MailOldStep {
+        guard !stopped, count > 0 else { return MailOldStep() }
+        // The first visit fills the folders. Until it is over there is nothing to walk back from.
+        guard syncedOnce else { return MailOldStep(more: true, failed: true) }
         let id = account.id
-        guard let lowest = store.uids(account: id, mailbox: path).first, lowest > 1 else { return }
-        changed(.status(account: id, .working))
+        let boxes = Self.syncedRoles.compactMap { role in store.mailbox(account: id, role: role) }
+        var step = MailOldStep()
         do {
-            let summaries = try await onServer { client -> [IMAPSummary] in
-                _ = try await client.select(path)
-                let uids = try await client.uidSearch("UID 1:\(lowest - 1)").suffix(count)
-                var found: [IMAPSummary] = []
-                for batch in IMAPSet.batches(Array(uids), longest: 400) { found += try await client.fetchSummaries(batch) }
-                return found
+            // What was moved or deleted on this Mac goes to the server first, so the walk does not bring it back.
+            try await playPending()
+            // The lists first: they are small, and with them all the mail can be seen and found by name.
+            for box in boxes where !stopped {
+                if try await walk(box, count: count, take: take && MailStore.oldRoles.contains(box.role), into: &step) { return step }
             }
-            _ = store.upsert(summaries.sorted { $0.uid < $1.uid }.map { MailDigest.incoming($0, own: own) }, account: id, mailbox: path, own: own)
-            changed(.lists(account: id))
-            changed(.status(account: id, .idle))
+            guard take, texts, !stopped else { return step }
+            // Then the text: the inbox first, the newest mail first.
+            for box in boxes where MailStore.oldRoles.contains(box.role) && !stopped {
+                let rows = store.withoutBody(account: id, mailbox: box.path, limit: count + noText.count, smallerThan: Self.biggestUnasked,
+                                             filedOnly: box.role == "all").filter { !noText.contains($0.id) }.prefix(count)
+                guard !rows.isEmpty else { continue }
+                var refused: [Int64] = []
+                for row in rows where !stopped {
+                    do {
+                        step.bytes += try await fetchBody(row).count
+                        step.texts += 1
+                        if box.role == "inbox" { step.inbox.append(row.id) }
+                        refused = []
+                    } catch let error as IMAPError where error.kind == .notFound || error.kind == .tooBig {
+                        // This one mail cannot be had. The others still can.
+                        noText.insert(row.id)
+                    } catch let error as IMAPError where error.kind == .no {
+                        // One refusal is about one mail. Several in a row are the server saying "not now".
+                        refused.append(row.id)
+                        guard refused.count < 3 else { throw error }
+                    }
+                }
+                noText.formUnion(refused)
+                step.more = true
+                changed(.old(account: id))
+                return step
+            }
         } catch {
-            tell(error)
+            // The usual visit says what is wrong with the server. The walk only waits and comes back.
+            step.failed = true
+            step.more = true
         }
+        return step
+    }
+
+    /// One step of a folder's walk: mail that waits is listed, or the next stretches of numbers are looked at.
+    /// - Returns: true when the step did its work here, false when this folder has nothing to do now.
+    private func walk(_ box: MailBox, count: Int, take: Bool, into step: inout MailOldStep) async throws -> Bool {
+        let id = account.id, path = box.path
+        func fresh() -> MailOldWalk { MailOldWalk(top: store.uids(account: id, mailbox: path, newest: 1).last ?? 0, takes: take) }
+        var walk = oldWalks[path] ?? fresh()
+        if let ended = walk.endedAt {
+            // A round is over. The next one starts after a good while and looks at everything again. It starts
+            // at once when old mail is wanted now and was not on that round.
+            guard Date().timeIntervalSince(ended) > Self.oldWalkEvery || (take && !walk.takes) else { return false }
+            walk = fresh()
+        } else if take, !walk.takes {
+            walk = fresh()
+        }
+        if !take, walk.takes { walk.stopTaking() }
+        defer { oldWalks[path] = walk }
+
+        // A few stretches at a time, until there is mail to list.
+        var looks = 0
+        while walk.waiting.isEmpty, let range = walk.next, looks < 4, !stopped {
+            let flags = try await onServer { client -> [IMAPFlagUpdate] in
+                let selected = try await client.select(path)
+                return selected.exists == 0 ? [] : try await client.fetchFlags(IMAPSet(range))
+            }
+            let held = store.uids(account: id, mailbox: path, in: range)
+            let gone = walk.looked(at: range, alive: flags.map(\.uid), held: held)
+            if !gone.isEmpty {
+                store.remove(account: id, mailbox: path, uids: gone)
+                changed(.lists(account: id))
+            }
+            // A few hundred at a time: the lists are read meanwhile, and must not wait for a whole stretch.
+            let here = Set(held)
+            let known = flags.filter { here.contains($0.uid) }.map { (uid: $0.uid, flags: $0.flags) }
+            for start in stride(from: 0, to: known.count, by: 500) {
+                store.setFlags(account: id, mailbox: path, Array(known[start..<min(start + 500, known.count)]))
+            }
+            looks += 1
+        }
+        let uids = walk.take(count)
+        if !uids.isEmpty {
+            do {
+                let summaries = try await onServer { client -> [IMAPSummary] in
+                    _ = try await client.select(path)
+                    var found: [IMAPSummary] = []
+                    for batch in IMAPSet.batches(uids, longest: 400) { found += try await client.fetchSummaries(batch) }
+                    return found
+                }
+                let added = store.upsert(summaries.sorted { $0.uid < $1.uid }.map { MailDigest.incoming($0, own: own) }, account: id, mailbox: path, own: own)
+                step.listed += added.count
+                if box.role == "inbox" { step.inbox += added }
+                changed(.old(account: id))
+            } catch {
+                // The mail that was handed out is not here: the round starts over, and finds it again.
+                walk = fresh()
+                throw error
+            }
+        }
+        if walk.isDone { walk.endedAt = Date() }
+        guard looks > 0 || !uids.isEmpty else { return false }
+        step.more = true
+        return true
     }
 
     @discardableResult

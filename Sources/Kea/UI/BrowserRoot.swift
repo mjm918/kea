@@ -518,6 +518,8 @@ struct SidePanel: View {
             PanelContent(pluginID: pluginID, content: spec.content, panelID: id, onLeft: onLeft)
         }
         .frame(width: width)
+        // The top of a panel is title bar: an empty part of it moves the window, like the top strip beside it.
+        .background(alignment: .top) { WindowDragArea().frame(height: browser.stripHeight) }
         // Nothing in a panel draws over the page, however wide it wants to be.
         .clipped()
         .frame(maxHeight: .infinity)

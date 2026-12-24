@@ -366,6 +366,75 @@ enum DebugTools {
                     }
                 }
             }
+        case "drag_views":
+            // Each part of the top bar that takes presses for itself, and each that drags the window, with where it sits.
+            guard let window = app.browser.window else { return .error("No window") }
+            var lines: [String] = []
+            for (n, view) in DebugState.dragBlocks(in: window).enumerated() {
+                let r = view.convert(view.bounds, to: nil)
+                lines.append("block\(n) x=\(Int(r.minX))-\(Int(r.maxX)) top=\(Int(window.frame.height - r.maxY))-\(Int(window.frame.height - r.minY)) hidden=\(view.isHiddenOrHasHiddenAncestor)")
+            }
+            for (n, view) in DebugState.dragAreas(in: window).enumerated() {
+                let r = view.convert(view.bounds, to: nil)
+                lines.append("area\(n) x=\(Int(r.minX))-\(Int(r.maxX)) top=\(Int(window.frame.height - r.maxY))-\(Int(window.frame.height - r.minY)) hidden=\(view.isHiddenOrHasHiddenAncestor)")
+            }
+            return ToolOutput(lines.joined(separator: "\n"))
+        case "drag_events":
+            // "on" starts a note of every press, drag and let-go the app is handed, and of each window move.
+            // Anything else prints the notes since the last look.
+            if value == "on" {
+                guard DebugState.dragMonitor == nil else { return ToolOutput("already on") }
+                DebugState.dragMonitor = NSEvent.addLocalMonitorForEvents(matching: [.leftMouseDown, .leftMouseUp, .leftMouseDragged]) { event in
+                    let top = (event.window?.frame.height ?? 0) - event.locationInWindow.y
+                    let kind = event.type == .leftMouseDown ? "down" : event.type == .leftMouseUp ? "up" : "drag"
+                    let line = "\(kind) x=\(Int(event.locationInWindow.x)) top=\(Int(top))"
+                    if kind != "drag" || DebugState.dragEvents.last?.hasPrefix("drag") != true, DebugState.dragEvents.count < 300 { DebugState.dragEvents.append(line) }
+                    return event
+                }
+                for name in [NSWindow.willMoveNotification, NSWindow.didMoveNotification] {
+                    NotificationCenter.default.addObserver(forName: name, object: nil, queue: .main) { note in
+                        let frame = (note.object as? NSWindow)?.frame ?? .zero
+                        let line = "\(name == NSWindow.willMoveNotification ? "window will move" : "window moved") to \(Int(frame.minX)),\(Int(frame.minY))"
+                        MainActor.assumeIsolated {
+                            if DebugState.dragEvents.last?.hasPrefix("window moved") != true || name == NSWindow.willMoveNotification, DebugState.dragEvents.count < 300 { DebugState.dragEvents.append(line) }
+                        }
+                    }
+                }
+                return ToolOutput("on")
+            }
+            let lines = DebugState.dragEvents
+            DebugState.dragEvents = []
+            return ToolOutput(lines.isEmpty ? "none" : lines.joined(separator: " | "))
+        case "drag_test":
+            // "x,y" from the window's top left: a press handed to the window as the Mac hands over a real one.
+            // Says which view was under it and who took the press. The window is not moved.
+            let parts = value.split(separator: ",").compactMap { Double($0) }
+            guard parts.count == 2, let window = app.browser.window, let frame = window.contentView?.superview else { return .error("x,y") }
+            let point = NSPoint(x: parts[0], y: window.frame.height - parts[1])
+            let hit = frame.hitTest(point).map { String(String(describing: type(of: $0)).prefix(40)) } ?? "nothing"
+            DebugState.dragAsks = []
+            for type in [NSEvent.EventType.leftMouseDown, .leftMouseUp] {
+                if let event = NSEvent.mouseEvent(with: type, location: point, modifierFlags: [], timestamp: ProcessInfo.processInfo.systemUptime,
+                                                  windowNumber: window.windowNumber, context: nil, eventNumber: 0, clickCount: 1, pressure: type == .leftMouseDown ? 1 : 0) {
+                    window.sendEvent(event)
+                }
+            }
+            return ToolOutput("hit=\(hit) took=\(DebugState.dragAsks) key=\(window.isKeyWindow) active=\(NSApp.isActive)")
+        case "top_views":
+            // Every view that reaches into the top bar, with what it answers to "may a press here move the window".
+            guard let window = app.browser.window, let frame = window.contentView?.superview else { return .error("No window") }
+            let zone = NSRect(x: 0, y: window.frame.height - app.browser.stripHeight, width: window.frame.width, height: app.browser.stripHeight)
+            var lines: [String] = []
+            func walk(_ view: NSView, _ depth: Int) {
+                let rect = view.convert(view.bounds, to: nil)
+                guard rect.intersects(zone), !view.isHidden else { return }
+                let name = String(String(describing: type(of: view)).prefix(60))
+                lines.append("\(String(repeating: " ", count: depth))\(view.mouseDownCanMoveWindow ? "YES" : "no ") \(name) x=\(Int(rect.minX)) w=\(Int(rect.width)) h=\(Int(rect.height))")
+                for sub in view.subviews { walk(sub, depth + 1) }
+            }
+            walk(frame, 0)
+            let yes = lines.filter { $0.contains("YES") }.count
+            return ToolOutput("views=\(lines.count) yes=\(yes)\n" + (value == "all" ? lines : lines.filter { $0.contains("YES") }).prefix(70).joined(separator: "\n"))
         case "drag_asks":
             // Every time since the last look that the Mac asked a view whether a press may move the window.
             var counts: [String: Int] = [:]
@@ -2065,6 +2134,48 @@ enum DebugTools {
             let who = mail.accounts.map { "\($0.name)→\(mail.sorter(for: $0.id).map { $0.outside ? $0.kind.rawValue + ":" + $0.model : ($0.isApple ? "mac" : "local:" + $0.model) } ?? "nobody")" }.joined(separator: " ")
             note = "running=\(mail.sorting != nil) left=\(mail.sortLeft) waiting=\(mail.store.toReadCount(since: .distantPast, version: MailSortCheck.version, accounts: all)) who=[\(who)] says=“\(mail.sortWho)”\n"
                 + DebugState.mailSortLog.suffix(60).joined(separator: "\n") + "\n--\n" + by + "\n"
+        case "old_state":  // how the fetch of old mail stands, and how long the lists take to read with all of it here
+            mail.oldCount()
+            let began = Date()
+            mail.reload()
+            let took = Date().timeIntervalSince(began) * 1000
+            let boxes = mail.store.mailboxes().map { "\($0.role.isEmpty ? $0.name : $0.role)=\(mail.store.uids(account: $0.account, mailbox: $0.path).count)" }.joined(separator: " ")
+            note = "state=\(mail.oldState) running=\(mail.oldFetching != nil) wanted=\(mail.prefs.keepsOldMail) hold=\(mail.oldHold.map { "\($0)" } ?? "-") held=\(mail.oldHeld.mails) noText=\(mail.oldHeld.noText) "
+                + "spent=\(mail.accounts.map { "\($0.id):\(mail.oldSpent($0.id))" }.joined(separator: ",")) reload=\(String(format: "%.0f", took))ms\nboxes: \(boxes)\nline: \(mail.oldLine)\n"
+                + "index: \(mail.store.meaningProgress()) sortLeft=\(mail.sortLeft)\n"
+        case "old_times":  // how long each question of a list refresh takes, in ms (the best of three)
+            let store = mail.store
+            func time(_ name: String, _ job: () -> Void) -> String {
+                var best = Double.infinity
+                for _ in 0..<3 { let began = Date(); job(); best = min(best, Date().timeIntervalSince(began) * 1000) }
+                return "\(name)=\(String(format: "%.1f", best))"
+            }
+            var out: [String] = []
+            out.append(time("threads.inbox") { _ = store.threads(.inbox(account: nil), limit: 400) })
+            out.append(time("threads.sent") { _ = store.threads(.role("sent", account: nil), limit: 400) })
+            out.append(time("threads.archive") { _ = store.threads(.role("archive", account: nil), limit: 400) })
+            out.append(time("threads.newsletter") { _ = store.threads(.kind("newsletter", account: nil), limit: 400) })
+            out.append(time("threads.needsReply") { _ = store.threads(.needsReply, limit: 100) })
+            out.append(time("count.inbox.unread") { _ = store.count(.inbox(account: nil), unreadOnly: true) })
+            out.append(time("count.needsReply") { _ = store.count(.needsReply) })
+            out.append(time("count.waiting") { _ = store.count(.waiting(olderThan: 3 * 86400)) })
+            out.append(time("count.snoozed") { _ = store.count(.snoozed) })
+            out.append(time("count.newsletter.unread") { _ = store.count(.kind("newsletter", account: nil), unreadOnly: true) })
+            out.append(time("count.drafts") { _ = store.count(.role("drafts", account: nil)) })
+            out.append(time("count.screener") { _ = store.count(.screener) })
+            out.append(time("groupStamp") { _ = store.groupStamp() })
+            out.append(time("followUps") { _ = store.followUps() })
+            out.append(time("inboxMail400") { _ = store.inboxMail(limit: 400) })
+            out.append(time("held") { _ = store.held(smallerThan: MailSession.biggestUnasked) })
+            out.append(time("search") { _ = store.threads(.search("contract"), limit: 400) })
+            out.append(time("reload") { mail.reload() })
+            note = out.joined(separator: "\n") + "\n"
+        case "old_hold":  // "old_hold|battery", "|disk", "|line" or "|none": as if the Mac ran on its battery, the disk were full, the line cost extra
+            DebugState.oldHold = ["battery": MailOldState.waitingForPower, "disk": .diskNearlyFull, "line": .costlyLine][part(1)]
+            mail.oldSoon()
+        case "old_switch":  // "old_switch|on" or "old_switch|off": the switch in Settings
+            mail.prefs.keepsOldMail = part(1) != "off"
+            mail.oldSwitched()
         case "sort_again":  // every mail is read by a model once more
             DebugState.mailSortLog = []
             mail.sortAgain()
@@ -2326,8 +2437,33 @@ final class CannedModel: LineTransport, @unchecked Sendable {
     static var aiOpen: AIKind?
     /// What a TV said during a cast, in order.
     static var castLog: [String] = []
-    /// Each time the Mac asked a view whether a press may move the window, and the answer.
+    /// Each time the Mac asked a view whether a press may move the window, with the answer, and each press a
+    /// part of the top bar took.
     static var dragAsks: [String] = []
+    /// The presses the app was handed, and the window's moves, in order.
+    static var dragEvents: [String] = []
+    static var dragMonitor: Any?
+
+    @MainActor static func noteDragAsk(_ who: String, _ answer: Bool) -> Bool {
+        if dragAsks.count < 200 { dragAsks.append("\(who) asked -> \(answer)") }
+        return answer
+    }
+
+    @MainActor static func dragBlocks(in window: NSWindow) -> [NSView] {
+        WindowDragBlock.BlockView.all.allObjects.filter { $0.window === window }
+            .sorted { $0.convert($0.bounds, to: nil).minX < $1.convert($1.bounds, to: nil).minX }
+    }
+
+    @MainActor static func dragAreas(in window: NSWindow) -> [NSView] {
+        var found: [NSView] = []
+        func walk(_ view: NSView) {
+            if view is WindowDragArea.DragView { found.append(view) }
+            view.subviews.forEach(walk)
+        }
+        if let content = window.contentView { walk(content) }
+        return found.sorted { $0.convert($0.bounds, to: nil).minX < $1.convert($1.bounds, to: nil).minX }
+    }
+
     /// The app that was in front before a test drag took the front, to hand it back.
     static var frontBefore: NSRunningApplication?
     /// The open desk's tabs in order, the open one marked.
@@ -2363,6 +2499,8 @@ final class CannedModel: LineTransport, @unchecked Sendable {
     /// What stands in the New rule field of Settings when it opens. Empty: nothing.
     static var mailRuleTyped = ""
     /// What the Mac's model said about each mail it sorted, for looking at in a test run.
+    /// A reason to hold the fetch of old mail, for a test that cannot pull the power cable.
+    static var oldHold: MailOldState?
     static var mailJudgeLog: [String] = []
     /// Tests answer "yes" to Mail's "are you sure" questions, which would stop a test in its tracks.
     static var mailSkipAsk = false

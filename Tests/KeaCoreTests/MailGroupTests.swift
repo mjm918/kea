@@ -207,8 +207,33 @@ final class MailGroupTests: XCTestCase {
         XCTAssertEqual(store.judgedCount("g1"), 0)
     }
 
-    func testTheModelIsAskedAboutAMailOnce() {
-        let (store, ids) = filled()
+    /// Three inbox mails whose text is here, oldest first, the first of them from last year.
+    private func filledWithText() throws -> (MailStore, [Int64]) {
+        let store = MailStore(folder: folder, key: MailSeal.newKey())
+        store.saveMailboxes(account: "work", [MailBox(account: "work", path: "INBOX", name: "Inbox", role: "inbox")])
+        let ids = try ["Tue, 02 Dec 2025 10:00:00 +0000", "Tue, 01 Dec 2026 10:00:00 +0000", "Wed, 02 Dec 2026 10:00:00 +0000"].enumerated().map { n, date -> Int64 in
+            let raw = Data("From: Jon Park <jon@harbor.example>\r\nTo: \(me)\r\nDate: \(date)\r\nSubject: Note \(n)\r\nMessage-ID: <t\(n)@x.example>\r\nContent-Type: text/plain\r\n\r\nSee you on Friday.\r\n".utf8)
+            return try XCTUnwrap(store.addLocal(MailDigest.incoming(source: raw, own: [me]), raw: raw, account: "work", mailbox: "INBOX", own: [me]))
+        }
+        return (store, ids)
+    }
+
+    func testAGroupAsksAboutOldMailTooAndNotAboutMailWithNoTextYet() throws {
+        let (store, ids) = try filledWithText()
+        // Mail whose text has not come from the server yet: nothing to ask the model about.
+        let bare = store.upsert([mail(900, "Jon Park", "jon@harbor.example", "No text yet"), mail(901, "Jon Park", "jon@harbor.example", "Nor this one")],
+                                account: "work", mailbox: "INBOX", own: [me])
+        XCTAssertEqual(bare.count, 2)
+        // With no limit on age, last year's mail is asked about too, after the newer ones.
+        XCTAssertEqual(store.unjudged(group: "g1", since: .distantPast, limit: 10).map(\.id), [ids[2], ids[1], ids[0]])
+        // The mail without text is newer than all of it, and still does not take a place in a short line.
+        XCTAssertEqual(store.unjudged(group: "g1", since: .distantPast, limit: 2).map(\.id), [ids[2], ids[1]])
+        // On battery only the last weeks are asked about.
+        XCTAssertEqual(store.unjudged(group: "g1", since: Date(timeIntervalSince1970: 1_790_000_000), limit: 10).map(\.id), [ids[2], ids[1]])
+    }
+
+    func testTheModelIsAskedAboutAMailOnce() throws {
+        let (store, ids) = try filledWithText()
         let since = Date(timeIntervalSince1970: 0)
         XCTAssertEqual(store.unjudged(group: "g1", since: since, limit: 10).count, 3)
         store.markJudged("g1", ids: [ids[0]])

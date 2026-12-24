@@ -876,8 +876,11 @@ final class MailIndexing {
             // First the word index that knows a word in its other forms: mail saved before it was there is read into it.
             while !Task.isCancelled, store.fillStems() { try? await Task.sleep(nanoseconds: 15_000_000) }
             var last: Int64 = -1
+            var counted = Date.distantPast
             while !Task.isCancelled, MailMeaning.ready {
-                let batch = store.withoutMeaning(limit: 48)
+                // On battery only the last two months: all the old mail waits until the Mac is on power.
+                let since = await MailModel.onBattery ? Date().addingTimeInterval(-60 * 86400) : nil
+                let batch = store.withoutMeaning(limit: 48, since: since)
                 // The same mail twice means it could not be saved: stop, and try on the next start.
                 guard let first = batch.first, first.id != last else { break }
                 last = first.id
@@ -885,8 +888,12 @@ final class MailIndexing {
                 store.saveMeaning(batch.map { item in
                     (item.id, MailMeaning.vector(for: MailMeaning.text(subject: item.subject, body: item.text)) ?? Data([0]))
                 })
-                let progress = store.meaningProgress()
-                await self?.report(progress.done, progress.all, running: true)
+                // How far it came is counted now and then: with a great deal of mail the count takes a moment.
+                if Date().timeIntervalSince(counted) > 5 {
+                    counted = Date()
+                    let progress = store.meaningProgress()
+                    await self?.report(progress.done, progress.all, running: true)
+                }
                 try? await Task.sleep(nanoseconds: 80_000_000)
             }
             let progress = store.meaningProgress()

@@ -18,6 +18,23 @@ final class MailExtrasTests: XCTestCase {
                 headers: [:], hasBody: true)
     }
 
+    // MARK: Unsubscribe mails
+
+    func testAMailThatOnlyAsksAListToStop() {
+        func sent(_ subject: String, to: [String], inReplyTo: String = "", references: [String] = []) -> MailRow {
+            MailRow(id: 1, account: "work", mailbox: "Sent", role: "sent", uid: 1, messageID: "", inReplyTo: inReplyTo, references: references, thread: "t1", subject: subject,
+                    from: MailPerson(name: "Me", address: "me@fernhill.example"), to: to.map { MailPerson(name: "", address: $0) }, cc: [], replyTo: "", date: now, size: 0,
+                    flags: [], seen: true, flagged: false, answered: false, draft: false, hasAttachments: false, snippet: "This message was automatically generated.",
+                    kind: "person", asks: false, mine: true, code: "", link: "", headers: [:], hasBody: true)
+        }
+        XCTAssertTrue(MailUnsubscribe.isRequest(sent("unsubscribe", to: ["1axczkg6f4btmgd9@bf03.lists.example"])))
+        XCTAssertTrue(MailUnsubscribe.isRequest(sent(" Unsubscribe ", to: ["leave@lists.example"])))
+        XCTAssertFalse(MailUnsubscribe.isRequest(sent("How do I unsubscribe?", to: ["help@lists.example"])), "a mail you wrote about it")
+        XCTAssertFalse(MailUnsubscribe.isRequest(sent("unsubscribe", to: ["a@lists.example", "b@lists.example"])), "one address only")
+        XCTAssertFalse(MailUnsubscribe.isRequest(sent("unsubscribe", to: ["mira@northwind.example"], inReplyTo: "<m1@northwind.example>")), "an answer in a conversation")
+        XCTAssertFalse(MailUnsubscribe.isRequest(sent("Lunch on Friday?", to: ["mira@northwind.example"])))
+    }
+
     // MARK: Rules
 
     private let groups: [(kind: String, title: String)] = [("person", "People"), ("receipt", "Receipts"), ("travel", "Travel"), ("newsletter", "Newsletters"),

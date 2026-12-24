@@ -107,6 +107,16 @@ public final class MailStore: @unchecked Sendable {
         exec("CREATE INDEX IF NOT EXISTS messages_role ON messages (role, date)")
         exec("CREATE INDEX IF NOT EXISTS messages_mid ON messages (account, message_id)")
         exec("CREATE INDEX IF NOT EXISTS messages_from ON messages (from_addr)")
+        // A folder can hold all the mail there ever was. The few mails that still wait for their text are found
+        // without reading the whole folder.
+        // Names from builds that were tried and never went out.
+        for name in ["messages_no_text", "messages_filed_no_text", "messages_unread"] { exec("DROP INDEX IF EXISTS \(name)") }
+        // A folder's mail in the order it came: a folder can hold all the mail there ever was.
+        exec("CREATE INDEX IF NOT EXISTS messages_box_date ON messages (account, mailbox, date)")
+        // The same for unread mail: the numbers beside the lists count it on every look.
+        exec("CREATE INDEX IF NOT EXISTS messages_unread_kind ON messages (role, kind, account, thread) WHERE seen = 0")
+        // The lists of one sort of mail ("receipt"), in the order it came.
+        exec("CREATE INDEX IF NOT EXISTS messages_kind ON messages (role, kind, date)")
         exec("CREATE TABLE IF NOT EXISTS thread_ids (account TEXT NOT NULL, message_id TEXT NOT NULL, thread TEXT NOT NULL, PRIMARY KEY (account, message_id))")
         exec("CREATE INDEX IF NOT EXISTS thread_ids_thread ON thread_ids (account, thread)")
         exec("CREATE TABLE IF NOT EXISTS snoozes (account TEXT NOT NULL, thread TEXT NOT NULL, until REAL NOT NULL, PRIMARY KEY (account, thread))")
@@ -126,6 +136,13 @@ public final class MailStore: @unchecked Sendable {
         // A model read the mail: with which reading (0 is never), and its few words on why it sorted it so.
         addColumn("judged", to: "messages", "INTEGER NOT NULL DEFAULT 0")
         addColumn("why", to: "messages", "TEXT NOT NULL DEFAULT ''")
+        // Whether a mail's meaning is made (for "close in meaning"), marked on the mail itself: the few that
+        // wait are found without reading all the mail and all the meanings.
+        if addColumn("meant", to: "messages", "INTEGER NOT NULL DEFAULT 0") {
+            exec("UPDATE messages SET meant = 1 WHERE id IN (SELECT id FROM mail_meaning)")
+        }
+        exec("CREATE INDEX IF NOT EXISTS messages_no_meaning ON messages (date) WHERE has_body = 1 AND meant = 0")
+        keepFiled()
         // Conversations filed a moment ago, while Undo can still bring them back. A Kea that quit in that moment
         // never moved them: they show again.
         exec("CREATE TABLE IF NOT EXISTS held (account TEXT NOT NULL, thread TEXT NOT NULL, PRIMARY KEY (account, thread)) WITHOUT ROWID")
@@ -364,9 +381,47 @@ public final class MailStore: @unchecked Sendable {
     static let ownFolders: Set<String> = ["sent", "drafts"]
 
     /// Adds a column to a table made by an older Kea.
-    private func addColumn(_ column: String, to table: String, _ kind: String) {
+    /// A mail under All Mail (Gmail keeps every mail there once more) is "filed" when no copy of it lies in the
+    /// inbox, in Sent or in Drafts: then it is archived mail, and its text is fetched under All Mail. The mark
+    /// is kept on the mail and set by the database itself whenever mail comes, goes or moves, so no list has to
+    /// ask about every mail of All Mail one by one.
+    private func keepFiled() {
+        let twin = { (who: String) in
+            "NOT EXISTS (SELECT 1 FROM messages i WHERE i.account = \(who).account AND i.message_id = \(who).message_id AND i.role IN ('inbox', 'sent', 'drafts'))"
+        }
+        if addColumn("filed", to: "messages", "INTEGER NOT NULL DEFAULT 0") {
+            exec("UPDATE messages SET filed = \(twin("messages")) WHERE role = 'all'")
+        }
+        exec("""
+        CREATE TRIGGER IF NOT EXISTS messages_filed_added AFTER INSERT ON messages BEGIN
+            UPDATE messages SET filed = 0 WHERE NEW.role IN ('inbox', 'sent', 'drafts') AND account = NEW.account AND message_id = NEW.message_id AND role = 'all' AND filed = 1;
+            UPDATE messages SET filed = \(twin("NEW")) WHERE NEW.role = 'all' AND id = NEW.id;
+        END
+        """)
+        exec("""
+        CREATE TRIGGER IF NOT EXISTS messages_filed_removed AFTER DELETE ON messages WHEN OLD.role IN ('inbox', 'sent', 'drafts') BEGIN
+            UPDATE messages SET filed = \(twin("OLD")) WHERE account = OLD.account AND message_id = OLD.message_id AND role = 'all';
+        END
+        """)
+        exec("""
+        CREATE TRIGGER IF NOT EXISTS messages_filed_moved AFTER UPDATE OF account, role, message_id ON messages BEGIN
+            UPDATE messages SET filed = \(twin("OLD")) WHERE account = OLD.account AND message_id = OLD.message_id AND role = 'all';
+            UPDATE messages SET filed = \(twin("NEW")) WHERE account = NEW.account AND message_id = NEW.message_id AND role = 'all';
+            UPDATE messages SET filed = 0 WHERE id = NEW.id AND role != 'all' AND filed != 0;
+        END
+        """)
+        exec("CREATE INDEX IF NOT EXISTS messages_filed ON messages (date) WHERE role = 'all' AND filed = 1")
+        // Mail whose text is not here yet, with all that is asked about it: it is counted and picked from the
+        // index alone, and the index is empty once the text is in.
+        exec("CREATE INDEX IF NOT EXISTS messages_waiting ON messages (account, mailbox, date, size, filed, role) WHERE has_body = 0")
+    }
+
+    /// - Returns: true when the column was added just now.
+    @discardableResult
+    private func addColumn(_ column: String, to table: String, _ kind: String) -> Bool {
         let has = queryRows("PRAGMA table_info(\(table))", []).contains { text($0[1]) == column }
         if !has { exec("ALTER TABLE \(table) ADD COLUMN \(column) \(kind)") }
+        return !has
     }
 
     /// Mail saved before 0.2.0 took the From line's word for it. Once: mail outside Sent and Drafts stops counting
@@ -453,25 +508,25 @@ public final class MailStore: @unchecked Sendable {
     /// Sign-in mail is never among it: only the rules say what that is.
     ///
     /// Mail that shows in Needs Reply by an old guess comes first: that list is the one you act on, so it is
-    /// put right before anything else. `shownOnly` gives just that mail.
-    public func toRead(since: Date, version: Int, accounts: [String], limit: Int, shownOnly: Bool = false) -> [MailRow] {
+    /// put right before anything else. `shownOnly` gives just that mail. `before` leaves out newer mail.
+    public func toRead(since: Date, before: Date? = nil, version: Int, accounts: [String], limit: Int, shownOnly: Bool = false) -> [MailRow] {
         lock.lock(); defer { lock.unlock() }
         guard !accounts.isEmpty else { return [] }
         let (sql, args) = among(accounts)
         let shown = "(kind = 'person' AND asks = 1 AND answered = 0)"
-        return rows("WHERE role = 'inbox' AND mine = 0 AND has_body = 1 AND judged < ? AND kind != 'code' AND date > ?" + sql
+        return rows("WHERE role = 'inbox' AND mine = 0 AND has_body = 1 AND judged < ? AND kind != 'code' AND date > ? AND date <= ?" + sql
                     + (shownOnly ? " AND " + shown : "") + " ORDER BY " + shown + " DESC, date DESC LIMIT ?",
-                    [version, since.timeIntervalSince1970] + args + [limit])
+                    [version, since.timeIntervalSince1970, (before ?? .distantFuture).timeIntervalSince1970] + args + [limit])
     }
 
     /// How much inbox mail still waits for a model to read it.
-    public func toReadCount(since: Date, version: Int, accounts: [String], shownOnly: Bool = false) -> Int {
+    public func toReadCount(since: Date, before: Date? = nil, version: Int, accounts: [String], shownOnly: Bool = false) -> Int {
         lock.lock(); defer { lock.unlock() }
         guard !accounts.isEmpty else { return 0 }
         let (sql, args) = among(accounts)
-        return queryRows("SELECT COUNT(*) FROM messages WHERE role = 'inbox' AND mine = 0 AND has_body = 1 AND judged < ? AND kind != 'code' AND date > ?" + sql
+        return queryRows("SELECT COUNT(*) FROM messages WHERE role = 'inbox' AND mine = 0 AND has_body = 1 AND judged < ? AND kind != 'code' AND date > ? AND date <= ?" + sql
                          + (shownOnly ? " AND kind = 'person' AND asks = 1 AND answered = 0" : ""),
-                         [version, since.timeIntervalSince1970] + args).first.map { Int(int($0[0])) } ?? 0
+                         [version, since.timeIntervalSince1970, (before ?? .distantFuture).timeIntervalSince1970] + args).first.map { Int(int($0[0])) } ?? 0
     }
 
     /// A mail was looked at and no model's word came of it: it goes back to what the rules say, also where an
@@ -645,7 +700,9 @@ public final class MailStore: @unchecked Sendable {
         lock.lock(); defer { lock.unlock() }
         exec("BEGIN")
         for item in flags {
-            if let row = queryRows("SELECT id FROM messages WHERE account = ? AND mailbox = ? AND uid = ?", [account, mailbox, Int64(item.uid)]).first {
+            // Most flags are what they were: only a change is written.
+            if let row = queryRows("SELECT id, flags FROM messages WHERE account = ? AND mailbox = ? AND uid = ?", [account, mailbox, Int64(item.uid)]).first,
+               text(row[1]) != item.flags.joined(separator: " ") {
                 writeFlags(id: int(row[0]), item.flags)
             }
         }
@@ -668,6 +725,20 @@ public final class MailStore: @unchecked Sendable {
     public func uids(account: String, mailbox: String) -> [UInt32] {
         lock.lock(); defer { lock.unlock() }
         return queryRows("SELECT uid FROM messages WHERE account = ? AND mailbox = ? ORDER BY uid", [account, mailbox]).map { UInt32(int($0[0])) }
+    }
+
+    /// The numbers of a folder's newest mail, lowest first: at most this many.
+    public func uids(account: String, mailbox: String, newest: Int) -> [UInt32] {
+        lock.lock(); defer { lock.unlock() }
+        return queryRows("SELECT uid FROM messages WHERE account = ? AND mailbox = ? ORDER BY uid DESC LIMIT ?", [account, mailbox, newest])
+            .map { UInt32(int($0[0])) }.reversed()
+    }
+
+    /// The numbers of a folder's mail that lie in a stretch, lowest first.
+    public func uids(account: String, mailbox: String, in range: ClosedRange<UInt32>) -> [UInt32] {
+        lock.lock(); defer { lock.unlock() }
+        return queryRows("SELECT uid FROM messages WHERE account = ? AND mailbox = ? AND uid >= ? AND uid <= ? ORDER BY uid",
+                         [account, mailbox, Int64(range.lowerBound), Int64(range.upperBound)]).map { UInt32(int($0[0])) }
     }
 
     /// Mail the server no longer has in this folder.
@@ -766,16 +837,31 @@ public final class MailStore: @unchecked Sendable {
 
     /// Keeps a mail's whole source on disk, and what was learned from it in the lists and the search.
     public func saveBody(id: Int64, raw: Data, facts: BodyFacts) {
-        lock.lock(); defer { lock.unlock() }
-        guard let row = queryRows("SELECT account, subject, from_name, from_addr, to_json, cc_json FROM messages WHERE id = ?", [id]).first else { return }
+        lock.lock()
+        guard let row = queryRows("SELECT account, subject, from_name, from_addr, to_json, cc_json FROM messages WHERE id = ?", [id]).first else {
+            lock.unlock()
+            return
+        }
+        lock.unlock()
+        // The file is sealed and written with the lock open: old mail comes in by the thousand, and the lists
+        // are read meanwhile.
         let account = text(row[0])
         let file = rawFile(id: id, account: account)
         guard let sealed = seal?.seal(raw, name: rawName(id: id, account: account)) else { return }
         try? FileManager.default.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
         try? sealed.write(to: file, options: .atomic)
         try? FileManager.default.removeItem(at: oldRawFile(id: id, account: account))
+        lock.lock(); defer { lock.unlock() }
+        // The mail went while its file was written: the file goes too.
+        guard queryRows("SELECT 1 FROM messages WHERE id = ?", [id]).first != nil else {
+            try? FileManager.default.removeItem(at: file)
+            return
+        }
+        // What was learned is written in one go: one trip to the disk for a mail, not ten.
+        exec("BEGIN")
+        defer { exec("COMMIT") }
         // Once a model has said whether the mail waits for an answer, the rules do not say it again.
-        run("UPDATE messages SET has_body = 1, snippet = ?, asks = CASE WHEN judged > 0 THEN asks ELSE ? END, code = ?, link = ? WHERE id = ?",
+        run("UPDATE messages SET has_body = 1, meant = 0, snippet = ?, asks = CASE WHEN judged > 0 THEN asks ELSE ? END, code = ?, link = ? WHERE id = ?",
             [facts.snippet, facts.asks ? 1 : 0, facts.code, facts.link, id])
         // The rules do not undo what the person, their rule for a sender, or a model decided.
         if let kind = facts.kind {
@@ -810,9 +896,37 @@ public final class MailStore: @unchecked Sendable {
     }
 
     /// Mail in a folder whose body is not here yet, newest first.
-    public func withoutBody(account: String, mailbox: String, limit: Int, smallerThan: Int) -> [MailRow] {
+    /// - Parameter filedOnly: for All Mail, which holds every mail of the inbox and of Sent once more: only
+    ///   mail that lies nowhere else. The rest gets its text under the inbox or Sent, once.
+    public func withoutBody(account: String, mailbox: String, limit: Int, smallerThan: Int, filedOnly: Bool = false) -> [MailRow] {
         lock.lock(); defer { lock.unlock() }
-        return rows("WHERE account = ? AND mailbox = ? AND has_body = 0 AND size < ? ORDER BY date DESC LIMIT ?", [account, mailbox, smallerThan, limit])
+        return rows("INDEXED BY messages_waiting WHERE account = ? AND mailbox = ? AND has_body = 0 AND size < ?" + (filedOnly ? " AND filed = 1" : "")
+                    + " ORDER BY date DESC LIMIT ?", [account, mailbox, smallerThan, limit])
+    }
+
+    /// The folders whose old mail is brought in: the ones mail is kept in.
+    public static let oldRoles = ["inbox", "sent", "archive", "all"]
+
+    /// How much mail is here, how far back it goes, and how many mails still wait for their text. A mail that
+    /// sits in two folders (Gmail's All Mail) counts once.
+    public func held(smallerThan: Int) -> (mails: Int, oldest: Date?, noText: Int) {
+        lock.lock(); defer { lock.unlock() }
+        var mails = 0
+        var oldest: Double?
+        // Each part is asked of one index alone: this is asked while a great deal of mail comes in.
+        let kept = [("messages", "role = 'inbox'"), ("messages", "role = 'sent'"), ("messages", "role = 'archive'"),
+                    ("messages INDEXED BY messages_filed", "role = 'all' AND filed = 1")]
+        for (from, of) in kept {
+            let count = queryRows("SELECT COUNT(*) FROM \(from) WHERE \(of)", []).first.map { Int(int($0[0])) } ?? 0
+            guard count > 0, let first = queryRows("SELECT date FROM \(from) WHERE \(of) ORDER BY date LIMIT 1", []).first else { continue }
+            mails += count
+            oldest = min(oldest ?? .infinity, real(first[0]))
+        }
+        let noText = queryRows("""
+            SELECT COUNT(*) FROM messages INDEXED BY messages_waiting
+            WHERE has_body = 0 AND size < ? AND (role IN ('inbox', 'sent', 'archive') OR (role = 'all' AND filed = 1))
+            """, [smallerThan]).first.map { Int(int($0[0])) } ?? 0
+        return (mails, oldest.map { Date(timeIntervalSince1970: $0) }, noText)
     }
 
     // MARK: Lists
@@ -876,16 +990,42 @@ public final class MailStore: @unchecked Sendable {
     /// are in no list and no count.
     private func scope(_ query: MailListQuery, now: Double) -> (sql: String, args: [Any]) {
         let (sql, args) = wholeScope(query, now: now)
-        guard holding else { return (sql, args) }
-        return ("(\(sql)) AND NOT EXISTS (SELECT 1 FROM held h WHERE h.account = m.account AND h.thread = m.thread)", args)
+        return (notHeld(sql), args)
+    }
+
+    private func notHeld(_ sql: String) -> String {
+        holding ? "(\(sql)) AND NOT EXISTS (SELECT 1 FROM held h WHERE h.account = m.account AND h.thread = m.thread)" : sql
+    }
+
+    /// Archived mail lies in two kinds of folders. Under All Mail, mail that is still in the inbox, that you sent
+    /// or are still writing is not "archived": see `keepFiled`. (This only picks what a list shows. It trusts nothing.)
+    private static let archivedInAll = "m.role = 'all' AND m.filed = 1"
+
+    /// The same list as `scope`, cut into parts that each lie in the order the mail came. Together they are the list.
+    private func scopeParts(_ query: MailListQuery, now: Double) -> [(from: String, sql: String, args: [Any])] {
+        if case .mailbox = query {
+            let (sql, args) = scope(query, now: now)
+            return [("messages m INDEXED BY messages_box_date", sql, args)]
+        }
+        guard case .role("archive", let account) = query else {
+            let (sql, args) = scope(query, now: now)
+            return [("messages m", sql, args)]
+        }
+        let of = account.map { (" AND m.account = ?", [$0 as Any]) } ?? ("", [])
+        return [("messages m", notHeld("m.role = 'archive'" + of.0), of.1),
+                ("messages m INDEXED BY messages_filed", notHeld(Self.archivedInAll + of.0), of.1)]
     }
 
     private func wholeScope(_ query: MailListQuery, now: Double) -> (sql: String, args: [Any]) {
-        let notSnoozed = "NOT EXISTS (SELECT 1 FROM snoozes s WHERE s.account = m.account AND s.thread = m.thread AND s.until > \(now))"
-        let notRefused = "m.from_addr NOT IN (SELECT address FROM senders WHERE verdict = 'no')"
+        // Every list is read often, and most of the time nothing is snoozed, nobody is refused and no group is
+        // kept out of the inbox. Then nothing is asked about it, mail by mail.
+        let notSnoozed = anySnoozed(now) ? "NOT EXISTS (SELECT 1 FROM snoozes s WHERE s.account = m.account AND s.thread = m.thread AND s.until > \(now))" : "1"
+        let notRefused = queryRows("SELECT 1 FROM senders WHERE verdict = 'no' LIMIT 1", []).isEmpty ? "1"
+            : "m.from_addr NOT IN (SELECT address FROM senders WHERE verdict = 'no')"
         func ofAccount(_ account: String?) -> (String, [Any]) { account.map { (" AND m.account = ?", [$0 as Any]) } ?? ("", []) }
         // Groups you keep out of the inbox: your own, and the sorts of mail ("kind:receipt") you filed away.
-        let notKeptOut = "m.id NOT IN (SELECT gm.message FROM group_mail gm JOIN group_out o ON o.grp = gm.grp) "
+        let notKeptOut = queryRows("SELECT 1 FROM group_out LIMIT 1", []).isEmpty ? "1"
+            : "m.id NOT IN (SELECT gm.message FROM group_mail gm JOIN group_out o ON o.grp = gm.grp) "
             + "AND ('kind:' || m.kind) NOT IN (SELECT grp FROM group_out)"
         switch query {
         case .inbox(let account):
@@ -899,11 +1039,7 @@ public final class MailStore: @unchecked Sendable {
         case .role(let role, let account):
             let (sql, args) = ofAccount(account)
             // Gmail keeps archived mail in All Mail; mail still in the inbox is not "archived".
-            if role == "archive" {
-                // Nor is mail you sent or are still writing. (This only picks what a list shows. It trusts nothing.)
-                return ("(m.role = 'archive' OR (m.role = 'all' AND NOT EXISTS (SELECT 1 FROM messages i WHERE i.account = m.account "
-                        + "AND i.message_id = m.message_id AND i.role IN ('inbox', 'sent', 'drafts'))))" + sql, args)
-            }
+            if role == "archive" { return ("(m.role = 'archive' OR (\(Self.archivedInAll)))" + sql, args) }
             return ("m.role = ?" + sql, [role] + args)
         case .mailbox(let account, let path):
             return ("m.account = ? AND m.mailbox = ?", [account, path])
@@ -919,7 +1055,11 @@ public final class MailStore: @unchecked Sendable {
             AND m.date >= (SELECT MAX(x.date) FROM messages x WHERE x.account = m.account AND x.thread = m.thread AND x.role IN ('inbox', 'sent', 'archive', 'all'))
             """, [])
         case .snoozed:
-            return ("m.role IN ('inbox', 'archive', 'all') AND EXISTS (SELECT 1 FROM snoozes s WHERE s.account = m.account AND s.thread = m.thread AND s.until > \(now))", [])
+            // From the few snoozes to their mail, not from all the mail to the snoozes.
+            return ("""
+            m.account IN (SELECT s.account FROM snoozes s WHERE s.until > \(now)) AND m.thread IN (SELECT s.thread FROM snoozes s WHERE s.until > \(now))
+            AND EXISTS (SELECT 1 FROM snoozes s WHERE s.account = m.account AND s.thread = m.thread AND s.until > \(now)) AND m.role IN ('inbox', 'archive', 'all')
+            """, [])
         case .flagged:
             return ("m.flagged = 1 AND m.role NOT IN ('trash', 'junk')", [])
         case .screener:
@@ -1138,36 +1278,96 @@ public final class MailStore: @unchecked Sendable {
     public func threads(_ query: MailListQuery, limit: Int = 200, offset: Int = 0, now: Date = Date()) -> [MailThreadRow] {
         lock.lock(); defer { lock.unlock() }
         let stamp = now.timeIntervalSince1970
+        if case .snoozed = query, !anySnoozed(stamp) { return [] }
         let (where_, args) = scope(query, now: stamp)
         let columns = Self.columns.split(separator: ",").map { "m." + $0.trimmingCharacters(in: .whitespacesAndNewlines) }.joined(separator: ", ")
-        let sql = """
-        SELECT \(columns), t.total, t.unread, t.flagged, t.attach,
-            (SELECT until FROM snoozes s WHERE s.account = m.account AND s.thread = m.thread)
-        FROM messages m JOIN (
-            SELECT m.account AS account, m.thread AS thread, MAX(m.date) AS latest, COUNT(*) AS total, SUM(m.seen = 0) AS unread,
-                MAX(m.flagged) AS flagged, MAX(m.attach) AS attach
-            FROM messages m WHERE \(where_) GROUP BY m.account, m.thread
-        ) t ON m.account = t.account AND m.thread = t.thread AND m.date = t.latest
-        WHERE \(where_) ORDER BY t.latest DESC, m.id DESC LIMIT ? OFFSET ?
-        """
-        var seen = Set<String>()
-        var out: [MailThreadRow] = []
-        for r in queryRows(sql, args + args + [limit, offset]) {
-            let mail = row(Array(r[0..<31]))
-            guard seen.insert(mail.account + "\u{1}" + mail.thread).inserted else { continue }
-            let until = r[35].map { real($0) } ?? 0
-            out.append(MailThreadRow(latest: mail, count: Int(int(r[31])), unread: Int(int(r[32])), flagged: int(r[33]) != 0,
-                                     hasAttachments: int(r[34]) != 0, snoozedUntil: until > stamp ? Date(timeIntervalSince1970: until) : nil))
+        let picked = """
+            SELECT \(columns), t.total, t.unread, t.flagged, t.attach,
+                (SELECT until FROM snoozes s WHERE s.account = m.account AND s.thread = m.thread)
+            """
+        let sums = "m.account AS account, m.thread AS thread, MAX(m.date) AS latest, COUNT(*) AS total, SUM(m.seen = 0) AS unread, MAX(m.flagged) AS flagged, MAX(m.attach) AS attach"
+        func read(_ rows: [[Any?]]) -> [MailThreadRow] {
+            var seen = Set<String>()
+            var out: [MailThreadRow] = []
+            for r in rows {
+                let mail = row(Array(r[0..<31]))
+                guard seen.insert(mail.account + "\u{1}" + mail.thread).inserted else { continue }
+                let until = r[35].map { real($0) } ?? 0
+                out.append(MailThreadRow(latest: mail, count: Int(int(r[31])), unread: Int(int(r[32])), flagged: int(r[33]) != 0,
+                                         hasAttachments: int(r[34]) != 0, snoozedUntil: until > stamp ? Date(timeIntervalSince1970: until) : nil))
+            }
+            return out
         }
-        return out
+
+        // A list shows its newest conversations, and a folder can hold all the mail there ever was. So only the
+        // newest mail is read: as much of it as fills the list. The conversations it belongs to are then counted
+        // whole, each found by its own name.
+        if Self.listsByDate(query) {
+            let parts = scopeParts(query, now: stamp)
+            let wanted = limit + offset
+            var take = max(2000, wanted * 5)
+            while take <= 2_000_000 {
+                let newest = parts.map { "SELECT * FROM (SELECT m.account AS account, m.thread AS thread, m.date AS date FROM \($0.from) WHERE \($0.sql) ORDER BY m.date DESC LIMIT \(take))" }
+                    .joined(separator: " UNION ALL ")
+                let with = """
+                    WITH newest AS MATERIALIZED (\(newest)),
+                    top AS MATERIALIZED (SELECT account, thread FROM newest GROUP BY account, thread ORDER BY MAX(date) DESC LIMIT \(wanted)),
+                    t AS MATERIALIZED (SELECT \(sums) FROM top CROSS JOIN messages m ON m.account = top.account AND m.thread = top.thread
+                        WHERE \(where_) GROUP BY m.account, m.thread)
+                    """
+                let rows = queryRows("""
+                    \(with) \(picked), (SELECT COUNT(*) FROM newest), (SELECT COUNT(*) FROM top)
+                    FROM t CROSS JOIN messages m ON m.account = t.account AND m.thread = t.thread AND m.date = t.latest
+                    WHERE \(where_) ORDER BY t.latest DESC, m.id DESC LIMIT ? OFFSET ?
+                    """, parts.flatMap(\.args) + args + args + [limit, offset])
+                let out = read(rows)
+                if out.count >= limit { return out }
+                // Fewer than asked for. That is the whole list, unless more mail lies behind what was read.
+                let counts = rows.first.map { (read: int($0[36]), found: int($0[37])) }
+                    ?? queryRows("\(with) SELECT (SELECT COUNT(*) FROM newest), (SELECT COUNT(*) FROM top)", parts.flatMap(\.args) + args).first.map { (read: int($0[0]), found: int($0[1])) }
+                guard let counts, counts.read >= take, counts.found < wanted else { return out }
+                take *= 4
+            }
+        }
+        return read(queryRows("""
+            \(picked) FROM messages m JOIN (SELECT \(sums) FROM messages m WHERE \(where_) GROUP BY m.account, m.thread) t
+                ON m.account = t.account AND m.thread = t.thread AND m.date = t.latest
+            WHERE \(where_) ORDER BY t.latest DESC, m.id DESC LIMIT ? OFFSET ?
+            """, args + args + [limit, offset]))
+    }
+
+    private func anySnoozed(_ now: Double) -> Bool {
+        !queryRows("SELECT 1 FROM snoozes WHERE until > ? LIMIT 1", [now]).isEmpty
+    }
+
+    /// Lists whose mail is in the order it came, so their top can be read without reading all of them.
+    private static func listsByDate(_ query: MailListQuery) -> Bool {
+        switch query {
+        case .inbox, .group, .kind, .role, .mailbox: true
+        default: false
+        }
     }
 
     /// How many conversations a list holds (for the small numbers beside the lists).
     public func count(_ query: MailListQuery, unreadOnly: Bool = false, now: Date = Date()) -> Int {
         lock.lock(); defer { lock.unlock() }
+        if case .snoozed = query, !anySnoozed(now.timeIntervalSince1970) { return 0 }
         let (where_, args) = scope(query, now: now.timeIntervalSince1970)
-        let sql = "SELECT COUNT(*) FROM (SELECT 1 FROM messages m WHERE \(where_)\(unreadOnly ? " AND m.seen = 0" : "") GROUP BY m.account, m.thread)"
+        // Counted without putting the mail in the order of its conversations first: so the few unread mails of
+        // a full folder are found by themselves, and the rest of the folder is not read.
+        let sql = "SELECT COUNT(DISTINCT m.account || char(1) || m.thread) FROM messages m WHERE \(where_)\(unreadOnly ? " AND m.seen = 0" : "")"
         return queryRows(sql, args).first.map { Int(int($0[0])) } ?? 0
+    }
+
+    /// How many inbox conversations hold unread mail, for each account that has any.
+    public func unreadInboxes(now: Date = Date()) -> [String: Int] {
+        lock.lock(); defer { lock.unlock() }
+        let (where_, args) = scope(.inbox(account: nil), now: now.timeIntervalSince1970)
+        var out: [String: Int] = [:]
+        for r in queryRows("SELECT m.account, COUNT(DISTINCT m.thread) FROM messages m WHERE \(where_) AND m.seen = 0 GROUP BY m.account", args) {
+            out[text(r[0])] = Int(int(r[1]))
+        }
+        return out
     }
 
     /// Mail with a sign-in code or link that came in a moment ago, newest first.
@@ -1206,30 +1406,34 @@ public final class MailStore: @unchecked Sendable {
     // MARK: Questions about your mail
 
     /// Mail whose text is here but whose meaning is not made yet, newest first: its subject and how it starts.
-    public func withoutMeaning(limit: Int) -> [(id: Int64, subject: String, text: String)] {
+    /// - Parameter since: only mail that came after this (on battery, old mail waits).
+    public func withoutMeaning(limit: Int, since: Date? = nil) -> [(id: Int64, subject: String, text: String)] {
         lock.lock(); defer { lock.unlock() }
         let body = hasWordSearch ? "COALESCE((SELECT substr(w.body, 1, 900) FROM mail_words w WHERE w.rowid = m.id), m.snippet)" : "m.snippet"
         return queryRows("""
         SELECT m.id, m.subject, \(body) FROM messages m
-        WHERE m.has_body = 1 AND m.role NOT IN ('trash', 'junk', 'drafts') AND m.id NOT IN (SELECT id FROM mail_meaning)
+        WHERE m.has_body = 1 AND m.meant = 0 AND m.role NOT IN ('trash', 'junk', 'drafts') AND m.date > ?
         ORDER BY m.date DESC LIMIT ?
-        """, [limit]).map { (int($0[0]), text($0[1]), text($0[2])) }
+        """, [since?.timeIntervalSince1970 ?? -Double.greatestFiniteMagnitude, limit]).map { (int($0[0]), text($0[1]), text($0[2])) }
     }
 
     public func saveMeaning(_ vectors: [(id: Int64, vector: Data)]) {
         guard !vectors.isEmpty else { return }
         lock.lock(); defer { lock.unlock() }
         exec("BEGIN")
-        for item in vectors { run("INSERT OR REPLACE INTO mail_meaning (id, vec) VALUES (?, ?)", [item.id, item.vector]) }
+        for item in vectors {
+            run("INSERT OR REPLACE INTO mail_meaning (id, vec) VALUES (?, ?)", [item.id, item.vector])
+            run("UPDATE messages SET meant = 1 WHERE id = ?", [item.id])
+        }
         exec("COMMIT")
     }
 
     /// How far the reading for questions has come: mails with a meaning, and mails that can have one.
     public func meaningProgress() -> (done: Int, all: Int) {
         lock.lock(); defer { lock.unlock() }
-        let done = queryRows("SELECT COUNT(*) FROM mail_meaning", []).first.map { Int(int($0[0])) } ?? 0
         let all = queryRows("SELECT COUNT(*) FROM messages WHERE has_body = 1 AND role NOT IN ('trash', 'junk', 'drafts')", []).first.map { Int(int($0[0])) } ?? 0
-        return (min(done, all), all)
+        let left = queryRows("SELECT COUNT(*) FROM messages WHERE has_body = 1 AND meant = 0 AND role NOT IN ('trash', 'junk', 'drafts')", []).first.map { Int(int($0[0])) } ?? 0
+        return (max(0, all - left), all)
     }
 
     /// The addresses a name in a question stands for: senders with it in their name or address, and people whose
@@ -1440,11 +1644,13 @@ public final class MailStore: @unchecked Sendable {
         run("DELETE FROM group_judged WHERE grp = ?", [group])
     }
 
-    /// Inbox mail of the last while that the model was not asked about yet for this group, newest first.
+    /// Inbox mail that the model was not asked about yet for this group, newest first. Only mail whose text is
+    /// here: mail that still waits for its text must not hold up the mail behind it.
     public func unjudged(group: String, since: Date, limit: Int) -> [MailRow] {
         lock.lock(); defer { lock.unlock() }
         return rows("""
-        WHERE role = 'inbox' AND mine = 0 AND date > ? AND id NOT IN (SELECT message FROM group_judged WHERE grp = ?)
+        WHERE role = 'inbox' AND mine = 0 AND date > ? AND (has_body = 1 OR snippet != '')
+        AND id NOT IN (SELECT message FROM group_judged WHERE grp = ?)
         AND id NOT IN (SELECT message FROM group_mail WHERE grp = ?) ORDER BY date DESC LIMIT ?
         """, [since.timeIntervalSince1970, group, group, limit])
     }
@@ -1469,8 +1675,8 @@ public final class MailStore: @unchecked Sendable {
     /// Changes whenever inbox mail comes in or gets its text, so groups know there is something to look at.
     public func groupStamp() -> String {
         lock.lock(); defer { lock.unlock() }
-        guard let r = queryRows("SELECT COALESCE(MAX(id), 0), COUNT(*), COALESCE(SUM(has_body), 0) FROM messages WHERE role = 'inbox'", []).first else { return "" }
-        return "\(int(r[0]))-\(int(r[1]))-\(int(r[2]))"
+        // Anything written since the last look changes it. Counting the inbox would mean reading all of it.
+        return "\(sqlite3_total_changes(db))"
     }
 
     /// Every mail a list holds (not one row for each conversation).
@@ -1938,6 +2144,19 @@ public final class MailStore: @unchecked Sendable {
     public func jmapPlaces(account: String, uid: UInt32) -> [String] {
         lock.lock(); defer { lock.unlock() }
         return queryRows("SELECT mailbox FROM messages WHERE account = ? AND uid = ?", [account, Int64(uid)]).map { text($0[0]) }
+    }
+
+    /// Which of these mails (by the server's names for them) are here, in one folder.
+    public func jmapKnown(account: String, mailbox: String, among emails: [String]) -> Set<String> {
+        lock.lock(); defer { lock.unlock() }
+        var out = Set<String>()
+        for email in emails where !queryRows("""
+            SELECT 1 FROM jmap_mail j JOIN messages m ON m.account = j.account AND m.uid = j.uid AND m.mailbox = ?
+            WHERE j.account = ? AND j.email = ? LIMIT 1
+            """, [mailbox, account, email]).isEmpty {
+            out.insert(email)
+        }
+        return out
     }
 
     /// The mail of one folder that is here: the server's name for each, to its number.

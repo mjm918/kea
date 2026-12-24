@@ -364,6 +364,72 @@ final class JMAPTests: XCTestCase {
         await session.stop()
     }
 
+    func testOldMailComesInTheListsFirstThenTheText() async throws {
+        let server = FakeJMAP()
+        // More mail than the first visit takes, all of it from long ago.
+        let count = MailSession.firstWindowLeast + 40
+        for index in 0..<count {
+            server.deliver(letter("Old \(index)"), at: Date().addingTimeInterval(-Double(200 + count - index) * 86400))
+        }
+        server.deliver(letter("Sent long ago", from: "Ana Reyes <ana@example.org>"), to: "b2", at: Date().addingTimeInterval(-900 * 86400), keywords: ["$seen"])
+        let store = mailStore(), heard = JMAPLiveTests.Heard()
+        let session = try session(server, store, heard: heard)
+        let id = session.account.id
+        // Before the first visit there is nothing to walk back from.
+        var step = await session.walkOld(count: 25, take: true, texts: true)
+        XCTAssertEqual(step, MailOldStep(more: true, failed: true))
+        await session.sync()
+        XCTAssertEqual(rows(store, id, "b1").count, MailSession.firstWindowLeast)
+        XCTAssertNil(rows(store, id, "b1").first { $0.subject == "Old 0" })
+        let withText = rows(store, id, "b1").filter(\.hasBody).count
+        XCTAssertLessThan(withText, MailSession.firstWindowLeast, "the first visit takes the text of the newest mail only")
+
+        // Not wanted: nothing is asked.
+        let asked = server.web.asked.count
+        step = await session.walkOld(count: 25, take: false, texts: true)
+        XCTAssertEqual(step, MailOldStep())
+        XCTAssertEqual(server.web.asked.count, asked)
+
+        // The lists, without the text (the day's share of the line is used up).
+        var listed = 0, steps = 0
+        repeat {
+            step = await session.walkOld(count: 25, take: true, texts: false)
+            XCTAssertFalse(step.failed)
+            XCTAssertEqual(step.texts, 0)
+            listed += step.listed
+            steps += 1
+        } while step.more && steps < 20
+        XCTAssertEqual(listed, 40)
+        XCTAssertEqual(steps, 3, "two steps of 25 and 15, and one that finds nothing more")
+        XCTAssertEqual(rows(store, id, "b1").count, count)
+        XCTAssertEqual(Set(rows(store, id, "b1").map(\.subject)).count, count, "no mail twice")
+        XCTAssertEqual(rows(store, id, "b1").filter(\.hasBody).count, withText)
+
+        // Then the text, the newest first.
+        step = await session.walkOld(count: 25, take: true, texts: true)
+        XCTAssertEqual(step.texts, 25)
+        XCTAssertGreaterThan(step.bytes, 0)
+        XCTAssertTrue(step.more)
+        let stillBare = rows(store, id, "b1").filter { !$0.hasBody }.map(\.date)
+        let newestBare = try XCTUnwrap(stillBare.max())
+        XCTAssertTrue(rows(store, id, "b1").filter(\.hasBody).allSatisfy { $0.date > newestBare }, "no mail got its text before a newer one")
+        steps = 0
+        repeat {
+            step = await session.walkOld(count: 25, take: true, texts: true)
+            steps += 1
+        } while step.more && steps < 40
+        XCTAssertEqual(rows(store, id, "b1").filter { !$0.hasBody }.count, 0)
+        XCTAssertEqual(store.held(smallerThan: MailSession.biggestUnasked).noText, 0)
+        XCTAssertEqual(store.held(smallerThan: MailSession.biggestUnasked).mails, count + 1)
+        XCTAssertEqual(heard.newMail, [], "old mail is not news")
+        XCTAssertNotNil(store.threads(.search("Old 0"), limit: 5).first { $0.latest.subject == "Old 0" }, "the oldest mail is found by its words")
+
+        // All done: nothing more is asked for, and a mail the server lost does not stall the rest.
+        step = await session.walkOld(count: 25, take: true, texts: true)
+        XCTAssertEqual(step, MailOldStep())
+        await session.stop()
+    }
+
     func testWhatIsDoneHereIsToldToTheServer() async throws {
         let server = FakeJMAP()
         let one = server.deliver(letter("Keep me"))

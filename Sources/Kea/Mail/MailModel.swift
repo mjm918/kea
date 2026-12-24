@@ -52,6 +52,9 @@ struct MailPrefs: Codable, Equatable {
     var morningBrief = true
     /// The day the last morning card was made for, so there is one a day.
     var briefDay = ""
+    /// The mail from before an account was added is brought in too, in the background. Without it Kea holds
+    /// the last two months of a folder, and what came since.
+    var keepsOldMail = true
 
     init() {}
 
@@ -77,6 +80,7 @@ struct MailPrefs: Codable, Equatable {
         smartOnMac = try c.decodeIfPresent(Bool.self, forKey: .smartOnMac) ?? true
         agents = try c.decodeIfPresent(String.self, forKey: .agents) ?? "ask"
         waitingDays = try c.decodeIfPresent(Int.self, forKey: .waitingDays) ?? 3
+        keepsOldMail = try c.decodeIfPresent(Bool.self, forKey: .keepsOldMail) ?? true
         googleClientID = try c.decodeIfPresent(String.self, forKey: .googleClientID) ?? ""
         microsoftClientID = try c.decodeIfPresent(String.self, forKey: .microsoftClientID) ?? ""
         fastmailClientID = try c.decodeIfPresent(String.self, forKey: .fastmailClientID) ?? ""
@@ -276,6 +280,11 @@ final class MailModel {
     var editing: String?
     /// How many conversations the list on screen holds before the filter narrows it.
     private(set) var unfiltered = 0
+    /// Sent also holds the mails a mail service sent for you when you pressed its Unsubscribe button. They are
+    /// left out of the list, and the list says so, until you ask to see them.
+    var showsUnsubscribes = false { didSet { if showsUnsubscribes != oldValue { reload() } } }
+    /// How many such mails Sent holds.
+    private(set) var unsubscribes = 0
     /// The message being written, in the reader's place.
     var composer: MailComposer?
     private(set) var outbox: [MailOutgoing] = []
@@ -319,7 +328,7 @@ final class MailModel {
     @ObservationIgnored private var loading: Set<Int64> = []
 
     private var app: AppModel { AppModel.shared }
-    private var folder: URL { app.supportDir.appendingPathComponent("Mail", isDirectory: true) }
+    var folder: URL { app.supportDir.appendingPathComponent("Mail", isDirectory: true) }
     private var file: URL { folder.appendingPathComponent("accounts.json") }
 
     private struct Saved: Codable {
@@ -577,11 +586,16 @@ final class MailModel {
             newMail(ids, account: account)
         case .status(let account, let status):
             switch status {
-            case .idle: health[account] = .fine; checked[account] = Date()
+            case .idle:
+                health[account] = .fine; checked[account] = Date()
+                // A visit is over: the slow walk through old mail may go on, if anything of it is left.
+                oldSoon()
             case .working: health[account] = .working
             case .offline(let why): health[account] = .offline(why)
             case .signInNeeded(let why): health[account] = .signIn(why)
             }
+        case .old:
+            oldCame()
         case .body(let id):
             MailIndexing.shared.kick()
             bodies[id] = nil
@@ -620,6 +634,16 @@ final class MailModel {
     @ObservationIgnored var sortReading: Set<Int64> = []
     /// Mail you sorted by hand, kept between readings: what a model learns your taste from.
     @ObservationIgnored var sortExamples: [MailRow]?
+    /// Old mail is being brought in, a step at a time.
+    @ObservationIgnored var oldFetching: Task<Void, Never>?
+    /// One look at the lists, a while after old mail came in.
+    @ObservationIgnored var oldReload: Task<Void, Never>?
+    /// One more try, a while after a server could not be asked.
+    @ObservationIgnored var oldRetry: Task<Void, Never>?
+    /// What the fetch of old mail is doing, for the line in Settings.
+    var oldState = MailOldState.done
+    /// How much mail is here and how far back it goes, as of a moment ago.
+    var oldHeld = MailOldHeld()
     /// How much mail still waits for a model, while one reads.
     var sortLeft = 0
     /// Goes up when a model said something about a mail, so the line that shows it is read again.
@@ -647,6 +671,12 @@ final class MailModel {
         if place != .search, found != nil { found = nil; findPlan = nil; closeIDs = [] }
         if let query = query(for: place) {
             var rows = place == .search ? searchRows() : store.threads(query, limit: 400)
+            unsubscribes = 0
+            if place == .role("sent") {
+                let asks: (MailThreadRow) -> Bool = { $0.count == 1 && MailUnsubscribe.isRequest($0.latest) }
+                unsubscribes = rows.filter(asks).count
+                if !showsUnsubscribes { rows.removeAll(where: asks) }
+            }
             unfiltered = rows.count
             switch filter {
             case .all: break
@@ -658,6 +688,7 @@ final class MailModel {
         } else {
             threads = []
             unfiltered = 0
+            unsubscribes = 0
         }
         if !selection.isEmpty { selection.formIntersection(Set(threads.map(\.id))) }
         if found != nil { found?.count = threads.count }
@@ -667,8 +698,10 @@ final class MailModel {
             needsReply = []
         }
         var next: [MailPlace: Int] = [:]
-        next[.inbox(nil)] = store.count(.inbox(account: nil), unreadOnly: true)
-        for account in accounts { next[.inbox(account.id)] = store.count(.inbox(account: account.id), unreadOnly: true) }
+        // One look at the unread mail gives the number for every inbox.
+        let unreadIn = store.unreadInboxes()
+        next[.inbox(nil)] = unreadIn.values.reduce(0, +)
+        for account in accounts { next[.inbox(account.id)] = unreadIn[account.id] ?? 0 }
         next[.needsReply] = store.count(.needsReply)
         next[.waiting] = store.count(.waiting(olderThan: Double(prefs.waitingDays) * 86400))
         next[.snoozed] = store.count(.snoozed)

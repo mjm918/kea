@@ -39,6 +39,8 @@ public actor POPSession: MailServing {
     static let refusedWait: TimeInterval = 15 * 60
     /// How many mails the first visit takes: the newest ones. Older mail comes when it is asked for.
     static let firstWindow = 500
+    /// How many steps' worth of old mail one visit takes.
+    static let oldVisit = 20
 
     public init(account: MailAccount, store: MailStore, own: [String], secret: @escaping MailSession.SecretMaker,
                 link: @escaping MailSession.LinkMaker, changed: @escaping @Sendable (MailChange) -> Void) {
@@ -282,11 +284,26 @@ public actor POPSession: MailServing {
         }
     }
 
-    /// Takes more of the mail the server holds from before the first visit's window.
-    public func older(mailbox path: String, count: Int) async {
-        guard path == "INBOX", store.popWaitingCount(account: account.id) > 0 else { return }
-        wantsOlder = max(wantsOlder, count)
+    /// A POP server has one list and no flags: there is nothing to check, only mail to take from before the
+    /// first visit's window. A mail comes whole, its text with it.
+    public func walkOld(count: Int, take: Bool, texts: Bool) async -> MailOldStep {
+        guard take, texts, !stopped, count > 0 else { return MailOldStep() }
+        guard syncedOnce else { return MailOldStep(more: true, failed: true) }
+        let id = account.id
+        // Every visit reads the server's whole list first, so one visit takes a good many mails.
+        let most = count * Self.oldVisit
+        let waiting = store.popWaiting(account: id, limit: most)
+        guard !waiting.isEmpty else { return MailOldStep() }
+        let before = store.popWaitingCount(account: id)
+        let newest = store.newestID()
+        wantsOlder = max(wantsOlder, most)
         await sync()
+        let after = store.popWaitingCount(account: id)
+        let got = max(0, before - after)
+        let bytes = waiting.prefix(got).reduce(0) { $0 + $1.size }
+        // Nothing came: the server is away, or another visit was under way. Worth another try later.
+        return MailOldStep(listed: got, texts: got, bytes: bytes, more: after > 0, failed: got == 0,
+                           inbox: store.inboxMail(after: newest, limit: most + 200).filter { $0.account == id }.map(\.id))
     }
 
     /// Makes sure a mail's body is on this Mac. Only a mail that was too big to take unasked has none.

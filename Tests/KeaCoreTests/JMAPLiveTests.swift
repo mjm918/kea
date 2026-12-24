@@ -315,7 +315,8 @@ final class JMAPLiveTests: XCTestCase {
         XCTAssertNotNil(first.first { $0.subject == "Old 329" }, "the newest are here")
         XCTAssertNil(first.first { $0.subject == "Old 0" })
 
-        await session.older(mailbox: inbox, count: 200)
+        var steps = 0
+        while await session.walkOld(count: 200, take: true, texts: false).more, steps < 20 { steps += 1 }
         let all = store.uids(account: id, mailbox: inbox).compactMap { store.message(account: id, mailbox: inbox, uid: $0) }
         XCTAssertEqual(all.count, 330)
         XCTAssertEqual(Set(all.map(\.subject)).count, 330, "no mail twice")

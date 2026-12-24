@@ -19,6 +19,14 @@ public struct MailUnsubscribe: Equatable, Sendable {
     /// True when the headers gave at least one way out.
     public var found: Bool { !links.isEmpty || mailto != nil }
 
+    /// True for a mail that only asks a mailing list to stop: the kind a mail service sends for you when you
+    /// press its Unsubscribe button. It went to one address, answers no mail, and its whole subject is the one
+    /// word such a link asks for.
+    public static func isRequest(_ mail: MailRow) -> Bool {
+        guard mail.to.count + mail.cc.count == 1, mail.inReplyTo.isEmpty, mail.references.isEmpty else { return false }
+        return mail.subject.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == "unsubscribe"
+    }
+
     /// Reads List-Unsubscribe and List-Unsubscribe-Post.
     ///
     /// RFC 8058 also wants these headers covered by a good DKIM signature. This cannot be seen from here,
