@@ -2014,8 +2014,10 @@ enum DebugTools {
         case "account_open": DebugState.mailAccountOpen = part(1).isEmpty ? nil : part(1)  // "account_open|work": Settings › Mail shows that account's details when it opens
         case "open_to":  // which accounts' mail the Assistant, and an agent from outside, would be handed now
             if let client = AIHub.shared.assistantClient() { app.assistant.take(client) }
-            note = "assistant(onThisMac=\(app.assistant.modelOnThisMac))=\(MailPlugin.open(to: .assistant).map(\.name)) agent=\(MailPlugin.open(to: .agent("x")).map(\.name)) "
-                + "switches=\(mail.accounts.map { "\($0.name):\($0.claude ? "on" : "off")" })\n"
+            note = "assistant(onThisMac=\(app.assistant.modelOnThisMac))=\(MailPlugin.open(to: .assistant).map(\.name)) agent=\(MailPlugin.open(to: .agent("x", id: "test")).map(\.name)) "
+                + "switches=\(mail.accounts.map { "\($0.name):\($0.claude ? "on" : "off")" }) "
+                + "inChat=\(MailAssist.inHistory.compactMap { mail.account($0)?.name }.sorted()) chatKeptHere=\(app.assistant.mailKeptHere())\n"
+        case "press_as": app.assistant.sendPress(part(1), hidden: "test")  // "press_as|Yes": a part in the chat was pressed, which starts a turn
         case "tool_as":  // "tool_as|mail_search|{json}": the Assistant calls a tool, with the model Settings name now. Its answer: "tool_answer"
             DebugState.toolAnswer = "(waiting)"
             if let client = AIHub.shared.assistantClient() { app.assistant.take(client) }

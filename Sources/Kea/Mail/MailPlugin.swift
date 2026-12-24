@@ -55,6 +55,8 @@ final class MailPlugin: NativePlugin {
     // MARK: What agents may do
 
     /// Mail is private in a way a web page is not. An agent gets at it only when you say so, each time it starts.
+    /// Kept by `ToolCaller.identity`: the Assistant, one connection or one plugin. Never by a name, which any
+    /// program can give. A connection's id is never used again, so its yes ends with it.
     @MainActor private static var allowed: [String: Date] = [:]
 
     static let outsideSwitch = "“Let AI outside this Mac read mail from this account”"
@@ -76,6 +78,15 @@ final class MailPlugin: NativePlugin {
         return false
     }
 
+    /// Mail handed to the Assistant sits in its talk from then on, and the talk goes along with every later question.
+    /// It is noted with the talk, so a later turn on a model outside this Mac is held back while an account of that
+    /// mail keeps it here. Agents and plugins have no talk in Kea: they only ever get mail that may go out.
+    @MainActor private static func handed(_ accounts: Set<String>, to caller: ToolCaller) {
+        guard case .assistant = caller, !accounts.isEmpty else { return }
+        MailAssist.joinedHistory(accounts)
+        MailAssist.markComing(accounts, in: AppModel.shared.assistant.run)
+    }
+
     /// Why a mail is not handed over.
     private static let keptHere = "That mail is in an account whose mail the user keeps on this Mac. Do not try other ways to read it. They can change it in Settings › Mail, with \(outsideSwitch)."
 
@@ -89,10 +100,13 @@ final class MailPlugin: NativePlugin {
             if case .assistant = caller { why += ", or pick a model on this Mac for the Assistant in Settings › AI" }
             return .error(why + ".")
         }
-        // A yes given while the mail stayed on this Mac is no yes to sending it out.
+        // A yes is kept for who Kea knows is asking, not for the name they give. And a yes given while the mail stayed
+        // on this Mac is no yes to sending it out.
         let who = caller.displayName
-        let key = who + (staysHere(caller) ? "|here" : "|outside")
-        if let since = allowed[key], Date().timeIntervalSince(since) < 15 * 60 { return nil }
+        let key = caller.identity + (staysHere(caller) ? "|here" : "|outside")
+        let now = Date()
+        allowed = allowed.filter { now.timeIntervalSince($0.value) < 15 * 60 }
+        if allowed[key] != nil { return nil }
         var reason = "It can read your mail and write drafts for the next 15 minutes. It cannot send, delete or move mail."
         if open.count < mail.accounts.count {
             let names = open.map(\.name).joined(separator: ", ")
@@ -126,6 +140,7 @@ final class MailPlugin: NativePlugin {
         let rows = query.isEmpty ? mail.store.newest(limit: 15, accounts: open) : mail.store.threads(.search(query), limit: 15, accounts: open).map(\.latest)
         let kept = open.count < mail.accounts.count ? "\n\nMail of \(mail.accounts.count - open.count) other account(s) stays on this Mac and was not searched." : ""
         guard !rows.isEmpty else { return ToolOutput("No mail matches." + kept) }
+        handed(Set(rows.map(\.account)), to: caller)
         return ToolOutput(dataNote + rows.map(line).joined(separator: "\n") + kept)
     }
 
@@ -149,6 +164,9 @@ final class MailPlugin: NativePlugin {
             out += "\n--- id \(one.id), \(MailFormat.when(one.date)), \(one.mine ? "from me" : "from \(one.from.shown) <\(one.from.address)>"), to \(one.to.map(\.address).joined(separator: ", "))\n"
             out += String(text.prefix(6000)) + (files.isEmpty ? "" : "\nFiles: " + files.joined(separator: ", ")) + "\n"
         }
+        // Fetching took a moment: the account's switch is looked at once more before the text is handed over.
+        guard open(to: caller).contains(where: { $0.id == row.account }) else { return .error(keptHere) }
+        handed([row.account], to: caller)
         return ToolOutput(out)
     }
 
@@ -173,6 +191,7 @@ final class MailPlugin: NativePlugin {
             guard open(to: caller).contains(where: { $0.id == row.account }) else { return .error(keptHere) }
             guard let made = MailActions.replyComposer(all: false, to: row, text: body) else { return .error("There is no mail with that id.") }
             composer = made
+            handed([row.account], to: caller)
         } else {
             let people = MailDraftCodec.people(in: input["to"]?.stringValue ?? "").filter { $0.address.contains("@") }
             let from = mail.accounts.first { $0.deskID == AppModel.shared.browser.desk.id }?.id ?? mail.accounts[0].id

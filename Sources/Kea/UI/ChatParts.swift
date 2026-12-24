@@ -87,11 +87,16 @@ extension AssistantModel {
         }
     }
 
-    private func sendPress(_ title: String, hidden: String) {
+    func sendPress(_ title: String, hidden: String) {
         let app = AppModel.shared
         guard !run.state.isActive, let client = AIHub.shared.assistantClient() else { return }
-        take(client)
+        // The talk goes along with the press. Mail text in it stays where its account keeps it.
+        guard take(client) else {
+            run.sendLocal(title) { _, update in update(Self.chatKeptHere) }
+            return
+        }
         run.send(title, hidden: hidden)
+        MailAssist.markComing(MailAssist.inHistory, in: run)
         watchRun()
     }
 }

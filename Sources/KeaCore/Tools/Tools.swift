@@ -4,13 +4,29 @@ import Foundation
 public enum ToolCaller: Equatable, Sendable {
     /// The built-in Assistant.
     case assistant
-    /// An outside agent connected over MCP, by the name it gave.
-    case agent(String)
+    /// An agent connected from outside over MCP, or a plugin. The name is its own word for itself, shown to the
+    /// user. `id` is Kea's word for it, which it has no say in: one connection, or one plugin.
+    case agent(String, id: String)
+
+    /// An agent on one connection. A new connection is a new caller, whatever name it gives.
+    public static func connection(_ name: String, _ id: UUID) -> ToolCaller { .agent(name, id: "connection:" + id.uuidString) }
+
+    /// A plugin that calls a tool.
+    public static func plugin(_ name: String, id: String) -> ToolCaller { .agent("The plugin \(name)", id: "plugin:" + id) }
 
     public var displayName: String {
         switch self {
         case .assistant: return "The Assistant"
-        case .agent(let name): return name
+        case .agent(let name, _): return name
+        }
+    }
+
+    /// Who this is, in a way the caller cannot choose. A yes from the user is kept under this and never under the
+    /// name: any program can give any name.
+    public var identity: String {
+        switch self {
+        case .assistant: return "assistant"
+        case .agent(_, let id): return id
         }
     }
 }

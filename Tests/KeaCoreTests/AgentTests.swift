@@ -288,6 +288,59 @@ func toolReply(_ calls: [(id: String, name: String, json: [String])], stop: Stri
         await waitUntil { server.clients.isEmpty }
         #expect(server.clients.isEmpty)
     }
+
+    /// A yes from the user is kept by who Kea knows is asking. Two programs that give the same name are two callers.
+    @Test func twoConnectionsWithOneNameAreTwoCallers() async throws {
+        let seen = LineBox()
+        let server = MCPServer()
+        server.tools = {
+            [ToolSpec(name: "who", description: "Says who calls", inputSchema: ToolSpec.schema([:])) { _, caller in
+                seen.add(caller.displayName + "|" + caller.identity)
+                return ToolOutput("ok")
+            }]
+        }
+        let path = NSTemporaryDirectory() + "kea-\(UUID().uuidString.prefix(8)).sock"
+        try server.start(socketPath: path)
+        defer { server.stop() }
+        var clients: [SocketConnection] = []
+        for _ in 0..<2 {
+            let client = try SocketConnection.connect(path: path)
+            Thread.detachNewThread { client.readLines { _ in } }
+            client.send(#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","clientInfo":{"name":"Claude Code"}}}"#)
+            client.send(#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"who","arguments":{}}}"#)
+            client.send(#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"who","arguments":{}}}"#)
+            clients.append(client)
+        }
+        await waitUntil { seen.lines.count == 4 }
+        clients.forEach { $0.close() }
+        let ids = seen.lines.map { $0.split(separator: "|").map(String.init) }
+        #expect(ids.allSatisfy { $0.count == 2 && $0[0] == "Claude Code" && $0[1].hasPrefix("connection:") })
+        #expect(Set(ids.map { $0.last ?? "" }).count == 2, "one id for each connection, the same for both of its calls")
+    }
+
+    @Test func namesOfKeasOwnPartsAreNotTakenAtTheirWord() {
+        #expect(MCPServer.cleanName("Claude Code") == "Claude Code")
+        #expect(MCPServer.cleanName("Assistant Pro") == "Assistant Pro")
+        #expect(MCPServer.cleanName("The Assistant") == "An agent named “The Assistant”")
+        #expect(MCPServer.cleanName("  the   ASSISTANT\n") == "An agent named “the   ASSISTANT”")
+        #expect(MCPServer.cleanName("Ｔｈｅ Ａｓｓｉｓｔａｎｔ") == "An agent named “Ｔｈｅ Ａｓｓｉｓｔａｎｔ”")
+        #expect(MCPServer.cleanName("The plugin Mail Helper") == "An agent named “The plugin Mail Helper”")
+        #expect(MCPServer.cleanName("Kea") == "An agent named “Kea”")
+    }
+
+    @Test func aCallerCannotChooseWhoItIs() {
+        #expect(ToolCaller.assistant.identity == "assistant")
+        let first = ToolCaller.connection("The Assistant", UUID()), second = ToolCaller.connection("The Assistant", UUID())
+        #expect(first.identity != second.identity)
+        #expect(first.identity != ToolCaller.assistant.identity)
+        #expect(first.displayName == second.displayName)
+        let notes = ToolCaller.plugin("Notes", id: "user.notes"), other = ToolCaller.plugin("Notes", id: "user.other-notes")
+        #expect(notes.displayName == "The plugin Notes")
+        #expect(notes.identity == "plugin:user.notes")
+        #expect(notes.identity != other.identity)
+        // An agent that names itself like a plugin is still a connection.
+        #expect(ToolCaller.connection("The plugin Notes", UUID()).identity.hasPrefix("connection:"))
+    }
 }
 
 final class LineBox: @unchecked Sendable {

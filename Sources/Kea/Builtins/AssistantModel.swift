@@ -32,10 +32,30 @@ final class AssistantModel {
 
     private var app: AppModel { AppModel.shared }
 
-    /// Hands the next turn its model.
-    func take(_ client: any ChatModel) {
+    /// True when the model picked now is outside this Mac and this talk, or the quote that goes with the question,
+    /// holds mail text of an account that keeps its mail here. The talk's history goes along with every question, so
+    /// mail a model on this Mac read earlier would go out with it.
+    func mailKeptHere(_ quoted: Set<String> = []) -> Bool {
+        let mailText = quoted.union(MailAssist.inHistory)
+        let outside = !(AIHub.shared.assistantProvider?.onThisMac ?? false)
+        return !mailText.isEmpty && outside && !MailSmart.outsideAllowed(mailText)
+    }
+
+    /// Said in place of an answer when the talk may not go to the chosen model.
+    static let chatKeptHere = "This chat holds text from mail that stays on this Mac, so it cannot go to a model outside this Mac. Start a new chat, or pick a model on this Mac in Settings › AI. To let that mail go out, turn on \(MailPlugin.outsideSwitch) for its account in Settings › Mail."
+
+    /// Hands the next turn its model. Every turn on the chosen model starts here, and here it is refused when the
+    /// talk holds mail text that model may not read. False: nothing was handed over, and the turn must not start.
+    @discardableResult
+    func take(_ client: any ChatModel, quoted: Set<String> = []) -> Bool {
+        guard !mailKeptHere(quoted) else {
+            modelOnThisMac = false
+            return false
+        }
         run.client = client
         modelOnThisMac = AIHub.shared.assistantProvider?.onThisMac ?? false
+        MailAssist.joinedHistory(quoted)
+        return true
     }
 
     init() {
@@ -85,12 +105,10 @@ final class AssistantModel {
         // Mac only when every account it came from allows that. So does mail text that is already in this talk's
         // history, which goes along with every question.
         let quotedMail = MailAssist.accounts(of: quote)
-        let mailText = quotedMail.union(MailAssist.inHistory)
-        let outside = !(AIHub.shared.assistantProvider?.onThisMac ?? false)
-        let staysHere = !mailText.isEmpty && outside && !MailSmart.outsideAllowed(mailText)
+        let staysHere = mailKeptHere(quotedMail)
         if staysHere, !app.onDevice.ready {
             self.note = nil
-            run.sendLocal(message, quote: quote, taking: begun) { _, update in update(MailSmart.whyNot) }
+            run.sendLocal(message, quote: quote, taking: begun) { _, update in update(Self.chatKeptHere) }
             return
         }
         // Apple's model answers quick questions about the open page. A question about quoted words is not one of
@@ -130,10 +148,13 @@ final class AssistantModel {
             }
             return
         }
-        take(client)
+        guard take(client, quoted: quotedMail) else {
+            self.note = nil
+            run.sendLocal(message, quote: quote, taking: begun) { _, update in update(Self.chatKeptHere) }
+            return
+        }
         attachments = []
         self.note = nil
-        MailAssist.joinedHistory(quotedMail)
         run.send(message, images: images, hidden: hidden, quote: quote, taking: begun)
         // What it answers was made with that mail text in front of it. Highlighted later, it is mail text too.
         MailAssist.markComing(MailAssist.inHistory, in: run)

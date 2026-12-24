@@ -72,7 +72,7 @@ final class AgentGate {
                 return .error("The user has taken over the page. Stop here and wait: do not act until the user hands the page back.")
             }
             self.session = caller.displayName
-            if case .agent(let name) = caller {
+            if case .agent(let name, _) = caller {
                 AppModel.shared.noteAgent(name)
                 self.workDeskID = AppModel.shared.fixedDesk(forAgent: name)?.id
             } else {

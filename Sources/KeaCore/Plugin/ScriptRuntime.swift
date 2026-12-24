@@ -454,7 +454,7 @@ final class ScriptRuntime {
         case "plugins.call":
             try need(.plugins)
             return .string(try await ctx.host.callTool(of: a["id"]?.stringValue ?? "", name: a["tool"]?.stringValue ?? "",
-                                                       input: a["input"] ?? .object([:]), by: ctx.manifest.name))
+                                                       input: a["input"] ?? .object([:]), by: ctx.manifest.name, callerID: ctx.manifest.id))
 
         default:
             throw ScriptError(message: "kea has no \"\(method)\"")

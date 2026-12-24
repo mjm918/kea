@@ -19,7 +19,7 @@ enum BrowserTools {
     /// The desk an agent works in: the one on screen, or for an outside agent, the desk picked for it
     /// in Settings › Agents. It sees and touches only the tabs of that desk.
     private static func workDesk(_ caller: ToolCaller) -> Desk {
-        guard case .agent(let name) = caller else { return browser.desk }
+        guard case .agent(let name, _) = caller else { return browser.desk }
         app.noteAgent(name)
         return app.fixedDesk(forAgent: name) ?? browser.desk
     }
@@ -384,7 +384,7 @@ enum MakerTools {
     private static func origin(_ caller: ToolCaller) -> PluginOrigin {
         switch caller {
         case .assistant: return .assistant
-        case .agent(let name): return .agent(name)
+        case .agent(let name, _): return .agent(name)
         }
     }
 

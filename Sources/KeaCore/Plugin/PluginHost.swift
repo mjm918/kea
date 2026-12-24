@@ -406,8 +406,8 @@ public final class PluginHost {
         command.1.run()
     }
 
-    /// Calls a tool another plugin offers to agents. `by` is the calling plugin's name.
-    public func callTool(of pluginID: String, name: String, input: JSONValue, by: String) async throws -> String {
+    /// Calls a tool another plugin offers to agents. `by` is the calling plugin's name and `callerID` its id.
+    public func callTool(of pluginID: String, name: String, input: JSONValue, by: String, callerID: String) async throws -> String {
         guard reachable(pluginID) != nil else { throw StateError(message: "There is no plugin \"\(pluginID)\" that you added.") }
         let found = registry.all(.agentTool).first { item in
             guard item.pluginID == pluginID, case .tool(let tool) = item.payload else { return false }
@@ -419,7 +419,7 @@ public final class PluginHost {
         guard crossDepth < 4 else { throw StateError(message: "Plugins are calling each other in a circle.") }
         crossDepth += 1
         defer { crossDepth -= 1 }
-        let output = await tool.run(input, .agent("The plugin \(by)"))
+        let output = await tool.run(input, .plugin(by, id: callerID))
         if output.isError { throw StateError(message: output.text) }
         return output.text
     }
