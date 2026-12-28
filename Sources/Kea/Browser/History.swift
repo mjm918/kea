@@ -46,16 +46,17 @@ extension AppModel {
     func remember(_ tab: WebTab) {
         guard historyOn, !tab.desk.isGhost, let history, let url = tab.url, ["http", "https"].contains(url.scheme ?? "") else { return }
         // The page's own name, or none yet. The tab still has the name it had before: "New Tab", or the last page's.
-        history.record(url: url.absoluteString, title: tab.webView.title ?? "", desk: tab.desk.name)
+        history.record(url: url.absoluteString, title: tab.webView.title ?? "", desk: tab.desk.name, profile: tab.desk.profile)
         SpotlightIndex.shared.changed(after: 60)
         let keepText = settings.rememberPageText
+        let profile = tab.desk.profile
         Task { [weak tab] in
             // Late content fills in after the load.
             try? await Task.sleep(for: .milliseconds(1200))
             guard let tab, tab.url == url else { return }
             let page = await tab.webView.run("return [document.title || '', (document.body && document.body.innerText || '').slice(0, 40000)]")
             let title = page[0]?.stringValue ?? ""
-            history.setText(url: url.absoluteString, title: title.isEmpty ? tab.webView.title ?? "" : title, text: keepText ? (page[1]?.stringValue ?? "") : "")
+            history.setText(url: url.absoluteString, title: title.isEmpty ? tab.webView.title ?? "" : title, text: keepText ? (page[1]?.stringValue ?? "") : "", profile: profile)
         }
     }
 }

@@ -611,6 +611,9 @@ final class AppModel: BrowserServices {
             desks.append(Desk(id: UUID().uuidString, name: "Personal", symbol: "house", usesDefaultStore: true))
         }
         trails.keepOnly(Set(desks.flatMap { $0.tabs.map(\.trailKey) }))
+        // Visits from before Kea noted the profile. A name that two profiles have tells nothing.
+        let names = Dictionary(grouping: desks, by: \.name).compactMapValues { same in Set(same.map(\.profile)).count == 1 ? same[0].profile : nil }
+        if let history { Task.detached(priority: .userInitiated) { history.adopt(names) } }
         mainBrowser.panelWidths = (saved.panelWidths ?? [:]).mapValues { CGFloat($0) }
         mainBrowser.attach(deskID: saved.currentDesk, openPanels: saved.desks.isEmpty ? nil : saved.openPanels)
     }

@@ -262,7 +262,16 @@ enum DebugTools {
         case "undo": app.store.undo(value)
         case "plugin_on": app.setPlugin(value, on: true)
         case "plugin_off": app.setPlugin(value, on: false)
-        case "command_bar": app.browser.commandBarText = value; app.browser.commandBarOpen = true
+        case "location": app.browser.openLocation(); app.browser.commandBarText = value
+        case "command_bar": app.browser.commandBarOpen = false; app.browser.openCommandBar(); app.browser.commandBarText = value
+        case "bar_rows":
+            // What the address field offers for some words, and what ⌘K offers: "location:words" or "command:words".
+            let parts = value.split(separator: ":", maxSplits: 1).map(String.init)
+            let finder = BarFinder()
+            finder.type(parts.last ?? "", in: app.browser)
+            try? await Task.sleep(for: .milliseconds(400))
+            return ToolOutput(BarRow.places(parts.last ?? "", found: finder, in: app.browser, tabs: 4, allTabs: parts.first == "command")
+                .filter { $0.group != "Search Suggestions" }.map { "\($0.group): \($0.title) · \($0.meta ?? "")" }.joined(separator: "\n"))
         case "field":
             // Types into the box that has the focus, as keys do: "type:words" one letter at a time, "key:down|up|return|esc|delete".
             guard let window = app.browser.window else { return .error("No window") }

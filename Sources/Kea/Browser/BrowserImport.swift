@@ -110,11 +110,11 @@ enum BrowserImport {
 
             if choice.history, let history = app.history {
                 let file = dir?.appendingPathComponent("History") ?? safariHistory
-                let deskName = desk.name
+                let deskName = desk.name, deskProfile = desk.profile
                 let isSafari = source.isSafari
                 result.pages += await Task.detached {
                     let visits = isSafari ? SafariReader.history(at: file) : ChromiumReader.history(at: file)
-                    return history.importVisits(visits, desk: deskName)
+                    return history.importVisits(visits, desk: deskName, profile: deskProfile)
                 }.value
             }
             if choice.bookmarks {
@@ -266,7 +266,7 @@ enum BrowserImport {
                 result.bookmarks += addBookmarks(BookmarksHTML.parse(text), to: desk, prefix: "Imported")
             case "json":
                 guard let data = try? Data(contentsOf: file), let history = app.history else { continue }
-                result.pages += history.importVisits(SafariReader.exportedHistory(data), desk: desk.name)
+                result.pages += history.importVisits(SafariReader.exportedHistory(data), desk: desk.name, profile: desk.profile)
             default: continue
             }
         }

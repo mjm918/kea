@@ -101,6 +101,98 @@ import Testing
         #expect(found.first { $0.url.hasSuffix("two") }?.title == "")
     }
 
+    // MARK: Profiles
+
+    /// The same mailbox address in two profiles, each with its own title and words.
+    @Test func offersOnlyWhatWasSeenInTheProfile() throws {
+        let h = try store()
+        let now = Date(), inbox = "https://mail.example/inbox"
+        h.record(url: inbox, title: "Zebra Mail - work", desk: "Work", profile: "w", time: now.addingTimeInterval(-60))
+        h.setText(url: inbox, title: "Zebra Mail - work", text: "Quarterly giraffe numbers", profile: "w")
+        h.record(url: inbox, title: "Zebra Mail - home", desk: "Home", profile: "h", time: now)
+        h.setText(url: inbox, title: "Zebra Mail - home", text: "Holiday penguin pictures", profile: "h")
+        h.record(url: "https://zebra.example/", title: "Zebra site", desk: "Work", profile: "w", time: now.addingTimeInterval(-120))
+
+        #expect(h.offers(for: "zebra", in: "h").map(\.title) == ["Zebra Mail - home"])
+        #expect(Set(h.offers(for: "zebra", in: "w").map(\.title)) == ["Zebra Mail - work", "Zebra site"])
+        #expect(h.offers(for: "zebra", in: "other").isEmpty)
+        #expect(h.completions(for: "zeb", in: "h").isEmpty)
+        #expect(h.completions(for: "zeb", in: "w").first?.address == "zebra.example")
+        // Words on the page: neither profile sees the other's.
+        if h.hasWordSearch {
+            #expect(h.offers(for: "giraffe", in: "h").isEmpty)
+            #expect(h.offers(for: "giraffe", in: "w").first?.snippet.contains("giraffe") == true)
+            #expect(h.offers(for: "penguin", in: "w").isEmpty)
+            #expect(h.offers(for: "penguin", in: "h").count == 1)
+            // Without a profile all of it is found, as in the History sheet.
+            #expect(h.search("giraffe").count == 1 && h.search("penguin").count == 1)
+        }
+    }
+
+    @Test func oldVisitsGetTheProfileOfTheirDesk() throws {
+        let h = try store()
+        h.record(url: "https://zebra.example/work", title: "Zebra work", desk: "Work", time: Date().addingTimeInterval(-60))
+        h.setText(url: "https://zebra.example/work", title: "Zebra work", text: "giraffe numbers")
+        h.record(url: "https://zebra.example/gone", title: "Zebra gone", desk: "Deleted desk", time: Date())
+        #expect(h.offers(for: "zebra", in: "w").isEmpty)
+        h.adopt(["Work": "w", "Home": "h"])
+        #expect(h.offers(for: "zebra", in: "w").map(\.title) == ["Zebra work"])
+        #expect(h.offers(for: "zebra", in: "h").isEmpty)
+        if h.hasWordSearch {
+            #expect(h.offers(for: "giraffe", in: "w").count == 1)
+            #expect(h.offers(for: "giraffe", in: "h").isEmpty)
+        }
+        #expect(h.search("zebra").count == 2, "History itself still has every page")
+    }
+
+    /// Clearing or deleting in one profile takes its words, and leaves the other's.
+    @Test func wordsGoWithTheProfilesLastVisit() throws {
+        let h = try store()
+        guard h.hasWordSearch else { return }
+        let url = "https://mail.example/inbox", now = Date()
+        h.record(url: url, title: "Mail", desk: "Work", profile: "w", time: now.addingTimeInterval(-7200))
+        h.setText(url: url, title: "Mail", text: "giraffe numbers", profile: "w")
+        let home = h.record(url: url, title: "Mail", desk: "Home", profile: "h", time: now.addingTimeInterval(-30))
+        h.setText(url: url, title: "Mail", text: "penguin pictures", profile: "h")
+        h.delete(id: home)
+        #expect(h.offers(for: "penguin").isEmpty && h.search("penguin").isEmpty)
+        #expect(h.offers(for: "giraffe", in: "w").count == 1)
+
+        h.record(url: url, title: "Mail", desk: "Home", profile: "h", time: now)
+        h.setText(url: url, title: "Mail", text: "penguin pictures", profile: "h")
+        h.clear(since: now.addingTimeInterval(-3600))
+        #expect(h.search("penguin").isEmpty)
+        #expect(h.offers(for: "giraffe", in: "w").count == 1)
+    }
+
+    /// Words kept by an older version belong to the page's last visit. They must not pass to another profile.
+    @Test func oldWordsDoNotMoveToAnotherProfile() throws {
+        let h = try store()
+        guard h.hasWordSearch else { return }
+        let url = "https://mail.example/inbox", now = Date()
+        h.record(url: url, title: "Mail", desk: "Home", time: now.addingTimeInterval(-7200))
+        let work = h.record(url: "https://other.example/", title: "", desk: "Work", time: now.addingTimeInterval(-3600))
+        h.delete(id: work)
+        let last = h.record(url: url, title: "Mail", desk: "Work", time: now.addingTimeInterval(-60))
+        h.setText(url: url, title: "Mail", text: "giraffe numbers")
+        h.adopt(["Work": "w", "Home": "h"])
+        #expect(h.offers(for: "giraffe", in: "w").count == 1)
+        #expect(h.offers(for: "giraffe", in: "h").isEmpty)
+        h.delete(id: last)
+        #expect(h.offers(for: "giraffe", in: "h").isEmpty)
+        #expect(h.search("giraffe").isEmpty)
+    }
+
+    @Test func importingAgainGivesOldVisitsTheirProfile() throws {
+        let h = try store()
+        let visits = [ImportedVisit(url: "https://zebra.example/", title: "Zebra", time: Date().addingTimeInterval(-9000))]
+        #expect(h.importVisits(visits, desk: "Old name") == 1)
+        #expect(h.importVisits(visits, desk: "Work", profile: "w") == 0)
+        #expect(h.count == 1)
+        #expect(h.offers(for: "zebra", in: "w").count == 1)
+        #expect(h.importVisits(visits, desk: "Work", profile: "w") == 0)
+    }
+
     @Test func offersPagesByTheWordsOnThem() throws {
         let h = try store()
         h.record(url: "https://paper.shop/item/7", title: "Shop", desk: "Studio")

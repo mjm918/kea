@@ -158,7 +158,7 @@ struct CommandBar: View {
     private func makeRows(_ raw: String) -> [BarRow] {
         let text = raw.trimmingCharacters(in: .whitespaces)
         let needle = text.lowercased()
-        var rows = BarRow.places(raw, found: found, in: browser, tabs: 4)
+        var rows = BarRow.places(raw, found: found, in: browser, tabs: 4, allTabs: browser.barFindsAllTabs)
 
         // Ask about the page: what you typed, or a few ideas when the field is empty.
         let inMail = MailAssist.on
@@ -186,7 +186,9 @@ struct CommandBar: View {
         // With nothing typed, the tabs you used last.
         if needle.isEmpty {
             let agentTab = app.agents.session != nil ? app.agents.workingTabID : nil
-            let tabs = app.desks.flatMap { desk in desk.tabs.map { ($0, desk) } }.filter { $0.0.id != browser.tab?.id || $0.0.id == agentTab }
+            let profile = browser.offeredProfile
+            let desks = browser.barFindsAllTabs ? app.desks : app.desks.filter { $0.profile == profile }
+            let tabs = desks.flatMap { desk in desk.tabs.map { ($0, desk) } }.filter { $0.0.id != browser.tab?.id || $0.0.id == agentTab }
             rows += tabs.sorted { $0.0.lastSeen > $1.0.lastSeen }.prefix(4).map { BarRow.forTab($0, desk: $1, in: browser) }
         }
 

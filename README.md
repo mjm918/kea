@@ -148,6 +148,7 @@ The Mail button sits in the top bar. Add Gmail, Outlook, iCloud or any other acc
 </p>
 
 - **Desks**: each desk has its own tabs and its own logins. Swipe sideways on the sidebar to switch.
+  What Kea offers while you type an address comes from the desk you are on, never from another one's logins.
 - **Split View**: up to three pages side by side. Drag one tab onto another to pair them.
 - **Tabs group by site** on their own. Rename any tab with a double-click.
 - **Command bar** (⌘K): go to a site, find a tab, run a command, or ask.

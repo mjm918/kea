@@ -31,6 +31,9 @@ final class Desk: Identifiable {
     /// It keeps its logins in the main store (Personal, and the Agents desk that borrows them).
     let usesDefaultStore: Bool
 
+    /// Whose logins the desk has. Desks that share them (Personal and the Agents desk) are one profile.
+    var profile: String { usesDefaultStore ? "main" : id }
+
     init(id: String, name: String, symbol: String, usesDefaultStore: Bool, ghost: Bool = false) {
         self.id = id; self.name = name; self.symbol = symbol
         self.usesDefaultStore = usesDefaultStore && !ghost

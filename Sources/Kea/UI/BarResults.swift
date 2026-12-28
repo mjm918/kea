@@ -19,6 +19,7 @@ import SwiftUI
     @ObservationIgnored private var raw = ""
     @ObservationIgnored private var text = ""
     @ObservationIgnored private var suggestedFor = ""
+    @ObservationIgnored private var profile = ""
     @ObservationIgnored private var looking: [Task<Void, Never>] = []
 
     static let historyLimit = 6
@@ -33,7 +34,7 @@ import SwiftUI
 
     /// Makes sure what is here is for the words in the field now: ↩ may come right behind the last letter.
     func catchUp(with typed: String, in browser: BrowserModel) {
-        if typed != raw { type(typed, in: browser) }
+        if typed != raw || profile != browser.offeredProfile { type(typed, in: browser) }
     }
 
     /// Looks for what fits `typed`. The site to complete is there at once; history follows a moment after typing
@@ -44,19 +45,23 @@ import SwiftUI
         deleting = typed.count < raw.count
         raw = typed
         let new = typed.trimmingCharacters(in: .whitespaces)
-        guard new != text else { return }
+        let profile = browser.offeredProfile
+        guard new != text || profile != self.profile else { return }
+        // Another desk may be another profile: nothing found in the one before stays.
+        if profile != self.profile { history = []; suggestions = []; suggestedFor = "" }
+        self.profile = profile
         text = new
         looking.forEach { $0.cancel() }
         looking = []
 
         let store = app.historyOn ? app.history : nil
-        top = new.isEmpty || new.contains(" ") ? nil : store?.completions(for: new, limit: 1).first
+        top = new.isEmpty || new.contains(" ") ? nil : store?.completions(for: new, in: profile, limit: 1).first
 
         if !new.isEmpty, let store {
             looking.append(Task { [weak self] in
                 try? await Task.sleep(for: .milliseconds(50))
                 guard !Task.isCancelled else { return }
-                let found = await Task.detached(priority: .userInitiated) { store.offers(for: new, limit: BarFinder.historyLimit + 4) }.value
+                let found = await Task.detached(priority: .userInitiated) { store.offers(for: new, in: profile, limit: BarFinder.historyLimit + 4) }.value
                 guard !Task.isCancelled else { return }
                 self?.history = found
             })
@@ -95,7 +100,10 @@ struct BarRow: Identifiable {
     /// Where to go for what was typed: the site you use most, the address or search itself, open tabs, pages you
     /// saw before and what the search engine suggests. In this order, because what comes late goes last: rows
     /// you may be about to click do not move.
-    @MainActor static func places(_ raw: String, found: BarFinder, in browser: BrowserModel, tabs tabLimit: Int, history historyLimit: Int = BarFinder.historyLimit) -> [BarRow] {
+    ///
+    /// All of it is from the profile you are in: a page of another one would open without its logins. Only ⌘K offers
+    /// tabs of the others too (`allTabs`); picking one goes to its desk.
+    @MainActor static func places(_ raw: String, found: BarFinder, in browser: BrowserModel, tabs tabLimit: Int, allTabs: Bool = false, history historyLimit: Int = BarFinder.historyLimit) -> [BarRow] {
         let app = AppModel.shared
         let text = raw.trimmingCharacters(in: .whitespaces)
         guard !text.isEmpty else { return [] }
@@ -123,11 +131,13 @@ struct BarRow: Identifiable {
         }
         if !exact { addTyped() }
 
-        // Tabs on every desk. In plain steps: written as one expression, slower Macs give up compiling it.
+        // Open tabs. In plain steps: written as one expression, slower Macs give up compiling it.
         let agentTab: String? = app.agents.session != nil ? app.agents.workingTabID : nil
         let shownTab: String? = browser.tab?.id
         var tabs: [(WebTab, Desk)] = []
-        for desk in app.desks {
+        let profile = browser.offeredProfile
+        let own = app.desks.filter { $0.profile == profile }
+        for desk in allTabs ? app.desks : own {
             for tab in desk.tabs where tab.id != shownTab || tab.id == agentTab {
                 let words: String = tab.title + " " + (tab.url?.absoluteString ?? "")
                 if words.lowercased().contains(needle) { tabs.append((tab, desk)) }
@@ -136,7 +146,7 @@ struct BarRow: Identifiable {
         rows += tabs.prefix(tabLimit).map { forTab($0, desk: $1, in: browser) }
 
         // Pages you saw before, found by title, address or the words on them. Not those just listed.
-        let open = Set(app.desks.flatMap { $0.tabs.compactMap { $0.url?.absoluteString } })
+        let open = Set(own.flatMap { $0.tabs.compactMap { $0.url?.absoluteString } })
         let topHost = top.flatMap { URL(string: $0.url)?.host }
         let pages = found.history.filter { hit in
             if open.contains(hit.url) || hit.url == top?.url { return false }

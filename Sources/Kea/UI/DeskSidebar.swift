@@ -1044,6 +1044,8 @@ struct StartPage: View {
             listAway = false
             found.type(new, in: browser)
         }
+        // The same box on a desk of another profile offers that profile's pages.
+        .onChange(of: browser.offeredProfile) { picked = nil; found.catchUp(with: text, in: browser) }
         // Whenever this page shows, typing goes straight into the box: a new tab, a tab you come back to,
         // and the window coming forward.
         .task(id: browser.tab?.id) { await takeFocus(fromElsewhere: true) }

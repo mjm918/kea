@@ -43,6 +43,22 @@ public final class HistoryStore: @unchecked Sendable {
         exec("CREATE INDEX IF NOT EXISTS visits_time ON visits(time)")
         exec("CREATE INDEX IF NOT EXISTS visits_url ON visits(url)")
         hasWordSearch = exec("CREATE VIRTUAL TABLE IF NOT EXISTS pages USING fts5(url UNINDEXED, title, text, tokenize='porter unicode61')")
+        // Whose logins a page was seen with (see `Desk.profile`). Histories from before 0.5.3 have none until `adopt`.
+        if !queryRows("PRAGMA table_info(visits)", []).contains(where: { $0[1] as? String == "profile" }) {
+            exec("ALTER TABLE visits ADD COLUMN profile TEXT NOT NULL DEFAULT ''")
+        }
+        // The same for the words of a page: one address, like a mailbox, can hold other words in every profile.
+        exec("CREATE TABLE IF NOT EXISTS page_profiles(page INTEGER PRIMARY KEY, profile TEXT NOT NULL)")
+    }
+
+    /// Gives visits without a profile the one of the desk they were noted under, by its name. Pages of a desk that has
+    /// another name now, or is gone, stay without: they are in History, but are not offered anywhere.
+    public func adopt(_ profiles: [String: String]) {
+        lock.lock(); defer { lock.unlock() }
+        guard !queryRows("SELECT 1 FROM visits WHERE profile = '' LIMIT 1", []).isEmpty else { return }
+        exec("BEGIN")
+        for (desk, profile) in profiles { run("UPDATE visits SET profile = ? WHERE profile = '' AND desk = ?", [profile, desk]) }
+        exec("COMMIT")
     }
 
     deinit { sqlite3_close(db) }
@@ -51,31 +67,36 @@ public final class HistoryStore: @unchecked Sendable {
 
     /// Notes a visit. Seeing the same page again within ten minutes moves the old visit, not a new one.
     @discardableResult
-    public func record(url: String, title: String, desk: String, time: Date = Date()) -> Int64 {
+    public func record(url: String, title: String, desk: String, profile: String = "", time: Date = Date()) -> Int64 {
         lock.lock(); defer { lock.unlock() }
         let host = URL(string: url)?.host ?? ""
-        if let last = queryRows("SELECT id, url, time FROM visits ORDER BY time DESC LIMIT 1", []).first,
-           last[1] as? String == url, let t = last[2] as? Double, time.timeIntervalSince1970 - t < 600, let id = last[0] as? Int64 {
+        if let last = queryRows("SELECT id, url, time, profile FROM visits ORDER BY time DESC LIMIT 1", []).first,
+           last[1] as? String == url, last[3] as? String == profile, let t = last[2] as? Double, time.timeIntervalSince1970 - t < 600, let id = last[0] as? Int64 {
             run("UPDATE visits SET time = ?, title = CASE WHEN ? = '' THEN title ELSE ? END, desk = ? WHERE id = ?",
                 [time.timeIntervalSince1970, title, title, desk, id])
             return id
         }
-        run("INSERT INTO visits(url, title, host, desk, time) VALUES(?, ?, ?, ?, ?)", [url, title, host, desk, time.timeIntervalSince1970])
+        run("INSERT INTO visits(url, title, host, desk, time, profile) VALUES(?, ?, ?, ?, ?, ?)", [url, title, host, desk, time.timeIntervalSince1970, profile])
         return sqlite3_last_insert_rowid(db)
     }
 
     /// Visits brought over from another browser, in one go. A visit already kept (same page, same moment) is skipped,
-    /// so importing twice adds nothing. Returns how many were added.
+    /// so importing twice adds nothing; one kept without a profile gets this one. Returns how many were added.
     @discardableResult
-    public func importVisits(_ visits: [ImportedVisit], desk: String) -> Int {
+    public func importVisits(_ visits: [ImportedVisit], desk: String, profile: String = "") -> Int {
         lock.lock(); defer { lock.unlock() }
         exec("BEGIN")
         var added = 0
         for visit in visits {
             let time = visit.time.timeIntervalSince1970
-            if !queryRows("SELECT 1 FROM visits WHERE url = ? AND abs(time - ?) < 1 LIMIT 1", [visit.url, time]).isEmpty { continue }
-            run("INSERT INTO visits(url, title, host, desk, time) VALUES(?, ?, ?, ?, ?)",
-                [visit.url, visit.title, URL(string: visit.url)?.host ?? "", desk, time])
+            let kept = queryRows("SELECT id, profile FROM visits WHERE url = ? AND abs(time - ?) < 1", [visit.url, time])
+            if kept.contains(where: { $0[1] as? String == profile }) { continue }
+            if let id = kept.first(where: { $0[1] as? String == "" })?[0] as? Int64 {
+                run("UPDATE visits SET profile = ?, desk = ? WHERE id = ?", [profile, desk, id])
+                continue
+            }
+            run("INSERT INTO visits(url, title, host, desk, time, profile) VALUES(?, ?, ?, ?, ?, ?)",
+                [visit.url, visit.title, URL(string: visit.url)?.host ?? "", desk, time, profile])
             added += 1
         }
         exec("COMMIT")
@@ -84,38 +105,80 @@ public final class HistoryStore: @unchecked Sendable {
 
     /// Keeps the words of a page for search, replacing what was kept for it before.
     /// The page's final title is set too: titles often arrive after the page has loaded.
-    public func setText(url: String, title: String, text: String) {
+    public func setText(url: String, title: String, text: String, profile: String = "") {
         lock.lock(); defer { lock.unlock() }
         if !title.isEmpty {
-            run("UPDATE visits SET title = ? WHERE url = ? AND time >= ?", [title, url, Date().addingTimeInterval(-600).timeIntervalSince1970])
+            run("UPDATE visits SET title = ? WHERE url = ? AND time >= ? AND profile = ?", [title, url, Date().addingTimeInterval(-600).timeIntervalSince1970, profile])
         }
         guard hasWordSearch else { return }
         // One space between words: snippets then read as one line.
         let words = text.prefix(40_000).split(whereSeparator: { $0.isWhitespace }).joined(separator: " ")
-        run("DELETE FROM pages WHERE url = ?", [url])
-        if !words.isEmpty { run("INSERT INTO pages(url, title, text) VALUES(?, ?, ?)", [url, title, words]) }
+        for page in pageRows(url) where page.profile.isEmpty || page.profile == profile { dropPage(page.row) }
+        guard !words.isEmpty else { return }
+        run("INSERT INTO pages(url, title, text) VALUES(?, ?, ?)", [url, title, words])
+        own(sqlite3_last_insert_rowid(db), by: profile)
     }
+
+    /// The kept words of an address: a row for every profile it was seen in, and one without from older versions.
+    private func pageRows(_ url: String) -> [(row: Int64, profile: String)] {
+        guard hasWordSearch else { return [] }
+        return queryRows("SELECT rowid, (SELECT profile FROM page_profiles WHERE page = pages.rowid) FROM pages WHERE url = ?", [url])
+            .compactMap { row in (row[0] as? Int64).map { ($0, row[1] as? String ?? "") } }
+    }
+
+    private func own(_ page: Int64, by profile: String) {
+        if profile.isEmpty { run("DELETE FROM page_profiles WHERE page = ?", [page]) }
+        else { run("INSERT OR REPLACE INTO page_profiles(page, profile) VALUES(?, ?)", [page, profile]) }
+    }
+
+    private func dropPage(_ page: Int64) {
+        run("DELETE FROM pages WHERE rowid = ?", [page])
+        run("DELETE FROM page_profiles WHERE page = ?", [page])
+    }
+
+    /// The profile a page's words belong to. Words from older versions go with the page's last visit.
+    private static let pageOwner = """
+        COALESCE((SELECT profile FROM page_profiles WHERE page = pages.rowid),
+                 (SELECT profile FROM visits WHERE visits.url = pages.url ORDER BY time DESC LIMIT 1), '')
+        """
 
     public func delete(id: Int64) {
         lock.lock(); defer { lock.unlock() }
         guard let url = queryRows("SELECT url FROM visits WHERE id = ?", [id]).first?.first as? String else { return }
+        if hasWordSearch { ownOldPages("url = ?", [url]) }
         run("DELETE FROM visits WHERE id = ?", [id])
-        // The words go once no visit to the page is left.
-        if queryRows("SELECT 1 FROM visits WHERE url = ? LIMIT 1", [url]).isEmpty, hasWordSearch {
-            run("DELETE FROM pages WHERE url = ?", [url])
-        }
+        // The words go once no visit to the page is left, in the profile they were seen in.
+        let left = Set(queryRows("SELECT DISTINCT profile FROM visits WHERE url = ?", [url]).compactMap { $0[0] as? String })
+        for page in pageRows(url) where page.profile.isEmpty ? left.isEmpty : !left.contains(page.profile) { dropPage(page.row) }
     }
 
     /// Clears visits since a time, or all of them.
     public func clear(since: Date? = nil) {
         lock.lock(); defer { lock.unlock() }
         if let since {
-            run("DELETE FROM visits WHERE time >= ?", [since.timeIntervalSince1970])
-            if hasWordSearch { run("DELETE FROM pages WHERE url NOT IN (SELECT url FROM visits)", []) }
+            let time = since.timeIntervalSince1970
+            if hasWordSearch { ownOldPages("url IN (SELECT url FROM visits WHERE time >= ?)", [time]) }
+            run("DELETE FROM visits WHERE time >= ?", [time])
+            if hasWordSearch {
+                run("DELETE FROM pages WHERE url NOT IN (SELECT url FROM visits)", [])
+                run("""
+                    DELETE FROM pages WHERE rowid IN (SELECT m.page FROM page_profiles m JOIN pages p ON p.rowid = m.page
+                    WHERE NOT EXISTS (SELECT 1 FROM visits v WHERE v.url = p.url AND v.profile = m.profile))
+                    """, [])
+                run("DELETE FROM page_profiles WHERE page NOT IN (SELECT rowid FROM pages)", [])
+            }
         } else {
             run("DELETE FROM visits", [])
+            run("DELETE FROM page_profiles", [])
             if hasWordSearch { run("DELETE FROM pages", []) }
             exec("VACUUM")
+        }
+    }
+
+    /// Notes whose words the older pages hold, while the visits that tell are still there.
+    private func ownOldPages(_ clause: String, _ args: [Any]) {
+        for row in queryRows("SELECT rowid, \(Self.pageOwner) FROM pages WHERE \(clause)", args) {
+            if let page = row[0] as? Int64, let profile = row[1] as? String { own(page, by: profile) }
         }
     }
 
@@ -192,17 +255,18 @@ public final class HistoryStore: @unchecked Sendable {
 
     /// Pages to offer while something is typed: every word typed is in the title or the address. One row for a page,
     /// however many addresses it has; pages opened often and lately come first, and so do sites that start with the
-    /// words. With room left, pages with the words on them follow.
-    public func offers(for typed: String, limit: Int = 8, now: Date = Date()) -> [Hit] {
+    /// words. With room left, pages with the words on them follow. With a profile, only pages seen in it.
+    public func offers(for typed: String, in profile: String? = nil, limit: Int = 8, now: Date = Date()) -> [Hit] {
         let words = typed.lowercased().split { !$0.isLetter && !$0.isNumber }.map(String.init)
         guard let first = words.first, limit > 0 else { return [] }
+        let mine = profile == nil ? "" : " AND profile = ?", own: [Any] = profile.map { [$0] } ?? []
         let clause = words.map { _ in "(lower(title) LIKE ? OR lower(url) LIKE ?)" }.joined(separator: " AND ")
         lock.lock()
         // Enough of them that many addresses of one page do not leave the list short.
         let rows = queryRows("""
-            SELECT url, title, desk, host, COUNT(*), MAX(time) AS t FROM visits WHERE \(clause)
+            SELECT url, title, desk, host, COUNT(*), MAX(time) AS t FROM visits WHERE \(clause)\(mine)
             GROUP BY url ORDER BY t DESC LIMIT 500
-            """, words.flatMap { ["%\($0)%", "%\($0)%"] as [Any] })
+            """, words.flatMap { ["%\($0)%", "%\($0)%"] as [Any] } + own)
         lock.unlock()
 
         func bare(_ host: String) -> String { host.hasPrefix("www.") ? String(host.dropFirst(4)) : host }
@@ -244,7 +308,7 @@ public final class HistoryStore: @unchecked Sendable {
         // A visit noted before the page had told its name: an earlier or later visit may know it.
         for i in hits.indices where hits[i].title.isEmpty {
             lock.lock(); defer { lock.unlock() }
-            hits[i].title = queryRows("SELECT title FROM visits WHERE url = ? AND title NOT IN ('', ?) ORDER BY time DESC LIMIT 1", [hits[i].url, Self.noName])
+            hits[i].title = queryRows("SELECT title FROM visits WHERE url = ? AND title NOT IN ('', ?)\(mine) ORDER BY time DESC LIMIT 1", [hits[i].url, Self.noName] + own)
                 .first?[0] as? String ?? ""
         }
 
@@ -254,13 +318,13 @@ public final class HistoryStore: @unchecked Sendable {
         let match = words.map { "\"\($0)\"*" }.joined(separator: " ")
         lock.lock(); defer { lock.unlock() }
         let found = queryRows("""
-            SELECT url, title, snippet(pages, 2, '⟨', '⟩', '…', 14) FROM pages WHERE pages MATCH ? ORDER BY rank LIMIT ?
-            """, [match, Int64(limit * 3)])
+            SELECT url, title, snippet(pages, 2, '⟨', '⟩', '…', 14) FROM pages WHERE pages MATCH ?\(profile == nil ? "" : " AND \(Self.pageOwner) = ?") ORDER BY rank LIMIT ?
+            """, [match] + own + [Int64(limit * 3)])
         for row in found {
             guard hits.count < limit else { break }
             // The same address may be in the list already, by another title.
             guard let url = row[0] as? String, urls.insert(url).inserted,
-                  let last = queryRows("SELECT desk, MAX(time) FROM visits WHERE url = ?", [url]).first,
+                  let last = queryRows("SELECT desk, MAX(time) FROM visits WHERE url = ?\(mine)", [url] + own).first,
                   let time = last[1] as? Double, seen.insert(key(url, row[1] as? String ?? "", (URL(string: url)?.host ?? "").lowercased())).inserted else { continue }
             hits.append(Hit(url: url, title: row[1] as? String ?? "", desk: last[0] as? String ?? "",
                             time: Date(timeIntervalSince1970: time), snippet: row[2] as? String ?? ""))
@@ -282,7 +346,8 @@ public final class HistoryStore: @unchecked Sendable {
     }
 
     /// Sites (or, once a "/" is typed, full addresses) that start with `typed`, most visited first.
-    public func completions(for typed: String, limit: Int = 5) -> [Completion] {
+    /// With a profile, only those visited in it.
+    public func completions(for typed: String, in profile: String? = nil, limit: Int = 5) -> [Completion] {
         var text = typed.trimmingCharacters(in: .whitespaces).lowercased()
         for prefix in ["https://", "http://"] where text.hasPrefix(prefix) { text.removeFirst(prefix.count) }
         if text.hasPrefix("www.") { text.removeFirst(4) }
@@ -292,9 +357,9 @@ public final class HistoryStore: @unchecked Sendable {
         lock.lock()
         let rows = queryRows("""
             SELECT url, title, COUNT(*) AS c, MAX(time) AS t FROM visits
-            WHERE lower(host) LIKE ? ESCAPE '\\' OR lower(host) LIKE ? ESCAPE '\\'
+            WHERE (lower(host) LIKE ? ESCAPE '\\' OR lower(host) LIKE ? ESCAPE '\\')\(profile == nil ? "" : " AND profile = ?")
             GROUP BY url ORDER BY c DESC, t DESC LIMIT 400
-            """, [like, "www." + like])
+            """, [like, "www." + like] + (profile.map { [$0] } ?? []))
         lock.unlock()
 
         struct Pile { var url: String; var title: String; var visits: Int; var last: Double; var root: Bool }

@@ -119,6 +119,11 @@ final class BrowserModel {
     }
     /// Where Ghost Mode goes back to.
     @ObservationIgnored var deskBeforeGhost: String?
+    /// The profile whose pages are offered while you type: the desk's, and in Ghost Mode that of the desk you came from.
+    var offeredProfile: String {
+        let desk = desk
+        return desk.isGhost ? (app.desks.first { $0.id == deskBeforeGhost } ?? app.desks[0]).profile : desk.profile
+    }
     var tab: WebTab? { shown(in: desk) }
 
     /// The tab this window shows on a desk: its own pick, else the desk's last one.
@@ -326,12 +331,17 @@ final class BrowserModel {
         if inNewTab || tab == nil { newTab(url: url).plainFallback = fallback } else { tab?.load(url, plainFallback: fallback) }
     }
 
+    /// ⌘K also finds tabs on desks of other profiles, to go to them. The address field keeps to this one.
+    private(set) var barFindsAllTabs = false
+
     func openLocation() {
+        barFindsAllTabs = false
         commandBarText = tab?.url?.absoluteString ?? ""
         commandBarOpen = true
     }
 
     func openCommandBar() {
+        barFindsAllTabs = true
         commandBarText = ""
         commandBarOpen.toggle()
     }
