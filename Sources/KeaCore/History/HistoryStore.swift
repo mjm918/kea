@@ -233,8 +233,12 @@ public final class HistoryStore: @unchecked Sendable {
             let days = max(now.timeIntervalSince(page.hit.time), 0) / 86_400
             return (1 + log2(Double(1 + page.visits))) / (1 + days / 14) * (page.starts ? 3 : 1)
         }
-        var hits = pages.values.map { ($0.hit, weight($0)) }
-            .sorted { $0.1 != $1.1 ? $0.1 > $1.1 : $0.0.time > $1.0.time }.prefix(limit).map(\.0)
+        let weighed: [(hit: Hit, weight: Double)] = pages.values.map { (hit: $0.hit, weight: weight($0)) }
+        let sorted = weighed.sorted { one, other in
+            if one.weight != other.weight { return one.weight > other.weight }
+            return one.hit.time > other.hit.time
+        }
+        var hits: [Hit] = sorted.prefix(limit).map(\.hit)
 
         // The words on the pages. One or two letters are on every page, so they are not looked for.
         guard hits.count < limit, hasWordSearch, words.contains(where: { $0.count > 2 }) else { return hits }

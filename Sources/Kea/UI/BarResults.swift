@@ -118,17 +118,26 @@ struct BarRow: Identifiable {
         }
         if !exact { addTyped() }
 
-        // Tabs on every desk.
-        let agentTab = app.agents.session != nil ? app.agents.workingTabID : nil
-        let tabs = app.desks.flatMap { desk in desk.tabs.map { ($0, desk) } }.filter { tab, _ in
-            (tab.id != browser.tab?.id || tab.id == agentTab) && (tab.title + " " + (tab.url?.absoluteString ?? "")).lowercased().contains(needle)
+        // Tabs on every desk. In plain steps: written as one expression, slower Macs give up compiling it.
+        let agentTab: String? = app.agents.session != nil ? app.agents.workingTabID : nil
+        let shownTab: String? = browser.tab?.id
+        var tabs: [(WebTab, Desk)] = []
+        for desk in app.desks {
+            for tab in desk.tabs where tab.id != shownTab || tab.id == agentTab {
+                let words: String = tab.title + " " + (tab.url?.absoluteString ?? "")
+                if words.lowercased().contains(needle) { tabs.append((tab, desk)) }
+            }
         }
         rows += tabs.prefix(tabLimit).map { forTab($0, desk: $1, in: browser) }
 
         // Pages you saw before, found by title, address or the words on them. Not those just listed.
         let open = Set(app.desks.flatMap { $0.tabs.compactMap { $0.url?.absoluteString } })
         let topHost = top.flatMap { URL(string: $0.url)?.host }
-        for hit in found.history.filter({ !open.contains($0.url) && $0.url != top?.url && !($0.title == top?.title && URL(string: $0.url)?.host == topHost) }).prefix(historyLimit) {
+        let pages = found.history.filter { hit in
+            if open.contains(hit.url) || hit.url == top?.url { return false }
+            return hit.title != top?.title || URL(string: hit.url)?.host != topHost
+        }
+        for hit in pages.prefix(historyLimit) {
             let host = URL(string: hit.url)?.host?.replacingOccurrences(of: "www.", with: "") ?? hit.url
             let snippet = hit.snippet.replacingOccurrences(of: "⟨", with: "").replacingOccurrences(of: "⟩", with: "")
             rows.append(BarRow(id: "history-" + hit.url, group: "History", symbol: "clock", title: hit.title.isEmpty ? host : hit.title,
