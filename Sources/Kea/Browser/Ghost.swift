@@ -28,6 +28,9 @@ extension BrowserModel {
         guard let ghostDesk = app.ghostDesk else { return }
         let back = next ?? app.desks.first { $0.id == deskBeforeGhost } ?? app.desks[0]
         deskBeforeGhost = nil
+        // What was looked for on a page in Ghost Mode is forgotten too.
+        findOpen = false
+        find.text = ""
         TabPeek.shared.hide(now: true)
         deskID = back.id
         if !app.browsers.contains(where: { $0.deskID == ghostDesk.id }) {

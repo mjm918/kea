@@ -189,37 +189,68 @@ final class AdBlocker {
         let converted = await Task.detached(priority: .utility) { FilterConverter.convert(text) }.value
         blockedHosts.formUnion(converted.blockedHosts)
         popupHosts.formUnion(converted.popupHosts)
-        var total = 0
-        let size = 20_000
-        var part = 0
-        var start = 0
-        while start < converted.rules.count {
-            let slice = Array(converted.rules[start..<min(start + size, converted.rules.count)])
-            total += await compilePart(slice, id: "kea-\(name)-\(part)")
-            start += size
-            part += 1
-        }
-        return total
+        let made = await BlockRules.make(converted, id: "kea-\(name)")
+        ruleLists += made.map(\.list)
+        return made.reduce(0) { $0 + $1.rules }
+    }
+}
+
+/// Hands a converted block list to WebKit in parts, for Kea and for its web apps.
+@MainActor
+enum BlockRules {
+    /// Goes up when the converter makes other rules from the same list, so rules kept from before are made again.
+    static let version = 2
+
+    struct Made {
+        let id: String
+        let list: WKContentRuleList
+        let rules: Int
     }
 
-    /// WebKit refuses a whole part when one rule in it is bad. Halve the part to keep the good rules.
-    private func compilePart(_ rules: [JSONValue], id: String, depth: Int = 0) async -> Int {
-        guard !rules.isEmpty else { return 0 }
+    static func make(_ converted: FilterConverter.Result, id: String) async -> [Made] {
+        var made: [Made] = []
+        for (n, part) in converted.parts(of: 20_000).enumerated() {
+            made += await make(part.rules, exceptions: part.exceptions, id: "\(id)-\(n)")
+        }
+        return made
+    }
+
+    /// WebKit refuses a whole part when one rule in it is bad. Halve the part to keep the good rules. Every half
+    /// keeps all the exceptions; `sound` means these were tried on their own.
+    private static func make(_ rules: [JSONValue], exceptions: [JSONValue], id: String, sound: Bool = false, depth: Int = 0) async -> [Made] {
+        guard !rules.isEmpty else { return [] }
+        if let list = await compiled(rules + exceptions, id: id) { return [Made(id: id, list: list, rules: rules.count)] }
+        if !sound {
+            let good = await accepted(exceptions)
+            if good.count < exceptions.count { return await make(rules, exceptions: good, id: id, sound: true, depth: depth) }
+        }
+        guard rules.count > 1, depth < 12 else { return [] }
+        let half = rules.count / 2
+        let left = await make(Array(rules[..<half]), exceptions: exceptions, id: id + "a", sound: true, depth: depth + 1)
+        let right = await make(Array(rules[half...]), exceptions: exceptions, id: id + "b", sound: true, depth: depth + 1)
+        return left + right
+    }
+
+    /// The rules of these that WebKit takes.
+    private static func accepted(_ rules: [JSONValue]) async -> [JSONValue] {
+        guard !rules.isEmpty else { return [] }
+        let trial = "kea-trial"
+        if await compiled(rules, id: trial) != nil {
+            try? await WKContentRuleListStore.default().removeContentRuleList(forIdentifier: trial)
+            return rules
+        }
+        guard rules.count > 1 else { return [] }
+        let half = rules.count / 2
+        return await accepted(Array(rules[..<half])) + accepted(Array(rules[half...]))
+    }
+
+    private static func compiled(_ rules: [JSONValue], id: String) async -> WKContentRuleList? {
         let json = JSONValue.array(rules).serialized()
-        let list: WKContentRuleList? = await withCheckedContinuation { continuation in
+        return await withCheckedContinuation { done in
             WKContentRuleListStore.default().compileContentRuleList(forIdentifier: id, encodedContentRuleList: json) { list, _ in
-                continuation.resume(returning: list)
+                done.resume(returning: list)
             }
         }
-        if let list {
-            ruleLists.append(list)
-            return rules.count
-        }
-        guard rules.count > 1, depth < 12 else { return 0 }
-        let half = rules.count / 2
-        let left = await compilePart(Array(rules[..<half]), id: id + "a", depth: depth + 1)
-        let right = await compilePart(Array(rules[half...]), id: id + "b", depth: depth + 1)
-        return left + right
     }
 }
 

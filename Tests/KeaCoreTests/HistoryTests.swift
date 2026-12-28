@@ -55,4 +55,42 @@ import Testing
         h.clear()
         #expect(h.count == 0)
     }
+
+    /// Eight addresses of one page used to fill the list and then fold into a single row.
+    @Test func offersAFullListWhenOnePageHasManyAddresses() throws {
+        let h = try store()
+        let now = Date()
+        for n in 0..<40 {
+            h.record(url: "https://video.site/watch?v=\(n)", title: "(\(n)) Video Home", desk: "", time: now.addingTimeInterval(-Double(n)))
+        }
+        for n in 0..<12 {
+            h.record(url: "https://blog.site/video-\(n)", title: "Video tips \(n)", desk: "", time: now.addingTimeInterval(-86_400 - Double(n)))
+        }
+        let found = h.offers(for: "video", limit: 8, now: now)
+        #expect(found.count == 8)
+        #expect(found.filter { $0.title.contains("Video Home") }.map(\.url) == ["https://video.site/watch?v=0"])
+    }
+
+    @Test func offersWhatIsUsedMostFirst() throws {
+        let h = try store()
+        let now = Date()
+        for n in (0..<20).reversed() { h.record(url: "https://pay.example/home", title: "Payroll", desk: "", time: now.addingTimeInterval(-86_400 * Double(n) - 7200)) }
+        h.record(url: "https://news.example/payroll-tax", title: "Payroll tax news", desk: "", time: now.addingTimeInterval(-60))
+        #expect(h.offers(for: "payroll", now: now).map(\.url) == ["https://pay.example/home", "https://news.example/payroll-tax"])
+        // One letter is enough, and the site that starts with it leads.
+        h.record(url: "https://zebra.example/", title: "Stripes", desk: "", time: now.addingTimeInterval(-3600))
+        h.record(url: "https://other.example/zoo", title: "Zoo", desk: "", time: now)
+        #expect(h.offers(for: "z", now: now).first?.url == "https://zebra.example/")
+        #expect(h.offers(for: "  ", now: now).isEmpty)
+        #expect(h.offers(for: "nothing like it", now: now).isEmpty)
+    }
+
+    @Test func offersPagesByTheWordsOnThem() throws {
+        let h = try store()
+        h.record(url: "https://paper.shop/item/7", title: "Shop", desk: "Studio")
+        h.setText(url: "https://paper.shop/item/7", title: "Shop", text: "Handmade cotton paper, 300 gsm, cold pressed.")
+        guard h.hasWordSearch else { return }
+        #expect(h.offers(for: "cold pressed").first?.snippet.contains("⟨") == true)
+        #expect(h.offers(for: "shop").count == 1, "found by its title and by its words, shown once")
+    }
 }

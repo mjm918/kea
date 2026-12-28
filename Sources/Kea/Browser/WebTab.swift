@@ -292,6 +292,7 @@ final class WebTab: NSObject, Identifiable {
             webView.observe(\.canGoBack) { [weak self] view, _ in MainActor.assumeIsolated { self?.canGoBack = view.canGoBack; self?.trailChanged = true } },
             webView.observe(\.canGoForward) { [weak self] view, _ in MainActor.assumeIsolated { self?.canGoForward = view.canGoForward; self?.trailChanged = true } },
             webView.observe(\.themeColor) { [weak self] _, _ in MainActor.assumeIsolated { self?.refreshSiteColor() } },
+            FullScreenGuard.watch(webView),
         ]
         soundWatch = FlagWatch(webView, key: "_isPlayingAudio") { [weak self] playing in self?.soundChanged(playing) }
     }
@@ -571,6 +572,10 @@ final class WebTab: NSObject, Identifiable {
         if body["type"] as? String == "video" {
             if !hasVideo { hasVideo = true }
             Casting.shared.noticed(self)
+            return
+        }
+        if body["type"] as? String == "find" {
+            browser?.find.pageChanged(self)
             return
         }
         if body["type"] as? String == "focus" {
@@ -863,6 +868,7 @@ extension WebTab: WKNavigationDelegate, WKUIDelegate, WKDownloadDelegate {
             Task { @MainActor [weak self] in self?.webView.reload() }
         }
         Passkeys.shared.pageChanged(self)
+        browser?.find.pageChanged(self, new: true)
         pageFocused = false
         hasVideo = false
         castable = false
@@ -889,6 +895,7 @@ extension WebTab: WKNavigationDelegate, WKUIDelegate, WKDownloadDelegate {
         trailChanged = true
         AppModel.shared.save()
         SiteSignIn.opened(self)
+        browser?.find.pageChanged(self)
         pageKindFinished()
         // A picture for the tab's preview, once the page has drawn.
         Task { [weak self] in

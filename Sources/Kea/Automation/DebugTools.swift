@@ -263,6 +263,42 @@ enum DebugTools {
         case "plugin_on": app.setPlugin(value, on: true)
         case "plugin_off": app.setPlugin(value, on: false)
         case "command_bar": app.browser.commandBarText = value; app.browser.commandBarOpen = true
+        case "field":
+            // Types into the box that has the focus, as keys do: "type:words" one letter at a time, "key:down|up|return|esc|delete".
+            guard let window = app.browser.window else { return .error("No window") }
+            let parts = value.split(separator: ":", maxSplits: 1).map(String.init)
+            let keys: [(String, UInt16)] = parts.first == "type" ? (parts.last ?? "").map { (String($0), 0) } : {
+                switch parts.last {
+                case "down": [("\u{F701}", 125)]
+                case "up": [("\u{F700}", 126)]
+                case "return": [("\r", 36)]
+                case "esc": [("\u{1B}", 53)]
+                default: [("\u{7F}", 51)]
+                }
+            }()
+            var slowest = 0.0
+            for (chars, code) in keys {
+                let start = Date()
+                for type in [NSEvent.EventType.keyDown, .keyUp] {
+                    if let event = NSEvent.keyEvent(with: type, location: .zero, modifierFlags: [], timestamp: ProcessInfo.processInfo.systemUptime,
+                                                    windowNumber: window.windowNumber, context: nil, characters: chars,
+                                                    charactersIgnoringModifiers: chars, isARepeat: false, keyCode: code) { window.sendEvent(event) }
+                }
+                window.displayIfNeeded()
+                slowest = max(slowest, Date().timeIntervalSince(start))
+                try? await Task.sleep(for: .milliseconds(90))
+            }
+            return ToolOutput("slowest key \(Int(slowest * 1000)) ms, box=\((window.firstResponder as? NSTextView)?.string ?? "-"), page=\(app.browser.tab?.url?.absoluteString ?? "start")")
+        case "history_speed":
+            guard let store = app.history else { return .error("No history") }
+            let clock = ContinuousClock()
+            return ToolOutput(value.split(separator: "|").map { word in
+                let word = String(word)
+                var a = 0, b = 0
+                let top = clock.measure { a = store.completions(for: word, limit: 1).count }
+                let rest = clock.measure { b = store.offers(for: word, limit: 10).count }
+                return "\(word): top \(a) in \(top), pages \(b) in \(rest)"
+            }.joined(separator: "\n"))
         case "close_command_bar": app.browser.commandBarOpen = false
         case "looks_sheet": app.browser.looksOpen = value != "close"
         case "shot":
@@ -1758,7 +1794,11 @@ enum DebugTools {
             let stopped = tab.stoppedPopups.map { $0?.absoluteString ?? "(blank)" }
             let opened = desk.tabs.filter { $0 !== tab }.map { $0.url?.absoluteString ?? "(blank)" }
             return ToolOutput("stopped=\(stopped.count) \(stopped.suffix(3)) opened=\(opened) blocked=\(tab.blockedCount) notice=\(app.browser.popupNotice == tab.id) allowed=\(app.adBlocker.allowsPopups(forHost: tab.url?.host)) active=\(app.adBlocker.isActive(for: tab)) press[\(press)]")
-        case "find": app.browser.findOpen = true
+        case "find":  // opens the bar; "close"; "next" or "previous"; "state"
+            if value == "close" { app.browser.findOpen = false } else if value == "next" || value == "previous" { await app.browser.find.step(value == "next" ? 1 : -1) }
+            else if value.isEmpty { app.browser.findOpen = true }
+            let find = app.browser.find
+            return ToolOutput("open=\(app.browser.findOpen) text=\(find.text) at=\(find.current.map { String($0 + 1) } ?? "-")/\(find.count.map(String.init) ?? "-") more=\(find.more) elsewhere=\(find.elsewhere) marks=\(find.marks.count) here=\(find.currentMark ?? -1) keys=\(String(describing: type(of: app.browser.window?.firstResponder)))")
         case "settings": (NSApp.delegate as? AppDelegate)?.showSettings(pane: value.isEmpty ? nil : value)
         case "settings_behind":  // "pane" or "pane|scroll y"
             let parts = value.split(separator: "|").map(String.init)

@@ -133,9 +133,75 @@ import Testing
         #expect(first["resource-type"] == ["script"])
         #expect(r.rules[1]["trigger"]?["if-domain"] == ["*news.example", "*blog.example"])
         #expect(r.rules[1]["trigger"]?["url-filter"]?.stringValue == "/banner/.*/img[^a-zA-Z0-9_.%-]")
-        #expect(r.rules[2]["action"]?["selector"]?.stringValue == ".ad-banner")
-        #expect(r.rules[3]["trigger"]?["if-domain"] == ["*blog.example"])
-        #expect(r.rules.last?["action"]?["type"]?.stringValue == "ignore-previous-rules", "exceptions come last")
+        #expect(r.groups[1].rules.map { $0["action"]?["selector"]?.stringValue } == [".ad-banner"])
+        #expect(r.groups[2].rules.map { $0["trigger"]?["if-domain"] } == [["*blog.example"]])
+        #expect(r.groups[0].rules.count == 2)
+        #expect(r.groups[0].exceptions.map { $0["action"]?["type"]?.stringValue } == ["ignore-previous-rules"])
+    }
+
+    /// YouTube's Skip button sits in `.video-ads`. EasyList hides that everywhere but there.
+    @Test func hidingLeavesNamedSitesAlone() {
+        let r = FilterConverter.convert("""
+        ##.video-ads
+        ###ad-top
+        ads.google.com,youtube.com#@#.video-ads
+        techymedies.com#@##ad-top
+        ~shop.example##.promo
+        blog.example#@#.promo
+        news.example,blog.example##.sidebar
+        blog.example#@#.sidebar
+        ##.gone
+        #@#.gone
+        """)
+        #expect(r.skipped == 1, "a selector kept on every site is no rule at all")
+        let (generic, named) = (r.groups[1].rules, r.groups[2].rules)
+        #expect(generic.map { $0["action"]?["selector"]?.stringValue } == [".video-ads", "#ad-top", ".promo"])
+        #expect(generic[0]["trigger"]?["unless-domain"] == ["*ads.google.com", "*youtube.com"])
+        #expect(generic[1]["trigger"]?["unless-domain"] == ["*techymedies.com"])
+        #expect(generic[2]["trigger"]?["unless-domain"] == ["*shop.example", "*blog.example"])
+        #expect(named.count == 1)
+        #expect(named[0]["trigger"]?["if-domain"] == ["*news.example"])
+    }
+
+    @Test func pagesWithoutGenericHiding() {
+        let r = FilterConverter.convert("""
+        ##.ad
+        site.example##.ad2
+        @@||www.youtube.com^$generichide
+        @@$generichide,domain=a.example|b.example
+        @@||clean.example^$elemhide
+        @@||odd.example^$generichide,script
+        """)
+        #expect(r.skipped == 1)
+        let youtube = #"^[^:]+:(//)?([^/]+\.)?www\.youtube\.com[^a-zA-Z0-9_.%-]"#
+        let generic = r.groups[1].exceptions
+        #expect(generic.count == 12, "a page in a tab, a page in a frame, and what that frame loads, for four sites")
+        #expect(generic[0] == ["trigger": ["url-filter": ".*", "if-top-url": [.string(youtube)]], "action": ["type": "ignore-previous-rules"]])
+        #expect(generic[1]["trigger"] == ["url-filter": .string(youtube), "resource-type": ["document"]])
+        #expect(generic[2]["trigger"]?["if-frame-url"] == [.string(youtube)])
+        // Rules for named sites stay, unless the list says to hide nothing at all there.
+        #expect(r.groups[2].exceptions.count == 3)
+        #expect(r.groups[2].exceptions[0]["trigger"]?["if-top-url"]?.arrayValue?.first?.stringValue?.contains("clean") == true)
+        #expect(r.groups[0].exceptions.isEmpty)
+    }
+
+    /// A page the list leaves alone as a whole keeps what the hiding rules would take from it too.
+    @Test func wholePageExceptionsAlsoLiftHiding() {
+        let r = FilterConverter.convert("##.ad\nsite.example##.ad2\n||ads.example^\n@@||calm.example^$document\n@@||cdn.example^$script")
+        #expect(r.groups[0].exceptions.count == 2)
+        for hiding in r.groups[1...] {
+            #expect(hiding.exceptions.count == 1)
+            #expect(hiding.exceptions[0]["trigger"]?["url-filter"]?.stringValue?.contains("calm") == true)
+        }
+    }
+
+    /// WebKit weighs each list on its own: an exception in another list would do nothing.
+    @Test func everyPartKeepsItsExceptions() {
+        let blocks = (0..<25).map { "||ads\($0).example^" }.joined(separator: "\n")
+        let hides = (0..<12).map { "##.ad-\($0)" }.joined(separator: "\n")
+        let parts = FilterConverter.convert(blocks + "\n" + hides + "\n@@||good.example^$script\n@@||www.youtube.com^$generichide").parts(of: 10)
+        #expect(parts.map(\.rules.count) == [10, 10, 5, 10, 2])
+        #expect(parts.map(\.exceptions.count) == [1, 1, 1, 3, 3])
     }
 
     @Test func starterListConverts() throws {

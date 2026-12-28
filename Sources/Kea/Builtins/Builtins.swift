@@ -342,9 +342,19 @@ final class FindPlugin: NativePlugin {
             guard browser.tab?.url != nil else { return }
             // The PDF editor has its own search field.
             if let pdf = browser.tab?.pdf { pdf.searchFocus += 1; return }
+            if browser.findOpen { browser.find.focusAsked += 1 }
             browser.findOpen = true
         }))
+        ctx.add(.command, "find-next", order: 24, .command(.init(title: "Find Next", symbol: "chevron.down", shortcut: "cmd+g") { self.step(1) }))
+        ctx.add(.command, "find-previous", order: 24, .command(.init(title: "Find Previous", symbol: "chevron.up", shortcut: "cmd+shift+g") { self.step(-1) }))
         ctx.onUnload { browser.findOpen = false }
+    }
+
+    private func step(_ by: Int) {
+        guard browser.tab?.url != nil, browser.tab?.pdf == nil else { return }
+        // With the bar closed, this opens it on the words looked for last.
+        guard browser.findOpen else { browser.findOpen = true; return }
+        Task { await browser.find.step(by) }
     }
 }
 

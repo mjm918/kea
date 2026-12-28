@@ -177,6 +177,7 @@ enum WebAppInfo {
             webView.observe(\.canGoBack) { [weak self] view, _ in MainActor.assumeIsolated { self?.canGoBack = view.canGoBack } },
             webView.observe(\.canGoForward) { [weak self] view, _ in MainActor.assumeIsolated { self?.canGoForward = view.canGoForward } },
             webView.observe(\.isLoading) { [weak self] view, _ in MainActor.assumeIsolated { self?.loading = view.isLoading } },
+            FullScreenGuard.watch(webView),
         ]
     }
 
@@ -262,6 +263,7 @@ enum WebAppInfo {
         if windowFeatures.width != nil || windowFeatures.height != nil {
             let popup = WKWebView(frame: .zero, configuration: configuration)
             popup.uiDelegate = self
+            watchers.append(FullScreenGuard.watch(popup))
             let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: windowFeatures.width?.doubleValue ?? 520, height: windowFeatures.height?.doubleValue ?? 640),
                                   styleMask: [.titled, .closable, .resizable], backing: .buffered, defer: false)
             window.isReleasedWhenClosed = false
@@ -335,10 +337,10 @@ enum WebAppInfo {
         return FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0].appendingPathComponent("Kea")
     }
     private static var listsFile: URL { keaFolder.appendingPathComponent("BlockLists/lists.json") }
-    /// Changes when Kea fetches new lists, so old rules are made again.
+    /// Changes when Kea fetches new lists, or makes other rules from them, so old rules are made again.
     private static var stamp: String {
         let date = (try? FileManager.default.attributesOfItem(atPath: listsFile.path)[.modificationDate] as? Date) ?? .distantPast
-        return String(Int(date.timeIntervalSince1970))
+        return "\(BlockRules.version)-\(Int(date.timeIntervalSince1970))"
     }
     private static let defaults = UserDefaults.standard
 
@@ -365,32 +367,14 @@ enum WebAppInfo {
         var lists: [WKContentRuleList] = []
         var ids: [String] = []
         for (n, text) in texts.enumerated() {
-            let rules = await Task.detached(priority: .userInitiated) { FilterConverter.convert(text).rules }.value
-            var start = 0, part = 0
-            while start < rules.count {
-                let slice = Array(rules[start..<min(start + 20_000, rules.count)])
-                await compile(slice, id: "app-\(n)-\(part)", into: &lists, ids: &ids)
-                start += 20_000
-                part += 1
-            }
+            let converted = await Task.detached(priority: .userInitiated) { FilterConverter.convert(text) }.value
+            let made = await BlockRules.make(converted, id: "app-\(n)")
+            lists += made.map(\.list)
+            ids += made.map(\.id)
         }
         defaults.set(ids, forKey: "blockIDs")
         defaults.set(stamp, forKey: "blockStamp")
         return lists
-    }
-
-    /// WebKit refuses a whole part when one rule is bad: halve it to keep the good ones.
-    private static func compile(_ rules: [JSONValue], id: String, depth: Int = 0, into lists: inout [WKContentRuleList], ids: inout [String]) async {
-        guard !rules.isEmpty else { return }
-        let json = JSONValue.array(rules).serialized()
-        let list: WKContentRuleList? = await withCheckedContinuation { done in
-            WKContentRuleListStore.default().compileContentRuleList(forIdentifier: id, encodedContentRuleList: json) { list, _ in done.resume(returning: list) }
-        }
-        if let list { lists.append(list); ids.append(id); return }
-        guard rules.count > 1, depth < 12 else { return }
-        let half = rules.count / 2
-        await compile(Array(rules[..<half]), id: id + "a", depth: depth + 1, into: &lists, ids: &ids)
-        await compile(Array(rules[half...]), id: id + "b", depth: depth + 1, into: &lists, ids: &ids)
     }
 }
 

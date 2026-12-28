@@ -190,6 +190,70 @@ public final class HistoryStore: @unchecked Sendable {
         return Array(hits.prefix(limit))
     }
 
+    /// Pages to offer while something is typed: every word typed is in the title or the address. One row for a page,
+    /// however many addresses it has; pages opened often and lately come first, and so do sites that start with the
+    /// words. With room left, pages with the words on them follow.
+    public func offers(for typed: String, limit: Int = 8, now: Date = Date()) -> [Hit] {
+        let words = typed.lowercased().split { !$0.isLetter && !$0.isNumber }.map(String.init)
+        guard let first = words.first, limit > 0 else { return [] }
+        let clause = words.map { _ in "(lower(title) LIKE ? OR lower(url) LIKE ?)" }.joined(separator: " AND ")
+        lock.lock()
+        // Enough of them that many addresses of one page do not leave the list short.
+        let rows = queryRows("""
+            SELECT url, title, desk, host, COUNT(*), MAX(time) AS t FROM visits WHERE \(clause)
+            GROUP BY url ORDER BY t DESC LIMIT 500
+            """, words.flatMap { ["%\($0)%", "%\($0)%"] as [Any] })
+        lock.unlock()
+
+        func bare(_ host: String) -> String { host.hasPrefix("www.") ? String(host.dropFirst(4)) : host }
+        /// What makes two addresses the same page to a reader: the site and the title, without a count of news
+        /// in front ("(3) Inbox").
+        func key(_ url: String, _ title: String, _ host: String) -> String {
+            var name = Substring(title)
+            if name.hasPrefix("("), let end = name.firstIndex(of: ")"), name[name.index(after: name.startIndex)..<end].allSatisfy({ $0.isNumber || $0 == "+" }) {
+                name = name[name.index(after: end)...].drop { $0 == " " }
+            }
+            return name.isEmpty ? String(url.prefix { $0 != "?" && $0 != "#" }) : bare(host) + "|" + name
+        }
+
+        struct Page { var hit: Hit; var visits: Int; var starts: Bool }
+        var pages: [String: Page] = [:]
+        for row in rows {
+            guard let url = row[0] as? String else { continue }
+            let title = row[1] as? String ?? "", host = (row[3] as? String ?? "").lowercased()
+            let visits = Int(row[4] as? Int64 ?? 1)
+            let id = key(url, title, host)
+            // The address seen last stands for the page: rows come newest first.
+            if pages[id] != nil { pages[id]?.visits += visits; continue }
+            pages[id] = Page(hit: Hit(url: url, title: title, desk: row[2] as? String ?? "",
+                                      time: Date(timeIntervalSince1970: row[5] as? Double ?? 0), snippet: ""),
+                             visits: visits, starts: bare(host).hasPrefix(first))
+        }
+        func weight(_ page: Page) -> Double {
+            let days = max(now.timeIntervalSince(page.hit.time), 0) / 86_400
+            return (1 + log2(Double(1 + page.visits))) / (1 + days / 14) * (page.starts ? 3 : 1)
+        }
+        var hits = pages.values.map { ($0.hit, weight($0)) }
+            .sorted { $0.1 != $1.1 ? $0.1 > $1.1 : $0.0.time > $1.0.time }.prefix(limit).map(\.0)
+
+        // The words on the pages. One or two letters are on every page, so they are not looked for.
+        guard hits.count < limit, hasWordSearch, words.contains(where: { $0.count > 2 }) else { return hits }
+        var seen = Set(pages.keys)
+        let match = words.map { "\"\($0)\"*" }.joined(separator: " ")
+        lock.lock(); defer { lock.unlock() }
+        let found = queryRows("""
+            SELECT url, title, snippet(pages, 2, '⟨', '⟩', '…', 14) FROM pages WHERE pages MATCH ? ORDER BY rank LIMIT ?
+            """, [match, Int64(limit * 3)])
+        for row in found {
+            guard hits.count < limit else { break }
+            guard let url = row[0] as? String, let last = queryRows("SELECT desk, MAX(time) FROM visits WHERE url = ?", [url]).first,
+                  let time = last[1] as? Double, seen.insert(key(url, row[1] as? String ?? "", (URL(string: url)?.host ?? "").lowercased())).inserted else { continue }
+            hits.append(Hit(url: url, title: row[1] as? String ?? "", desk: last[0] as? String ?? "",
+                            time: Date(timeIntervalSince1970: time), snippet: row[2] as? String ?? ""))
+        }
+        return hits
+    }
+
     /// A site or address that starts with what was typed, for completing it in the address field.
     public struct Completion: Equatable, Sendable {
         /// What the field shows: no scheme and no "www.", as in "reddit.com" or "github.com/apple".

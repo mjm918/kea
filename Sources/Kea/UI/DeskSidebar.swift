@@ -927,10 +927,24 @@ struct StartPage: View {
     @Environment(\.startTab) private var startTab
     @State private var text = ""
     @FocusState private var focused: Bool
+    @State private var found = BarFinder()
+    @State private var selection = 0
+    /// Esc put the list away; the next key brings it back.
+    @State private var listAway = false
+    @State private var pageHeight: CGFloat = 600
+    @State private var boxTop: CGFloat = 240
 
     var body: some View {
         let shape = RoundedRectangle(cornerRadius: 24, style: .continuous)
         let typed = !text.trimmingCharacters(in: .whitespaces).isEmpty
+        let line = ((theme.size + 5) * 1.35).rounded(.up)
+        // The box without its list. The rest of the page is laid out around this, so nothing moves when the list opens.
+        let bare = 20 + line + 14 + 32 + 12
+        // As many whole rows as fit between the box and the bottom of the page.
+        let fits = min(max(Int((pageHeight - boxTop - bare - 44) / BarList.rowHeight), 3), 13)
+        // Half of what fits under the first two rows is history, so the search suggestions show without scrolling.
+        let share = found.suggesting ? max((fits - 2) / 2, 2) : BarFinder.historyLimit
+        let rows = typed && !listAway ? BarRow.places(text, found: found, in: browser, tabs: 2, history: share) : []
         VStack(spacing: 0) {
             if browser.ghost {
                 GhostIcon(size: 34).foregroundStyle(theme.ink.opacity(0.85)).padding(.bottom, 10)
@@ -943,7 +957,7 @@ struct StartPage: View {
                 .foregroundStyle(theme.ink.opacity(0.5))
                 .padding(.top, 4)
 
-            VStack(alignment: .leading, spacing: 14) {
+            VStack(alignment: .leading, spacing: 0) {
                 HStack(spacing: 12) {
                     Image(systemName: "magnifyingglass").font(.system(size: 17, weight: .semibold)).foregroundStyle(theme.ink.opacity(0.55))
                     TextField("Search, open a site, or ask…", text: $text)
@@ -951,15 +965,32 @@ struct StartPage: View {
                         .font(.system(size: theme.size + 5, design: .rounded))
                         .foregroundStyle(theme.ink)
                         .focused($focused)
-                        .onSubmit { go() }
+                        .onSubmit { go(rows) }
                         .onKeyPress(.return, phases: .down) { press in
                             guard press.modifiers.contains(.command) else { return .ignored }
                             ask()
                             return .handled
                         }
+                        .onKeyPress(.downArrow) { move(1, in: rows) }
+                        .onKeyPress(.upArrow) { move(-1, in: rows) }
+                        .onKeyPress(.escape) {
+                            guard typed else { return .ignored }
+                            if rows.isEmpty { text = "" } else { listAway = true }
+                            return .handled
+                        }
                 }
+                .frame(height: line)
+                .padding(.leading, 22).padding(.trailing, 14).padding(.top, 20)
+
+                // Open tabs, pages you saw before and search suggestions, as you type.
+                if !rows.isEmpty {
+                    Rectangle().fill(theme.ink.opacity(0.12)).frame(height: 0.5).padding(.top, 14)
+                    BarList(rows: rows, selection: $selection, maxHeight: CGFloat(fits) * BarList.rowHeight + (rows.count > fits ? 6 : 12), headers: false) { go(rows, to: $0) }
+                        .padding(.horizontal, 4)
+                }
+
                 HStack(spacing: 14) {
-                    hint("↩", "Search")
+                    hint("↩", rows.isEmpty ? "Search" : "Open")
                     hint("⌘↩", "Ask the Assistant")
                     Spacer()
                     Button(action: ask) {
@@ -974,8 +1005,8 @@ struct StartPage: View {
                     .help("Ask the Assistant (⌘↩)")
                     .accessibilityLabel("Ask the Assistant")
                 }
+                .padding(.leading, 22).padding(.trailing, 14).padding(.top, rows.isEmpty ? 14 : 8).padding(.bottom, 12)
             }
-            .padding(.leading, 22).padding(.trailing, 14).padding(.top, 20).padding(.bottom, 12)
             .frame(width: 600)
             .glassBehind(.regular.tint(theme.ink.opacity(0.05)), in: shape)
             .overlay(shape.strokeBorder(theme.ink.opacity(focused ? 0.2 : 0.1), lineWidth: 0.5))
@@ -986,6 +1017,9 @@ struct StartPage: View {
                     .frame(width: 62, height: 62)
                     .offset(x: -34, y: -55)
             }
+            .frame(height: bare, alignment: .top)
+            .onGeometryChange(for: CGFloat.self) { $0.frame(in: .named("start")).minY } action: { boxTop = $0 }
+            .zIndex(1)
             .padding(.top, 70)
 
             let pinned = browser.desk.pinned
@@ -994,6 +1028,7 @@ struct StartPage: View {
                     ForEach(pinned.prefix(8)) { link in StartSite(link: link) }
                 }
                 .padding(.top, 26)
+                .modifier(BehindList(open: !rows.isEmpty))
             }
 
             HStack(spacing: 30) {
@@ -1005,9 +1040,17 @@ struct StartPage: View {
                 }
             }
             .padding(.top, pinned.isEmpty ? 34 : 26)
+            .modifier(BehindList(open: !rows.isEmpty))
         }
         .padding(.bottom, 50)
         .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .coordinateSpace(.named("start"))
+        .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { pageHeight = $0 }
+        .onChange(of: text) { _, new in
+            selection = 0
+            listAway = false
+            found.type(new, in: browser)
+        }
         // Whenever this page shows, typing goes straight into the box: a new tab, a tab you come back to,
         // and the window coming forward.
         .task(id: browser.tab?.id) { await takeFocus(fromElsewhere: true) }
@@ -1045,10 +1088,17 @@ struct StartPage: View {
         }
     }
 
-    /// ↩: a site or a search.
-    private func go() {
+    /// ↩ or a click: the row picked. With the list away, what was typed: a site or a search.
+    private func go(_ rows: [BarRow], to index: Int? = nil) {
         guard !text.trimmingCharacters(in: .whitespaces).isEmpty else { return }
-        browser.open(text)
+        let index = index ?? selection
+        if rows.indices.contains(index) { rows[index].run() } else { browser.open(text) }
+    }
+
+    private func move(_ step: Int, in rows: [BarRow]) -> KeyPress.Result {
+        guard !rows.isEmpty else { return .ignored }
+        selection = min(max(selection + step, 0), rows.count - 1)
+        return .handled
     }
 
     /// ⌘↩: the Assistant answers.
@@ -1073,6 +1123,16 @@ struct StartPage: View {
             KeyCap(keys)
             Text(label).font(.system(size: theme.size - 1, design: .rounded)).foregroundStyle(theme.ink.opacity(0.55))
         }
+    }
+}
+
+/// Sites and shortcuts under the box make room while its list is open over them.
+private struct BehindList: ViewModifier {
+    let open: Bool
+
+    func body(content: Content) -> some View {
+        content.opacity(open ? 0 : 1).allowsHitTesting(!open).accessibilityHidden(open)
+            .animation(.easeOut(duration: 0.12), value: open)
     }
 }
 
@@ -1202,46 +1262,6 @@ private struct StartAction: View {
         .accessibilityLabel(title)
     }
 }
-
-/// Find words on the open page.
-struct FindBar: View {
-    @Environment(\.browser) private var browser
-    let tab: WebTab
-    private let app = AppModel.shared
-    @Environment(\.theme) private var theme
-    @State private var text = ""
-    @State private var missing = false
-    @FocusState private var focused: Bool
-
-    var body: some View {
-        HStack(spacing: 6) {
-            Image(systemName: "magnifyingglass").foregroundStyle(theme.ink2)
-            TextField("Find on page", text: $text)
-                .textFieldStyle(.plain).font(theme.font()).frame(width: 190)
-                .focused($focused)
-                .onSubmit { find(backwards: false) }
-            if missing { Text("Not found").font(theme.font(-2)).foregroundStyle(theme.ink2) }
-            Button { find(backwards: true) } label: { Image(systemName: "chevron.up") }
-                .buttonStyle(IconButtonStyle(tint: theme.ink)).help("Previous match")
-            Button { find(backwards: false) } label: { Image(systemName: "chevron.down") }
-                .buttonStyle(IconButtonStyle(tint: theme.ink)).help("Next match")
-            Button { browser.findOpen = false } label: { Image(systemName: "xmark") }
-                .buttonStyle(IconButtonStyle(tint: theme.ink)).help("Close (Esc)")
-        }
-        .padding(.leading, 12).padding(.trailing, 4).padding(.vertical, 4)
-        .panelSurface(radius: 12)
-        .onAppear { focused = true }
-    }
-
-    private func find(backwards: Bool) {
-        guard !text.isEmpty else { return }
-        let config = WKFindConfiguration()
-        config.backwards = backwards
-        config.wraps = true
-        tab.webView.find(text, configuration: config) { result in missing = !result.matchFound }
-    }
-}
-
 
 /// The desk icons at the foot of the sidebar. When there are more than fit, the edge fades and a
 /// chevron shows which way the rest are.

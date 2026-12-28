@@ -24,7 +24,22 @@ final class BrowserModel {
     var rightPanel: String?
     var commandBarOpen = false
     var commandBarText = ""
-    var findOpen = false
+    var findOpen = false {
+        didSet {
+            guard oldValue != findOpen else { return }
+            if findOpen {
+                if let tab { find.start(on: tab) }
+                find.focusAsked += 1
+                return
+            }
+            // The page gets the keys back: arrows and space scroll it again.
+            if let editor = window?.firstResponder as? NSTextView, editor.isFieldEditor, editor.string == find.text,
+               let page = tab?.webView, page.window === window { window?.makeFirstResponder(page) }
+            find.clear()
+        }
+    }
+    /// The words looked for on the page, and what was found.
+    let find = PageFind()
     var clearDataOpen = false
     var importOpen = false
     /// The ⇧Tab switcher, while ⇧ is held.
@@ -187,6 +202,8 @@ final class BrowserModel {
         owner.selectedID = tab.id
         picked[owner.id] = tab.id
         tab.lastSeen = Date()
+        // A normal tab picked from Ghost Mode ends it, as going to a desk does.
+        if ghost, !owner.isGhost { endGhost(to: owner) }
         if owner.id != deskID { deskID = owner.id }
         tab.wake()
         findOpen = false

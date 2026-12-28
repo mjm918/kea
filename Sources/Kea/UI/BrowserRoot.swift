@@ -888,8 +888,15 @@ struct PageArea: View {
                     .transition(.opacity)
             }
 
-            if browser.findOpen, layers.contains(where: { $0.1.content == .native("find-bar") }), let tab {
-                FindBar(tab: tab)
+            if browser.findOpen, !browser.find.marks.isEmpty, browser.currentSplit == nil {
+                FindMarks()
+                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topTrailing)
+                    .padding(.top, topInset)
+                    .transition(.opacity)
+            }
+
+            if browser.findOpen, layers.contains(where: { $0.1.content == .native("find-bar") }), tab != nil {
+                FindBar()
                     .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topTrailing)
                     .padding(12)
                     .padding(.top, topInset)
@@ -912,6 +919,8 @@ struct PageArea: View {
         .animation(.easeOut(duration: 0.2), value: agents.session)
         .onChange(of: browser.tab?.id) {
             browser.circling = false
+            // Also when the tab closed or the desk changed: the bar was for the page before.
+            browser.findOpen = false
             if browser.inspecting { browser.stopInspect() }
         }
     }
