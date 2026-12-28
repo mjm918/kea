@@ -45,7 +45,8 @@ extension AppModel {
     /// Notes a page the user saw, and, when allowed, the words on it for search.
     func remember(_ tab: WebTab) {
         guard historyOn, !tab.desk.isGhost, let history, let url = tab.url, ["http", "https"].contains(url.scheme ?? "") else { return }
-        history.record(url: url.absoluteString, title: tab.title, desk: tab.desk.name)
+        // The page's own name, or none yet. The tab still has the name it had before: "New Tab", or the last page's.
+        history.record(url: url.absoluteString, title: tab.webView.title ?? "", desk: tab.desk.name)
         SpotlightIndex.shared.changed(after: 60)
         let keepText = settings.rememberPageText
         Task { [weak tab] in
@@ -54,7 +55,7 @@ extension AppModel {
             guard let tab, tab.url == url else { return }
             let page = await tab.webView.run("return [document.title || '', (document.body && document.body.innerText || '').slice(0, 40000)]")
             let title = page[0]?.stringValue ?? ""
-            history.setText(url: url.absoluteString, title: title.isEmpty ? tab.title : title, text: keepText ? (page[1]?.stringValue ?? "") : "")
+            history.setText(url: url.absoluteString, title: title.isEmpty ? tab.webView.title ?? "" : title, text: keepText ? (page[1]?.stringValue ?? "") : "")
         }
     }
 }

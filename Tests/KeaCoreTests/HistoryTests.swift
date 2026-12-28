@@ -85,6 +85,22 @@ import Testing
         #expect(h.offers(for: "nothing like it", now: now).isEmpty)
     }
 
+    /// A page noted as "New Tab" before it had told its name was offered twice, once by each name.
+    @Test func offersAPageOnceAndByItsOwnName() throws {
+        let h = try store()
+        let now = Date()
+        h.record(url: "https://board.example/zebra", title: "Zebra Board", desk: "", time: now.addingTimeInterval(-7200))
+        h.setText(url: "https://board.example/zebra", title: "Zebra Board", text: "Zebra tasks for this week.")
+        h.record(url: "https://other.example/", title: "Other", desk: "", time: now.addingTimeInterval(-3600))
+        h.record(url: "https://board.example/zebra", title: "New Tab", desk: "", time: now)
+        // Two pages of one site without a name are two pages.
+        h.record(url: "https://board.example/zebra/two", title: "New Tab", desk: "", time: now.addingTimeInterval(-60))
+        let found = h.offers(for: "zebra")
+        #expect(found.map(\.url).sorted() == ["https://board.example/zebra", "https://board.example/zebra/two"])
+        #expect(found.first { $0.url.hasSuffix("zebra") }?.title == "Zebra Board")
+        #expect(found.first { $0.url.hasSuffix("two") }?.title == "")
+    }
+
     @Test func offersPagesByTheWordsOnThem() throws {
         let h = try store()
         h.record(url: "https://paper.shop/item/7", title: "Shop", desk: "Studio")

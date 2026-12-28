@@ -218,9 +218,11 @@ public final class HistoryStore: @unchecked Sendable {
 
         struct Page { var hit: Hit; var visits: Int; var starts: Bool }
         var pages: [String: Page] = [:]
+        var urls = Set<String>()
         for row in rows {
             guard let url = row[0] as? String else { continue }
-            let title = row[1] as? String ?? "", host = (row[3] as? String ?? "").lowercased()
+            urls.insert(url)
+            let title = Self.named(row[1] as? String ?? ""), host = (row[3] as? String ?? "").lowercased()
             let visits = Int(row[4] as? Int64 ?? 1)
             let id = key(url, title, host)
             // The address seen last stands for the page: rows come newest first.
@@ -239,6 +241,12 @@ public final class HistoryStore: @unchecked Sendable {
             return one.hit.time > other.hit.time
         }
         var hits: [Hit] = sorted.prefix(limit).map(\.hit)
+        // A visit noted before the page had told its name: an earlier or later visit may know it.
+        for i in hits.indices where hits[i].title.isEmpty {
+            lock.lock(); defer { lock.unlock() }
+            hits[i].title = queryRows("SELECT title FROM visits WHERE url = ? AND title NOT IN ('', ?) ORDER BY time DESC LIMIT 1", [hits[i].url, Self.noName])
+                .first?[0] as? String ?? ""
+        }
 
         // The words on the pages. One or two letters are on every page, so they are not looked for.
         guard hits.count < limit, hasWordSearch, words.contains(where: { $0.count > 2 }) else { return hits }
@@ -250,13 +258,19 @@ public final class HistoryStore: @unchecked Sendable {
             """, [match, Int64(limit * 3)])
         for row in found {
             guard hits.count < limit else { break }
-            guard let url = row[0] as? String, let last = queryRows("SELECT desk, MAX(time) FROM visits WHERE url = ?", [url]).first,
+            // The same address may be in the list already, by another title.
+            guard let url = row[0] as? String, urls.insert(url).inserted,
+                  let last = queryRows("SELECT desk, MAX(time) FROM visits WHERE url = ?", [url]).first,
                   let time = last[1] as? Double, seen.insert(key(url, row[1] as? String ?? "", (URL(string: url)?.host ?? "").lowercased())).inserted else { continue }
             hits.append(Hit(url: url, title: row[1] as? String ?? "", desk: last[0] as? String ?? "",
                             time: Date(timeIntervalSince1970: time), snippet: row[2] as? String ?? ""))
         }
         return hits
     }
+
+    /// What an empty tab is called. Older versions kept it as the name of pages that had not told theirs yet.
+    private static let noName = "New Tab"
+    private static func named(_ title: String) -> String { title == noName ? "" : title }
 
     /// A site or address that starts with what was typed, for completing it in the address field.
     public struct Completion: Equatable, Sendable {

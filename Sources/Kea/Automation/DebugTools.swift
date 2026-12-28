@@ -272,6 +272,8 @@ enum DebugTools {
                 case "down": [("\u{F701}", 125)]
                 case "up": [("\u{F700}", 126)]
                 case "return": [("\r", 36)]
+                case "tab": [("\t", 48)]
+                case "right": [("\u{F703}", 124)]
                 case "esc": [("\u{1B}", 53)]
                 default: [("\u{7F}", 51)]
                 }
@@ -288,7 +290,7 @@ enum DebugTools {
                 slowest = max(slowest, Date().timeIntervalSince(start))
                 try? await Task.sleep(for: .milliseconds(90))
             }
-            return ToolOutput("slowest key \(Int(slowest * 1000)) ms, box=\((window.firstResponder as? NSTextView)?.string ?? "-"), page=\(app.browser.tab?.url?.absoluteString ?? "start")")
+            return ToolOutput("slowest key \(Int(slowest * 1000)) ms, box=\((window.firstResponder as? NSTextView)?.string ?? "-"), page=\(app.browser.tab?.url?.absoluteString ?? "start"), marked=\(BarPick.marked)")
         case "history_speed":
             guard let store = app.history else { return .error("No history") }
             let clock = ContinuousClock()

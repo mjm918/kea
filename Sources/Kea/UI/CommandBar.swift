@@ -9,7 +9,7 @@ struct CommandBar: View {
     private let app = AppModel.shared
     @Environment(\.theme) private var theme
     @Environment(\.chrome) private var chrome
-    @State private var selection = 0
+    @State private var picked: String?
     @FocusState private var focused: Bool
     @State private var found = BarFinder()
 
@@ -37,19 +37,15 @@ struct CommandBar: View {
                             .allowsHitTesting(false)
                         }
                     }
-                    .onSubmit { run(rows, ask: false) }
+                    .onSubmit { run(ask: false) }
                     .onKeyPress(.tab) {
-                        if !rest.isEmpty { browser.commandBarText += rest; return .handled }
-                        nextGroup(rows); return .handled
-                    }
-                    .onKeyPress(.rightArrow) {
-                        guard !rest.isEmpty else { return .ignored }
-                        browser.commandBarText += rest
+                        if !complete() { nextGroup() }
                         return .handled
                     }
+                    .onKeyPress(.rightArrow) { complete() ? .handled : .ignored }
                     .onKeyPress(.return, phases: .down) { press in
                         guard press.modifiers.contains(.command) else { return .ignored }
-                        run(rows, ask: true)
+                        run(ask: true)
                         return .handled
                     }
                 KeyCap("esc")
@@ -59,7 +55,7 @@ struct CommandBar: View {
 
             if !rows.isEmpty {
                 Rectangle().fill(theme.ink.opacity(0.12)).frame(height: 0.5)
-                BarList(rows: rows, selection: $selection, maxHeight: min(520, max((browser.window?.frame.height ?? 800) - 130, 140))) { selection = $0; run(rows, ask: false) }
+                BarList(rows: rows, picked: $picked, maxHeight: min(520, max((browser.window?.frame.height ?? 800) - 130, 140))) { open($0) }
             }
 
             // How to drive it, and where you are.
@@ -82,13 +78,13 @@ struct CommandBar: View {
         .glassBehind(.regular.tint(tint), in: shape)
         .overlay(shape.strokeBorder(LinearGradient(colors: [.white.opacity(0.28), .white.opacity(0.08)], startPoint: .top, endPoint: .bottom), lineWidth: 0.5))
         .shadow(color: .black.opacity(0.35), radius: 34, y: 18)
-        .onAppear { focused = true; selection = 0; found.type(browser.commandBarText, in: browser) }
+        .onAppear { focused = true; picked = nil; found.type(browser.commandBarText, in: browser) }
         .onChange(of: browser.commandBarText) { _, new in
-            selection = 0
+            picked = nil
             found.type(new, in: browser)
         }
-        .onKeyPress(.downArrow) { selection = min(selection + 1, max(rows.count - 1, 0)); return .handled }
-        .onKeyPress(.upArrow) { selection = max(selection - 1, 0); return .handled }
+        .onKeyPress(.downArrow) { picked = BarPick.moved(picked, by: 1, in: current()); return .handled }
+        .onKeyPress(.upArrow) { picked = BarPick.moved(picked, by: -1, in: current()); return .handled }
         .onKeyPress(.escape) { browser.commandBarOpen = false; return .handled }
     }
 
@@ -108,25 +104,44 @@ struct CommandBar: View {
         }
     }
 
-    private func nextGroup(_ rows: [BarRow]) {
-        guard rows.indices.contains(selection) else { return }
-        let group = rows[selection].group
-        if let next = rows.indices.first(where: { $0 > selection && rows[$0].group != group }) { selection = next } else { selection = 0 }
+    /// The rows as they are now. Every key asks for them when it is pressed (see `BarList`).
+    private func current() -> [BarRow] {
+        found.catchUp(with: browser.commandBarText, in: browser)
+        return makeRows(browser.commandBarText)
     }
 
-    private func run(_ rows: [BarRow], ask: Bool) {
+    /// Takes the dimmed rest of the address, if there is one.
+    private func complete() -> Bool {
+        found.catchUp(with: browser.commandBarText, in: browser)
+        let rest = completionRest(found.top)
+        browser.commandBarText += rest
+        return !rest.isEmpty
+    }
+
+    private func nextGroup() {
+        let rows = current()
+        let now = BarPick.index(picked, in: rows)
+        guard rows.indices.contains(now) else { return }
+        picked = rows[now...].first { $0.group != rows[now].group }?.id
+    }
+
+    private func run(ask: Bool) {
         let text = browser.commandBarText.trimmingCharacters(in: .whitespaces)
+        let row = BarPick.row(picked, in: current())
         if ask, canAsk {
-            let question = rows.indices.contains(selection) ? (rows[selection].ask ?? text) : text
+            let question = row?.ask ?? text
             guard !question.isEmpty else { return }
             browser.commandBarOpen = false
             browser.showPanel(Builtins.assistantPanel)
             app.assistant.send(question)
             return
         }
-        guard rows.indices.contains(selection) else { return }
+        if let row { open(row) }
+    }
+
+    private func open(_ row: BarRow) {
         browser.commandBarOpen = false
-        rows[selection].run()
+        row.run()
     }
 
     /// What is left of the top hit's address after what was typed. Nothing while deleting.
@@ -211,7 +226,7 @@ struct CommandBar: View {
         if needle.isEmpty || "settings".contains(needle) {
             rows.append(BarRow(id: "settings", group: "Commands", symbol: "gearshape", title: "Settings", meta: "⌘,") { (NSApp.delegate as? AppDelegate)?.showSettings() })
         }
-        return rows
+        return BarRow.once(rows)
     }
 }
 

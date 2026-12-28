@@ -31,6 +31,11 @@ import SwiftUI
         return settings.searchSuggestions && !browser.ghost && SearchSuggestions.endpoint(for: settings.searchTemplate) != nil
     }
 
+    /// Makes sure what is here is for the words in the field now: ↩ may come right behind the last letter.
+    func catchUp(with typed: String, in browser: BrowserModel) {
+        if typed != raw { type(typed, in: browser) }
+    }
+
     /// Looks for what fits `typed`. The site to complete is there at once; history follows a moment after typing
     /// stops, and the search engine after that. What was found for the letters before stays until then: a list
     /// that empties at every key never gets read by someone who types fast.
@@ -157,7 +162,13 @@ struct BarRow: Identifiable {
                 if browser.tab == nil { browser.newTab(url: url) } else { browser.tab?.load(url) }
             })
         }
-        return rows
+        return once(rows)
+    }
+
+    /// Each row one time: the mark finds its row by the id.
+    static func once(_ rows: [BarRow]) -> [BarRow] {
+        var ids = Set<String>()
+        return rows.filter { ids.insert($0.id).inserted }
     }
 
     /// An open tab, with its desk.
@@ -168,20 +179,51 @@ struct BarRow: Identifiable {
     }
 }
 
+/// The row picked with the keys, by its id: rows come and go while you type, so a number would soon mean another row.
+/// Nothing picked is the first row.
+enum BarPick {
+    @MainActor static func index(_ picked: String?, in rows: [BarRow]) -> Int {
+        picked.flatMap { id in rows.firstIndex { $0.id == id } } ?? 0
+    }
+
+    /// The row ↩ opens. None when the one picked has just gone: better nothing than another page.
+    @MainActor static func row(_ picked: String?, in rows: [BarRow]) -> BarRow? {
+        guard let picked else { return rows.first }
+        return rows.first { $0.id == picked }
+    }
+
+    @MainActor static func moved(_ picked: String?, by step: Int, in rows: [BarRow]) -> String? {
+        guard !rows.isEmpty else { return nil }
+        return rows[min(max(index(picked, in: rows) + step, 0), rows.count - 1)].id
+    }
+
+    #if DEBUG
+    /// The id of the marked row on screen, for the test hook.
+    @MainActor static var marked = ""
+    #endif
+}
+
 /// The rows, in groups, with the picked one marked. ↑ and ↓ are the field's to handle.
+///
+/// The field must ask for the rows again when a key is pressed, not keep the ones it was drawn with: SwiftUI gives a text
+/// field new actions only when its words change, and pages from history come after that.
 struct BarList: View {
     let rows: [BarRow]
-    @Binding var selection: Int
+    @Binding var picked: String?
     var maxHeight: CGFloat
     /// The name over each group. Without them more rows fit, and their icons tell the groups apart.
     var headers = true
-    var pick: (Int) -> Void
+    var pick: (BarRow) -> Void
     /// How tall all the rows are together: a short list makes a short box.
     @State private var tall: CGFloat?
 
     static let rowHeight: CGFloat = 34
 
     var body: some View {
+        let marked = BarPick.index(picked, in: rows)
+        #if DEBUG
+        let _ = BarPick.marked = rows.indices.contains(marked) ? rows[marked].id : ""
+        #endif
         ScrollViewReader { proxy in
             ScrollView {
                 VStack(alignment: .leading, spacing: 0) {
@@ -189,7 +231,7 @@ struct BarList: View {
                         if headers, index == 0 || rows[index - 1].group != row.group {
                             SidebarHeader(text: row.group, first: index == 0)
                         }
-                        BarRowView(row: row, selected: index == selection) { pick(index) }
+                        BarRowView(row: row, selected: index == marked) { pick(row) }
                     }
                 }
                 .padding(.horizontal, 8)
@@ -200,14 +242,14 @@ struct BarList: View {
             .scrollIndicators(.never)
             .scrollBounceBehavior(.basedOnSize)
             .frame(height: min(tall ?? CGFloat(rows.count) * Self.rowHeight + 12, maxHeight))
-            .onChange(of: selection) { _, new in
-                guard rows.indices.contains(new) else { return }
-                withAnimation(.snappy(duration: 0.15)) { proxy.scrollTo(rows[new].id) }
+            .onChange(of: picked) { _, new in
+                guard let id = new ?? rows.first?.id else { return }
+                withAnimation(.snappy(duration: 0.15)) { proxy.scrollTo(id) }
             }
-            // Rows that come in late must not move the mark to another row.
+            // When the row picked goes away, the mark goes to the one that took its place.
             .onChange(of: rows.map(\.id)) { old, new in
-                guard selection > 0, old.indices.contains(selection) else { return }
-                selection = new.firstIndex(of: old[selection]) ?? min(selection, max(new.count - 1, 0))
+                guard let id = picked, !new.contains(id) else { return }
+                picked = new.isEmpty ? nil : new[min(old.firstIndex(of: id) ?? 0, new.count - 1)]
             }
         }
     }

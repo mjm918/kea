@@ -928,7 +928,7 @@ struct StartPage: View {
     @State private var text = ""
     @FocusState private var focused: Bool
     @State private var found = BarFinder()
-    @State private var selection = 0
+    @State private var picked: String?
     /// Esc put the list away; the next key brings it back.
     @State private var listAway = false
     @State private var pageHeight: CGFloat = 600
@@ -937,13 +937,6 @@ struct StartPage: View {
     var body: some View {
         let shape = RoundedRectangle(cornerRadius: 24, style: .continuous)
         let typed = !text.trimmingCharacters(in: .whitespaces).isEmpty
-        let line = ((theme.size + 5) * 1.35).rounded(.up)
-        // The box without its list. The rest of the page is laid out around this, so nothing moves when the list opens.
-        let bare = 20 + line + 14 + 32 + 12
-        // As many whole rows as fit between the box and the bottom of the page.
-        let fits = min(max(Int((pageHeight - boxTop - bare - 44) / BarList.rowHeight), 3), 13)
-        // Half of what fits under the first two rows is history, so the search suggestions show without scrolling.
-        let share = found.suggesting ? max((fits - 2) / 2, 2) : BarFinder.historyLimit
         let rows = typed && !listAway ? BarRow.places(text, found: found, in: browser, tabs: 2, history: share) : []
         VStack(spacing: 0) {
             if browser.ghost {
@@ -965,17 +958,17 @@ struct StartPage: View {
                         .font(.system(size: theme.size + 5, design: .rounded))
                         .foregroundStyle(theme.ink)
                         .focused($focused)
-                        .onSubmit { go(rows) }
+                        .onSubmit { go() }
                         .onKeyPress(.return, phases: .down) { press in
                             guard press.modifiers.contains(.command) else { return .ignored }
                             ask()
                             return .handled
                         }
-                        .onKeyPress(.downArrow) { move(1, in: rows) }
-                        .onKeyPress(.upArrow) { move(-1, in: rows) }
+                        .onKeyPress(.downArrow) { move(1) }
+                        .onKeyPress(.upArrow) { move(-1) }
                         .onKeyPress(.escape) {
-                            guard typed else { return .ignored }
-                            if rows.isEmpty { text = "" } else { listAway = true }
+                            guard !text.trimmingCharacters(in: .whitespaces).isEmpty else { return .ignored }
+                            if listAway { text = "" } else { listAway = true }
                             return .handled
                         }
                 }
@@ -985,7 +978,7 @@ struct StartPage: View {
                 // Open tabs, pages you saw before and search suggestions, as you type.
                 if !rows.isEmpty {
                     Rectangle().fill(theme.ink.opacity(0.12)).frame(height: 0.5).padding(.top, 14)
-                    BarList(rows: rows, selection: $selection, maxHeight: CGFloat(fits) * BarList.rowHeight + (rows.count > fits ? 6 : 12), headers: false) { go(rows, to: $0) }
+                    BarList(rows: rows, picked: $picked, maxHeight: CGFloat(fits) * BarList.rowHeight + (rows.count > fits ? 6 : 12), headers: false) { $0.run() }
                         .padding(.horizontal, 4)
                 }
 
@@ -1047,7 +1040,7 @@ struct StartPage: View {
         .coordinateSpace(.named("start"))
         .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { pageHeight = $0 }
         .onChange(of: text) { _, new in
-            selection = 0
+            picked = nil
             listAway = false
             found.type(new, in: browser)
         }
@@ -1065,6 +1058,14 @@ struct StartPage: View {
         }
         .onDisappear { if browser.startFieldTab == (startTab ?? browser.startFieldTab) { browser.startFieldTab = nil } }
     }
+
+    private var line: CGFloat { ((theme.size + 5) * 1.35).rounded(.up) }
+    /// The box without its list. The rest of the page is laid out around this, so nothing moves when the list opens.
+    private var bare: CGFloat { 20 + line + 14 + 32 + 12 }
+    /// As many whole rows as fit between the box and the bottom of the page.
+    private var fits: Int { min(max(Int((pageHeight - boxTop - bare - 44) / BarList.rowHeight), 3), 13) }
+    /// Half of what fits under the first two rows is history, so the search suggestions show without scrolling.
+    private var share: Int { found.suggesting ? max((fits - 2) / 2, 2) : BarFinder.historyLimit }
 
     /// This page belongs to the tab in use (in a split view, the pane you are in).
     private var mine: Bool { startTab == nil || startTab == browser.tab?.id }
@@ -1088,16 +1089,24 @@ struct StartPage: View {
         }
     }
 
-    /// ↩ or a click: the row picked. With the list away, what was typed: a site or a search.
-    private func go(_ rows: [BarRow], to index: Int? = nil) {
-        guard !text.trimmingCharacters(in: .whitespaces).isEmpty else { return }
-        let index = index ?? selection
-        if rows.indices.contains(index) { rows[index].run() } else { browser.open(text) }
+    /// The rows as they are now. Every key asks for them when it is pressed (see `BarList`).
+    private func current(_ share: Int) -> [BarRow] {
+        guard !listAway else { return [] }
+        found.catchUp(with: text, in: browser)
+        return BarRow.places(text, found: found, in: browser, tabs: 2, history: share)
     }
 
-    private func move(_ step: Int, in rows: [BarRow]) -> KeyPress.Result {
+    /// ↩: the row picked. With the list away, what was typed: a site or a search.
+    private func go() {
+        guard !text.trimmingCharacters(in: .whitespaces).isEmpty else { return }
+        let rows = current(BarFinder.historyLimit)
+        if rows.isEmpty { browser.open(text) } else { BarPick.row(picked, in: rows)?.run() }
+    }
+
+    private func move(_ step: Int) -> KeyPress.Result {
+        let rows = current(share)
         guard !rows.isEmpty else { return .ignored }
-        selection = min(max(selection + step, 0), rows.count - 1)
+        picked = BarPick.moved(picked, by: step, in: rows)
         return .handled
     }
 
