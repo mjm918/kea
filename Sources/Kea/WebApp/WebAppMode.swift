@@ -165,6 +165,8 @@ enum WebAppInfo {
         let os = ProcessInfo.processInfo.operatingSystemVersion
         config.applicationNameForUserAgent = "Version/\(os.majorVersion).\(os.minorVersion) Safari/605.1.15 Kea/\(AppInfo.version)"
         config.preferences.isElementFullscreenEnabled = true
+        config.userContentController.addUserScript(WKUserScript(source: FullScreenRepair.watchScript, injectionTime: .atDocumentStart,
+                                                                forMainFrameOnly: false, in: PageWorld.kea))
         webView = WKWebView(frame: .zero, configuration: config)
         webView.allowsBackForwardNavigationGestures = true
         webView.allowsMagnification = true

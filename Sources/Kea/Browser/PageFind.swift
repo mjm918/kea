@@ -157,7 +157,7 @@ import WebKit
         }
     }
 
-    private static func call(_ body: String, _ arguments: [String: Any] = [:], in frame: WKFrameInfo?, of view: WKWebView) async -> Any? {
+    static func call(_ body: String, _ arguments: [String: Any] = [:], in frame: WKFrameInfo?, of view: WKWebView) async -> Any? {
         await withCheckedContinuation { (continuation: CheckedContinuation<Any?, Never>) in
             view.callAsyncJavaScript(body, arguments: arguments, in: frame, in: PageWorld.kea) { result in
                 continuation.resume(returning: try? result.get())
@@ -167,7 +167,7 @@ import WebKit
 
     /// The page (nil), then every frame in it, the ones inside frames too. WebKit has a list but does not publish it;
     /// without it, only the page itself is searched.
-    private static func frames(of view: WKWebView) async -> [WKFrameInfo?] {
+    static func frames(of view: WKWebView) async -> [WKFrameInfo?] {
         let list = NSSelectorFromString("_frames:")
         guard view.responds(to: list) else { return [nil] }
         return await withCheckedContinuation { (continuation: CheckedContinuation<[WKFrameInfo?], Never>) in

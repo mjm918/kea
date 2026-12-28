@@ -276,6 +276,8 @@ final class PageScriptInstaller {
             controller.addUserScript(WKUserScript(source: PageScripts.pressWatch, injectionTime: .atDocumentStart,
                                                   forMainFrameOnly: false, in: PageWorld.kea))
         }
+        controller.addUserScript(WKUserScript(source: FullScreenRepair.watchScript, injectionTime: .atDocumentStart,
+                                              forMainFrameOnly: false, in: PageWorld.kea))
         controller.addUserScript(WKUserScript(source: PageScripts.blockCounter, injectionTime: .atDocumentStart,
                                               forMainFrameOnly: true, in: PageWorld.kea))
         controller.addUserScript(WKUserScript(source: PageScripts.contextTarget, injectionTime: .atDocumentStart,

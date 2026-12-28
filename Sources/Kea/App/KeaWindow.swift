@@ -84,7 +84,10 @@ import SwiftUI
         browser.isFullScreen = true
     }
 
-    func windowDidFailToEnterFullScreen(_ window: NSWindow) { leaveFullScreen() }
+    func windowDidFailToEnterFullScreen(_ window: NSWindow) {
+        leaveFullScreen()
+        FullScreenRepair.refused(window)
+    }
     func windowWillExitFullScreen(_ notification: Notification) { leaveFullScreen() }
     func windowDidExitFullScreen(_ notification: Notification) { leaveFullScreen() }
     func windowDidFailToExitFullScreen(_ window: NSWindow) {

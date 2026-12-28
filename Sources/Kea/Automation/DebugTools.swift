@@ -1817,6 +1817,40 @@ enum DebugTools {
                 window.setFrame(NSRect(x: window.frame.minX, y: window.frame.maxY - parts[1], width: parts[0], height: parts[1]), display: true)
             }
         case "fullscreen": app.browser.window?.toggleFullScreen(nil)
+        case "fullscreen_test":
+            // Flips the screen for about 20 seconds. The page needs a part called "v", and one in a frame called "f".
+            // Each round: full screen, the corner's view, back out, and full screen again, which macOS refuses.
+            guard let tab = app.browser.tab, let window = app.browser.window else { return .error("No tab") }
+            let view = tab.webView
+            func wait(_ ms: Int) async { try? await Task.sleep(for: .milliseconds(ms)) }
+            func arrive(_ on: Bool, _ is_: () -> Bool) async -> Bool { for _ in 0..<60 { if is_() == on { await wait(settle); return is_() == on }; await wait(50) }; return false }
+            // A window says it is in full screen as soon as it sets off, a page once it is there.
+            var settle = 500
+            FullScreenRepair.trace = []
+            window.makeKeyAndOrderFront(nil); NSApp.activate(); await wait(900)
+            var out: [String] = []
+            let page = { view.fullscreenState == .inFullscreen }, own = { window.styleMask.contains(.fullScreen) }
+            let ways: [(String, () async -> Void, () async -> Void, () -> Bool)] = [
+                ("video", { _ = await view.run("document.getElementById('v').requestFullscreen(); return 1", world: .page) }, { _ = await view.run("document.exitFullscreen(); return 1", world: .page) }, page),
+                ("video in a frame", { _ = await view.run("document.getElementById('f').contentDocument.getElementById('v').requestFullscreen(); return 1", world: .page) }, { _ = await view.run("document.exitFullscreen(); return 1", world: .page) }, page),
+                ("window", { window.toggleFullScreen(nil) }, { window.toggleFullScreen(nil) }, own),
+            ]
+            for (name, enter, leave, full) in ways where value.isEmpty || value == name {
+                guard NSApp.isActive else { out.append("\(name): another app came to the front, stopped"); break }
+                FullScreenRepair.note("-- \(name)")
+                settle = name == "window" ? 1500 : 500
+                await enter(); let first = await arrive(true, full)
+                guard first, NSApp.isActive else { out.append("\(name): no full screen to begin with"); if full() { await leave(); _ = await arrive(false, full) }; continue }
+                FullScreenRepair.switchView(); await wait(700)
+                await leave(); _ = await arrive(false, full); await wait(300)
+                guard NSApp.isActive else { out.append("\(name): another app came to the front, stopped"); break }
+                let begun = Date()
+                FullScreenRepair.note("asking again")
+                await enter(); let second = await arrive(true, full)
+                out.append("\(name): after the corner view \(second ? "WORKS" : "REFUSED"), \(Int(Date().timeIntervalSince(begun) * 1000) - settle) ms")
+                if full() { await leave(); _ = await arrive(false, full); await wait(300) }
+            }
+            return ToolOutput(out.joined(separator: "\n") + "\n" + FullScreenRepair.trace.joined(separator: "\n"))
         case "drag_edge", "double_click_edge":
             // value "left:120" or "right:-80": press a panel's inner edge and drag it that many points.
             let parts = value.split(separator: ":")
