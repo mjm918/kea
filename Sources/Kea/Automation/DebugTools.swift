@@ -1827,7 +1827,16 @@ enum DebugTools {
             // A window says it is in full screen as soon as it sets off, a page once it is there.
             var settle = 500
             FullScreenRepair.trace = []
-            window.makeKeyAndOrderFront(nil); NSApp.activate(); await wait(900)
+            // Out of full screen, macOS may go to the desk of the app used before. The test comes back from there by itself.
+            @MainActor func front() async -> Bool {
+                for _ in 0..<3 {
+                    window.makeKeyAndOrderFront(nil); NSApp.activate(); await wait(900)
+                    if NSApp.isActive, window.isOnActiveSpace { return true }
+                    FullScreenRepair.note("another app is in front, coming back")
+                }
+                return false
+            }
+            _ = await front()
             var out: [String] = []
             let page = { view.fullscreenState == .inFullscreen }, own = { window.styleMask.contains(.fullScreen) }
             let ways: [(String, () async -> Void, () async -> Void, () -> Bool)] = [
@@ -1836,19 +1845,31 @@ enum DebugTools {
                 ("window", { window.toggleFullScreen(nil) }, { window.toggleFullScreen(nil) }, own),
             ]
             for (name, enter, leave, full) in ways where value.isEmpty || value == name {
-                guard NSApp.isActive else { out.append("\(name): another app came to the front, stopped"); break }
+                guard await front() else { out.append("\(name): another app stayed in front, stopped"); break }
                 FullScreenRepair.note("-- \(name)")
                 settle = name == "window" ? 1500 : 500
                 await enter(); let first = await arrive(true, full)
-                guard first, NSApp.isActive else { out.append("\(name): no full screen to begin with"); if full() { await leave(); _ = await arrive(false, full) }; continue }
+                guard first else { out.append("\(name): no full screen to begin with"); if full() { await leave(); _ = await arrive(false, full) }; continue }
                 FullScreenRepair.switchView(); await wait(700)
                 await leave(); _ = await arrive(false, full); await wait(300)
-                guard NSApp.isActive else { out.append("\(name): another app came to the front, stopped"); break }
+                guard await front() else { out.append("\(name): another app stayed in front, stopped"); break }
                 let begun = Date()
                 FullScreenRepair.note("asking again")
                 await enter(); let second = await arrive(true, full)
+                // Refused with another app in front says nothing: Kea only helps while it is in front.
+                if !second, !NSApp.isActive { out.append("\(name): DOES NOT COUNT, another app came to the front"); continue }
                 out.append("\(name): after the corner view \(second ? "WORKS" : "REFUSED"), \(Int(Date().timeIntervalSince(begun) * 1000) - settle) ms")
                 if full() { await leave(); _ = await arrive(false, full); await wait(300) }
+            }
+            // A page that asks and lets go at once must not be helped back in, and a made-up event must change nothing.
+            if value.isEmpty || value == "let go", await front() {
+                FullScreenRepair.note("-- let go")
+                let before = FullScreenRepair.trace.count
+                _ = await view.run("const v = document.getElementById('v'); v.requestFullscreen(); setTimeout(() => { document.exitFullscreen(); v.dispatchEvent(new Event('fullscreenchange', {bubbles: true, composed: true})); }, 40); return 1", world: .page)
+                await wait(2600)
+                let helped = FullScreenRepair.trace[before...].contains { $0.contains("refused") || $0.contains("asked again") || $0.contains("switched") }
+                out.append("let go: \(helped ? "WRONG, helped back in" : "left alone"), full screen \(page())")
+                if page() { _ = await view.run("document.exitFullscreen(); return 1", world: .page); await wait(1200) }
             }
             return ToolOutput(out.joined(separator: "\n") + "\n" + FullScreenRepair.trace.joined(separator: "\n"))
         case "drag_edge", "double_click_edge":
