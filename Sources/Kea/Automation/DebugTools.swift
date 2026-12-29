@@ -1071,7 +1071,8 @@ enum DebugTools {
         case "main_menu":
             // "Tabs" lists that menu as it would show now. "Tabs>Mute Tab" picks an item, as its shortcut would.
             let path = value.split(separator: ">").map(String.init)
-            guard let menu = NSApp.mainMenu?.items.first(where: { $0.submenu?.title == path.first })?.submenu else { return ToolOutput("No menu") }
+            let menus = NSApp.mainMenu?.items ?? []
+            guard let menu = (path.first == "Kea" ? menus.first : menus.first { $0.submenu?.title == path.first })?.submenu else { return ToolOutput("No menu") }
             menu.update()
             if path.count > 1 {
                 guard let index = menu.items.firstIndex(where: { $0.title == path[1] }) else { return ToolOutput("No item") }
@@ -1083,7 +1084,8 @@ enum DebugTools {
                 if item.isSeparatorItem { return "---" }
                 let flags = item.keyEquivalentModifierMask
                 let key = item.keyEquivalent.isEmpty ? "" : " [\(flags.contains(.control) ? "⌃" : "")\(flags.contains(.option) ? "⌥" : "")\(flags.contains(.shift) ? "⇧" : "")\(flags.contains(.command) ? "⌘" : "")\(item.keyEquivalent == "\t" ? "Tab" : item.keyEquivalent.uppercased())]"
-                return item.title + key + (item.isEnabled ? "" : " (off)")
+                let icon = item.image == nil ? "" : " {\(item.responds(to: Selector(("preferredImageVisibility"))) ? "\(item.value(forKey: "preferredImageVisibility") ?? "-")" : "icon")}"
+                return item.title + key + icon + (item.isEnabled ? "" : " (off)")
             }.joined(separator: " | "))
         case "tab_rename":
             // "start" opens the name field on the current tab in the sidebar; "clear" goes back to the page title;

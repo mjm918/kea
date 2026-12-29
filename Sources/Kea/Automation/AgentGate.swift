@@ -161,7 +161,7 @@ final class AgentGate {
         let previous = tail
         // From here on a stop counts for this step, also while it waits for its turn.
         let turn = stops, chat = chats
-        if let at = untold.removeValue(forKey: caller), Date().timeIntervalSince(at) < 90 { return Self.stoppedNote }
+        if refusedAfterStop(caller) { return Self.stoppedNote }
         asking[caller, default: 0] += 1
         defer { asking[caller] = asking[caller].flatMap { $0 > 1 ? $0 - 1 : nil } }
         func isOver() -> Bool { stops != turn || (caller == .assistant && chats != chat) }
@@ -209,11 +209,28 @@ final class AgentGate {
 
     static let takenOverNote = ToolOutput.error("The user has taken over the page. Stop here and wait: do not act until the user hands the page back.")
 
-    static let stoppedNote = ToolOutput.error("The user pressed Stop in Kea, so this step was not finished. End the task and say where you got to. Go on only if the user asks you to after this.")
+    static let stoppedNote = ToolOutput.error("The user pressed Stop in Kea, so this step was not finished. End the task and say where you got to. Go on only if the user asks you to after this, and then wait 10 seconds before the next step.")
     /// Steps that were asked for and not answered yet.
     @ObservationIgnored private var asking: [ToolCaller: Int] = [:]
-    /// Agents from outside that were thinking when you pressed Stop. Kea can't call them, so their next step hears it.
-    @ObservationIgnored private var untold: [ToolCaller: Date] = [:]
+    /// Agents from outside that you stopped, since when, and whether they heard it. Kea can't call them, so one that
+    /// was thinking hears it at its next step.
+    @ObservationIgnored private var stopped: [ToolCaller: (at: Date, told: Bool)] = [:]
+
+    /// `kea call` in a shell makes a new connection for every step. For a stop it is one and the same agent.
+    private static func forStop(_ caller: ToolCaller) -> ToolCaller {
+        if case .agent(let name, .connection) = caller, name.hasPrefix("kea call") { return .connection("kea call", shell) }
+        return caller
+    }
+    private static let shell = UUID()
+
+    /// An agent that just tries again after a stop does not get back in: it has to be quiet for a while first.
+    private func refusedAfterStop(_ caller: ToolCaller) -> Bool {
+        let caller = Self.forStop(caller)
+        guard let mark = stopped[caller] else { return false }
+        guard Date().timeIntervalSince(mark.at) < (mark.told ? 10 : 90) else { stopped[caller] = nil; return false }
+        stopped[caller] = (Date(), true)
+        return true
+    }
 
     /// What is told when a step was cut short, by a stop or by the user taking the page.
     func cutShort(_ token: Int) -> ToolOutput {
@@ -406,8 +423,10 @@ final class AgentGate {
     func stopAll() {
         stops += 1
         places[.assistant] = nil
-        for case .agent(let name, let origin) in Set(places.keys).union(caller.map { [$0] } ?? []) where asking[.agent(name, origin)] == nil {
-            untold[.agent(name, origin)] = Date()
+        for case .agent(let name, let origin) in Set(places.keys).union(asking.keys).union(caller.map { [$0] } ?? []) {
+            let agent = ToolCaller.agent(name, origin)
+            // One in the middle of a step hears it as the answer to that step.
+            stopped[Self.forStop(agent)] = (Date(), asking[agent] != nil)
         }
         endHungPage(workingTab)
         assistant?.stop()

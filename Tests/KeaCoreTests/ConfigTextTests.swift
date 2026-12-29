@@ -97,8 +97,14 @@ private let kea: JSONValue = ["command": "/Applications/Kea.app/Contents/Helpers
         #expect(changed == "[mcp_servers.kea]\nenabled = false\ncommand = \"/kea\"\nargs = [\"mcp\"]\n\n[mcp_servers.kea.tools.click]\nask = true\n\n# Next\n[z]\n")
         #expect(try ConfigText.remove(table: "mcp_servers.kea", fromTOML: changed) == "# Next\n[z]\n")
         #expect(try ConfigText.set(lines, inTable: "mcp_servers.kea", ofTOML: "") == "[mcp_servers.kea]\ncommand = \"/kea\"\nargs = [\"mcp\"]\n")
-        for other in ["mcp_servers = {}\n", "mcp_servers.kea.command = \"x\"\n", "a = 1\r\n"] {
+        for other in ["mcp_servers = {}\n", "mcp_servers.kea.command = \"x\"\n", "a = 1\r\n",
+                      "[mcp_servers]\nkea = { command = \"x\" }\n", "[mcp_servers]\n\"kea\".command = \"x\"\n\n[z]\n"] {
             #expect(throws: (any Error).self) { try ConfigText.set(lines, inTable: "mcp_servers.kea", ofTOML: other) }
+            #expect(throws: (any Error).self) { try ConfigText.remove(table: "mcp_servers.kea", fromTOML: other) }
         }
+        // Brackets in the comment behind a header are not part of its name.
+        let noted = "[mcp_servers.kea] # [old]\ncommand = \"/old\"\n"
+        #expect(try ConfigText.set(lines, inTable: "mcp_servers.kea", ofTOML: noted) == "[mcp_servers.kea] # [old]\nargs = [\"mcp\"]\ncommand = \"/kea\"\n")
+        #expect(try ConfigText.set(lines, inTable: "mcp_servers.kea", ofTOML: "[mcp_servers]\nother = { command = \"x\" }\n").hasSuffix("\n[mcp_servers.kea]\ncommand = \"/kea\"\nargs = [\"mcp\"]\n"))
     }
 }

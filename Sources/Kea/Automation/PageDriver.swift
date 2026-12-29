@@ -120,12 +120,15 @@ struct PageDriver {
 
     /// Types a text the way it is typed by hand: letter by letter, at a steady beat. Out of sight, or once you have put
     /// the keyboard somewhere else, the rest goes in at once: your own typing is not disturbed letter after letter.
-    func type(_ text: String, _ token: Int) async throws {
+    /// Before every stroke it looks that the field still has the keyboard: a page can move it on, into a password box too.
+    func type(_ text: String, into ref: String, _ token: Int) async throws {
         let glass = AppModel.shared.agents.glass, beat = 0.115
         try await glass.hold(token)
         let parts = AgentMotion.strokes(text, beat: beat, longest: 5)
         for (index, part) in parts.enumerated() {
+            let holds = await tab.webView.page("holds(ref)", ["ref": ref]).boolValue == true
             try glass.check(token)
+            guard holds else { throw Failure(text: "The keyboard left the field while Kea was typing, so it stopped there. Use read_page again before you go on.") }
             let yours = index > 0 && view.window.map { !KeyboardPlace.has(view, in: $0) } == true
             if yours || !isSeen { return try insert(parts[index...].joined(), lent: true) }
             try insert(part, lent: false)

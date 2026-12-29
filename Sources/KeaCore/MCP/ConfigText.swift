@@ -198,6 +198,14 @@ public enum ConfigText {
             let key = line.prefix { $0 != "=" }.filter { !$0.isWhitespace && $0 != "\"" }
             if line.contains("="), key == parent || key.hasPrefix(parent + ".") { throw Problem("The servers are written in one line there.") }
         }
+        // The same under the parent's own header: `[mcp_servers]` with `kea = {…}`. A second one of a name breaks the file.
+        if let range = tableRange(parent, lines) {
+            let name = table.split(separator: ".").last.map(String.init) ?? table
+            for line in lines[(range.lowerBound + 1)..<range.upperBound] where line.contains("=") {
+                let key = line.prefix { $0 != "=" }.filter { !$0.isWhitespace && $0 != "\"" && $0 != "'" }
+                if key == name || key.hasPrefix(name + ".") { throw Problem("Kea is in there already, written in one line. Take that line out first.") }
+            }
+        }
         if text.contains("\r\n") { throw Problem("The file has Windows line ends.") }
     }
 
@@ -227,14 +235,25 @@ public enum ConfigText {
         return headers[index].line..<end
     }
 
+    /// The name in `[a.b]` or `[[a.b]]`, without quotes and whatever stands behind it.
+    private static func headerName(_ text: String) -> String? {
+        var name = "", quote: Character?
+        for letter in text.drop(while: { $0 == "[" }) {
+            if let mark = quote { if letter == mark { quote = nil } else { name.append(letter) } }
+            else if letter == "]" { return name }
+            else if letter == "\"" || letter == "'" { quote = letter }
+            else if !letter.isWhitespace { name.append(letter) }
+        }
+        return nil
+    }
+
     private static func headers(_ all: [String]) -> [(line: Int, name: String)] {
         var found: [(line: Int, name: String)] = [], long: String?, open = 0
         for (number, line) in all.enumerated() {
             let text = line.trimmingCharacters(in: .whitespaces)
             if let mark = long { if text.contains(mark) { long = nil }; continue }
-            if open == 0, text.hasPrefix("["), let close = text.lastIndex(of: "]") {
-                let name = text[..<close].drop { $0 == "[" }.filter { $0 != "]" && $0 != "\"" && $0 != "'" && !$0.isWhitespace }
-                found.append((number, String(name)))
+            if open == 0, text.hasPrefix("["), let name = headerName(text) {
+                found.append((number, name))
                 continue
             }
             for mark in ["\"\"\"", "'''"] where text.components(separatedBy: mark).count == 2 { long = mark }

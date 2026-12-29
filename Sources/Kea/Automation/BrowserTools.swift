@@ -87,11 +87,23 @@ enum BrowserTools {
         return .error("This page is a check that the visitor is human (\(vendor)). Kea does not pass these for anyone. The user has been asked to pass it. Stop and tell the user you are waiting.")
     }
 
-    /// What has the keyboard in the page, if anything.
-    private static func keyboard(in tab: WebTab) async -> (String?, ElementFacts?) {
+    /// What has the keyboard in the page.
+    private enum Keyboard: Equatable {
+        /// Nothing special has it: keys go to the page as a whole.
+        case page
+        case on(String, ElementFacts)
+        /// The page did not say. That is not "nothing": no key that can press or send goes there.
+        case unknown
+
+        var facts: ElementFacts? { if case .on(_, let facts) = self { facts } else { nil } }
+        var ref: String? { if case .on(let ref, _) = self { ref } else { nil } }
+    }
+
+    private static func keyboard(in tab: WebTab) async -> Keyboard {
         let out = await tab.webView.page("keyboard()")
-        guard let ref = out["ref"]?.stringValue, let facts = out["facts"], facts.objectValue != nil else { return (nil, nil) }
-        return (ref, ElementFacts(json: facts))
+        if out["none"]?.boolValue == true { return .page }
+        guard let ref = out["ref"]?.stringValue, let facts = out["facts"], facts.objectValue != nil else { return .unknown }
+        return .on(ref, ElementFacts(json: facts))
     }
 
     private static func facts(_ ref: String, on tab: WebTab) async -> (ElementFacts?, ToolOutput?) {
@@ -406,7 +418,7 @@ enum BrowserTools {
                     try await glass.hold(token)
                     if clear { try driver.press("backspace") }
                 } else {
-                    try await driver.type(text, token)
+                    try await driver.type(text, into: ref, token)
                 }
                 try? await Task.sleep(nanoseconds: 120_000_000)
                 let now = await tab.webView.page("valueOf(ref)", ["ref": ref]).stringValue ?? ""
@@ -417,9 +429,9 @@ enum BrowserTools {
                 guard submit else { return ToolOutput("Typed into \"\(facts.name)\".") }
                 try await glass.wait(0.3, token)
                 // The form may have changed while the text went in, or the keyboard may be in something else by now.
-                let (place, last) = await keyboard(in: tab)
+                let place = await keyboard(in: tab)
                 try glass.check(token)
-                guard place == ref, let last else { return .error("The keyboard left \"\(facts.name)\" after typing, so Enter was not pressed. Use read_page again before you go on.") }
+                guard place.ref == ref, let last = place.facts else { return .error("The keyboard left \"\(facts.name)\" after typing, so Enter was not pressed. Use read_page again before you go on.") }
                 // A box without a label is called after what stands in it, and that did change.
                 var known = facts
                 known.name = last.name
@@ -479,7 +491,9 @@ enum BrowserTools {
                 let driver = PageDriver(tab: tab), glass = app.agents.glass
                 // Enter can send a form, and both of them press a button. Those are judged like the click they are.
                 let action: AgentAction? = key == "enter" ? .pressEnter : key == "space" ? .pressSpace : nil
-                let (place, first) = await keyboard(in: tab)
+                let place = await keyboard(in: tab), first = place.facts
+                let unsure = ToolOutput.error("Kea could not see what has the keyboard on this page, so the key was not pressed. Use click on the button instead.")
+                if action != nil, place == .unknown { return unsure }
                 if let action, let first {
                     switch RiskRules.assess(action, on: first) {
                     case .none: break
@@ -491,10 +505,11 @@ enum BrowserTools {
                 }
                 try await glass.hold(token)
                 // You may have been asked, and the page went on meanwhile: a yes counts for what it was asked about.
-                let (now, last) = await keyboard(in: tab)
+                let now = await keyboard(in: tab), last = now.facts
                 try glass.check(token)
                 if let action {
-                    let same = now == place && (last == first || last.map { RiskRules.assess(action, on: $0) == .none } != false)
+                    if now == .unknown { return unsure }
+                    let same = now.ref == place.ref && (last == first || last.map { RiskRules.assess(action, on: $0) == .none } != false)
                     guard same else { return .error("The keyboard is in something else on the page by now, so the key was not pressed. Use read_page again before you go on.") }
                 }
                 let before = tab.url

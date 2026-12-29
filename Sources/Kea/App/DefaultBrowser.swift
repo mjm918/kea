@@ -65,7 +65,8 @@ final class DefaultBrowser {
     }
 
     /// Has macOS ask. Keeping the other browser there counts as a "Not Now".
-    func make() {
+    /// - Parameter say: tell how it went in the window. For the menu, which is gone by then.
+    func make(say: Bool = false) {
         guard possible else { return }
         if asking { notNow() }
         trouble = nil
@@ -79,11 +80,13 @@ final class DefaultBrowser {
                 do { try await NSWorkspace.shared.setDefaultApplication(at: Bundle.main.bundleURL, toOpenURLsWithScheme: scheme) } catch { said = error }
             }
             refresh()
+            if isDefault, say { app.toast("Kea is your default browser now.") }
             guard !isDefault, let said else { return }
             // A no is an answer, not a problem.
             let outer = said as NSError, inner = outer.userInfo[NSUnderlyingErrorKey] as? NSError
             if ![outer.code, inner?.code ?? 0].contains(where: { $0 == NSUserCancelledError || $0 == -128 }) {
                 trouble = "macOS did not change it. Pick Kea in System Settings › Desktop & Dock › Default web browser."
+                if say, let trouble { app.toast(trouble) }
             }
         }
     }

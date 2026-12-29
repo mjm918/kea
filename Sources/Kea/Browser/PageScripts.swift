@@ -603,19 +603,22 @@ enum PageScripts {
         return out.join('\n');
       }
 
+      // A form hands out its fields by name: one called "querySelectorAll" takes the place of the form's own.
+      // So a form is never asked by its own methods.
+      const E = Element.prototype;
       function formFacts(el) {
         const form = el.form || el.closest('form');
         const facts = { formSubmitName: '', formHasPassword: false, formHasPayment: false, formIsSearch: false, submitsForm: false };
         if (!form) return facts;
-        const fields = Array.prototype.slice.call(form.querySelectorAll('input, textarea, select'));
+        const fields = Array.prototype.slice.call(E.querySelectorAll.call(form, 'input, textarea, select'));
         facts.formHasPassword = fields.some(function (f) { return f.type === 'password'; });
         facts.formHasPayment = fields.some(function (f) { return (f.getAttribute('autocomplete') || '').toLowerCase().indexOf('cc-') === 0; });
         const texty = fields.filter(function (f) { return f.tagName === 'TEXTAREA' || ['text', 'search', 'email', 'tel', 'url', 'number', ''].indexOf((f.type || '').toLowerCase()) >= 0; });
-        const action = (form.getAttribute('action') || '').toLowerCase();
-        facts.formIsSearch = form.getAttribute('role') === 'search' || !!form.closest('[role="search"]')
+        const action = (E.getAttribute.call(form, 'action') || '').toLowerCase();
+        facts.formIsSearch = E.getAttribute.call(form, 'role') === 'search' || !!E.closest.call(form, '[role="search"]')
           || fields.some(function (f) { return f.type === 'search'; })
           || (texty.length === 1 && (/^(q|query|search|s|k|keyword|keywords|term)$/i.test(texty[0].name || '') || /search|find|query/.test(action)));
-        const submit = form.querySelector('button[type="submit"], input[type="submit"], input[type="image"], button:not([type])');
+        const submit = E.querySelector.call(form, 'button[type="submit"], input[type="submit"], input[type="image"], button:not([type])');
         if (submit) facts.formSubmitName = labelOf(submit);
         const tag = el.tagName.toLowerCase(), type = (el.getAttribute('type') || '').toLowerCase();
         facts.submitsForm = (tag === 'button' && (type === 'submit' || type === '')) || (tag === 'input' && (type === 'submit' || type === 'image'));
@@ -694,7 +697,7 @@ enum PageScripts {
         /// What has the keyboard, if anything.
         keyboard: function () {
           const ref = this.focused();
-          return ref ? { ref: ref, facts: this.facts(ref) } : null;
+          return ref ? { ref: ref, facts: this.facts(ref) } : { none: true };
         },
         /// Brings the element into view when it is not, and says where it is and where to click it.
         /// `glide`: the page moves there in steps you can follow.
@@ -753,6 +756,13 @@ enum PageScripts {
           let el = document.activeElement;
           while (el && el.shadowRoot && el.shadowRoot.activeElement) el = el.shadowRoot.activeElement;
           return el && el !== document.body && el !== document.documentElement ? refFor(el) : null;
+        },
+        /// The keyboard is still in this field, and it takes no secret.
+        holds: function (ref) {
+          const el = byRef(ref);
+          let at = document.activeElement;
+          while (at && at.shadowRoot && at.shadowRoot.activeElement) at = at.shadowRoot.activeElement;
+          return !!el && !!at && (at === el || el.isContentEditable && el.contains(at)) && !isSecret(el) && !isSecret(at);
         },
         valueOf: function (ref) {
           const el = byRef(ref);

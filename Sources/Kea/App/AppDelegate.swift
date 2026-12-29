@@ -12,11 +12,18 @@ final class BlockMenuItem: NSMenuItem, NSMenuItemValidation {
 
     func validateMenuItem(_ menuItem: NSMenuItem) -> Bool { MainActor.assumeIsolated { check?(self) ?? true } }
 
-    convenience init(_ title: String, key: String = "", flags: NSEvent.ModifierFlags = .command, _ block: @escaping @MainActor () -> Void) {
+    /// - Parameter symbol: macOS gives its own items (About, Hide, Quit) an icon. Items next to them name theirs.
+    convenience init(_ title: String, key: String = "", flags: NSEvent.ModifierFlags = .command, symbol: String? = nil,
+                     _ block: @escaping @MainActor () -> Void) {
         self.init(title: title, action: #selector(fire), keyEquivalent: key)
         keyEquivalentModifierMask = flags
         target = self
         self.block = block
+        guard let symbol else { return }
+        image = NSImage(systemSymbolName: symbol, accessibilityDescription: nil)
+        // From macOS 27 on, menus hide the icons an app sets, but not macOS's own right beside them. 1 is "visible".
+        // By name, so that Kea also builds with an older Xcode.
+        if responds(to: Selector(("setPreferredImageVisibility:"))) { setValue(1, forKey: "preferredImageVisibility") }
     }
 
     @objc private func fire() { MainActor.assumeIsolated { block?() } }
@@ -200,13 +207,24 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
         let appMenu = NSMenu()
         appMenu.addItem(withTitle: "About Kea", action: #selector(NSApplication.orderFrontStandardAboutPanel(_:)), keyEquivalent: "")
-        appMenu.addItem(BlockMenuItem("Check for Updates…", key: "") {
+        appMenu.addItem(BlockMenuItem("Check for Updates…", key: "", symbol: "arrow.triangle.2.circlepath") {
             Task { @MainActor in await Updater.shared.check(manual: true) }
         })
         appMenu.addItem(.separator())
-        appMenu.addItem(BlockMenuItem("Settings…", key: ",") { [weak self] in self?.showSettings() })
+        appMenu.addItem(BlockMenuItem("Settings…", key: ",", symbol: "gear") { [weak self] in self?.showSettings() })
+        let everyday = BlockMenuItem("Set as Default Browser…", key: "", symbol: "globe") { [weak self] in
+            self?.showWindow()
+            DefaultBrowser.shared.make(say: true)
+        }
+        everyday.check = { item in
+            let model = DefaultBrowser.shared
+            model.refresh()
+            item.title = model.isDefault ? "Kea Is Your Default Browser" : "Set as Default Browser…"
+            return model.possible && !model.isDefault
+        }
+        appMenu.addItem(everyday)
         appMenu.addItem(.separator())
-        appMenu.addItem(BlockMenuItem("Clear Browsing Data…", key: "\u{8}", flags: [.command, .shift]) { [weak self] in
+        appMenu.addItem(BlockMenuItem("Clear Browsing Data…", key: "\u{8}", flags: [.command, .shift], symbol: "trash") { [weak self] in
             self?.showWindow()
             self?.browser.clearDataOpen = true
         })

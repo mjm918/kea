@@ -154,7 +154,13 @@ struct SyncPane: View {
         Section {
             Toggle(isOn: $sync.config.passwords) {
                 Text("Passwords, cards and passkeys")
-                Text(vaultNote)
+                Text("Sent and received while the vault is open. Each Mac keeps its own master password.")
+            }
+            if PasswordsWaiting.count > 0 {
+                SyncRow(title: "\(PasswordsWaiting.words(PasswordsWaiting.count)) from your other Mac",
+                        text: Vault.shared.state == .none ? "Choose a master password for this Mac to get them." : "Unlock your passwords to get them.") {
+                    Button(PasswordsWaiting.verb) { PasswordsWaiting.get() }.controlSize(.small)
+                }
             }
             Toggle(isOn: $sync.config.mail) {
                 Text("Mail accounts, rules and signatures")
@@ -207,15 +213,6 @@ struct SyncPane: View {
         guard let last = sync.config.last else { return "Sending what is on this Mac…" }
         let ago = Date().timeIntervalSince(last)
         return ago < 60 ? "Everything is up to date" : "Last synced \(last.formatted(.relative(presentation: .named)))"
-    }
-
-    private var vaultNote: String {
-        let waiting = sync.report.waiting["password"] ?? 0
-        switch Vault.shared.state {
-        case .none: return waiting > 0 ? "\(waiting) are waiting. Make a vault in Settings › Passwords to get them." : "Sent and received while the vault is open."
-        case .locked: return waiting > 0 ? "\(waiting) are waiting for you to unlock the vault." : "Sent and received while the vault is open."
-        case .unlocked: return "Sent and received while the vault is open. Each Mac keeps its own master password."
-        }
     }
 
     private static func day(_ date: Date) -> String {
@@ -457,8 +454,17 @@ private struct JoinSheet: View {
             case .filling:
                 busy("Getting your things", "Kea keeps a copy of how this Mac was, so you can go back.")
             case .done:
-                SheetTitle(title: "This Mac is in sync", text: "Your things are arriving now. Passwords come in when you unlock the vault here.")
-                buttons {} main: { Button("Done") { go(nil) }.buttonStyle(.borderedProminent).keyboardShortcut(.defaultAction) }
+                if PasswordsWaiting.count > 0 {
+                    SheetTitle(title: "One more step for your passwords", text: "Everything else is arriving now. "
+                        + (Vault.shared.state == .none ? "For \(PasswordsWaiting.words(PasswordsWaiting.count)), this Mac needs a master password of its own."
+                                                       : "Unlock the vault here to get \(PasswordsWaiting.words(PasswordsWaiting.count))."))
+                    buttons { Button("Later") { go(nil) }.keyboardShortcut(.cancelAction) } main: {
+                        Button(PasswordsWaiting.verb) { go(nil); PasswordsWaiting.get() }.buttonStyle(.borderedProminent).keyboardShortcut(.defaultAction)
+                    }
+                } else {
+                    SheetTitle(title: "This Mac is in sync", text: "Your things are arriving now.")
+                    buttons {} main: { Button("Done") { go(nil) }.buttonStyle(.borderedProminent).keyboardShortcut(.defaultAction) }
+                }
             case .failed(let why):
                 SheetTitle(title: "This Mac was not added", text: why)
                 buttons { Button("Cancel") { go(nil) }.keyboardShortcut(.cancelAction) } main: { Button("Try Again") { begin() }.buttonStyle(.borderedProminent).keyboardShortcut(.defaultAction) }

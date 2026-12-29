@@ -32,6 +32,8 @@ final class SyncModel {
         /// Desks and mail accounts of this Mac that go by another id in the group: here to there.
         var desks: [String: String] = [:]
         var accounts: [String: String] = [:]
+        /// Kea said once that passwords wait here, or they came in without that.
+        var passwordsAsked: Bool?
     }
 
     struct Device: Identifiable, Equatable {
@@ -354,6 +356,14 @@ final class SyncModel {
         bell.ring()
     }
 
+    /// The vault was opened for passwords that waited. Kea says when they are in.
+    func bringPasswords(_ count: Int) {
+        bringing = count
+        app.toast("Getting your passwords…")
+        syncNow()
+    }
+    @ObservationIgnored private var bringing = 0
+
     /// At once, without the pause that gathers changes.
     func syncNow() {
         hurry = true
@@ -428,6 +438,10 @@ final class SyncModel {
         await startOverWhatWasLost(engine)
         let report = try await engine.run()
         self.report = report
+        if (report.waiting["password"] ?? 0) > 0 { Vault.shared.start() } else if config.passwords, Vault.shared.state == .unlocked {
+            if devices.count > 1, config.passwordsAsked == nil { config.passwordsAsked = true }
+            if bringing > 0 { app.toast("\(PasswordsWaiting.words(bringing)) from your other Mac \(bringing == 1 ? "is" : "are") here."); bringing = 0 }
+        }
         problem = nil
         config.last = Date()
         await look(engine)

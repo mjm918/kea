@@ -107,6 +107,18 @@ struct AgentMotionTests {
         for type in ["submit", "button", "checkbox", "radio", "file", "image", "reset", "Submit"] { #expect(!field("input", type)) }
         // A button inside a text that can be edited stays a button.
         #expect(!field("button", editable: true))
+        // A button inside an editable part counts as editable to the page. It is still a button.
+        for role in ["button", "link", "menuitem", "checkbox", "switch", "tab", "option"] { #expect(!field("div", role: role, editable: true), "\(role)") }
+        #expect(field("div", role: "textbox", editable: true))
+        #expect(!field("summary", editable: true))
+    }
+
+    @Test func typingInsideAnEditablePartIsJudgedLikeTheClickItStartsWith() {
+        // Typing starts with a click. A thing inside an editable part may be a button that does not say so.
+        #expect(RiskRules.assess(.type(submit: false), on: ElementFacts(name: "Delete account", tag: "div", editable: true)) != .none)
+        #expect(RiskRules.assess(.type(submit: false), on: ElementFacts(name: "Dear all", tag: "div", editable: true)) == .none)
+        #expect(RiskRules.assess(.type(submit: false), on: ElementFacts(role: "textbox", name: "Pay to", tag: "input", type: "text", editable: true)) == .none)
+        #expect(RiskRules.assess(.type(submit: false), on: ElementFacts(role: "textbox", name: "Write a reply", tag: "div", editable: true)) == .none)
     }
 
     @Test func enterAndSpaceOnAButtonAreJudgedLikeTheClickTheyAre() {

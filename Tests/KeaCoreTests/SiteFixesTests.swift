@@ -26,6 +26,9 @@ struct SiteFixesTests {
         ("2026-01-02 03:04:05 +08", "2026-01-01T19:04:05Z"), ("2026-01-02 03:04:05 -0330", "2026-01-02T06:34:05Z"),
         ("2026-01-02 03:04 UTC", "2026-01-02T03:04:00Z"), (" 2026-01-02 03:04:05.678 UTC ", "2026-01-02T03:04:05.678Z"),
         ("2026-01-02 03:04:05.678901 +0800", "2026-01-01T19:04:05.678Z"),
+        // One digit: WebKit reads these hours off, by the Mac's own zone, when they are handed to it as they are.
+        ("2026-1-2 03:04:05 UTC", "2026-01-02T03:04:05Z"), ("2026-1-02 3:04:05 +0800", "2026-01-01T19:04:05Z"),
+        ("2026-01-2 3:04 -05", "2026-01-02T08:04:00Z"), ("2026-12-9 23:59:59 +0530", "2026-12-09T18:29:59Z"),
     ])
     func readsADateWithASpaceBeforeTheZone(text: String, same: String) throws {
         let context = try page()

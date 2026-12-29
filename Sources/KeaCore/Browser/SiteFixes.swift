@@ -19,15 +19,18 @@ public enum SiteFixes {
     /// Dates such as "2026-01-02 03:04:05 UTC" or "2026-01-02 03:04:05 +0800", the way Rails and others write
     /// them. Chrome and Firefox read them, WebKit says "Invalid Date" because of the space before the zone.
     /// Only a date WebKit could not read is looked at again; everything else is WebKit's own answer.
+    /// It is handed over with two digits everywhere: "2026-1-2 03:04:05Z" WebKit reads hours off.
     static let dates = #"""
     (function () {
       const N = Date, parse = N.parse, apply = Reflect.apply, make = Reflect.construct;
       if (!isNaN(parse('2026-01-02 03:04:05 UTC'))) return;
       const getTime = N.prototype.getTime, setTime = N.prototype.setTime, exec = RegExp.prototype.exec;
-      const spaced = /^\s*(\d{4}-\d{1,2}-\d{1,2} \d{1,2}:\d{2}(?::\d{2}(?:\.\d+)?)?) (?:(utc|gmt|z)|([+-]\d{2}(?::?\d{2})?))\s*$/i;
+      const spaced = /^\s*(\d{4})-(\d{1,2})-(\d{1,2}) (\d{1,2}):(\d{2})(?::(\d{2}(?:\.\d+)?))? (?:(?:utc|gmt|z)|([+-]\d{2})(?::?(\d{2}))?)\s*$/i;
+      function two(part) { return part.length < 2 ? '0' + part : part; }
       function again(text) {
         const m = apply(exec, spaced, [text]);
-        return m ? parse(m[1] + (m[3] || 'Z')) : NaN;
+        if (!m) return NaN;
+        return parse(m[1] + '-' + two(m[2]) + '-' + two(m[3]) + 'T' + two(m[4]) + ':' + m[5] + ':' + (m[6] || '00') + (m[7] ? m[7] + ':' + (m[8] || '00') : 'Z'));
       }
       function D(a, b, c, d, e, f, g) {
         const made = new.target;
@@ -66,18 +69,19 @@ public enum SiteFixes {
     (function () {
       if (typeof XMLHttpRequest !== 'function') return;
       const now = performance.now.bind(performance), apply = Reflect.apply, listen = EventTarget.prototype.addEventListener;
+      const start = setTimeout.bind(window), stop = clearTimeout.bind(window);
       let until = 0, timer = 0;
       const held = [];
       function leaving() { return until > 0 && now() < until; }
       function keep(tell) {
         held.push(tell);
         // The page is still here after a minute and nobody said why: it hears the truth.
-        if (!timer) timer = setTimeout(stays, 60000);
+        if (!timer) timer = start(stays, 60000);
       }
       function stays() {
         until = 0;
-        clearTimeout(timer); timer = 0;
-        for (const tell of held.splice(0)) { try { tell(); } catch (e) { setTimeout(function () { throw e; }); } }
+        stop(timer); timer = 0;
+        for (const tell of held.splice(0)) { try { tell(); } catch (e) { start(function () { throw e; }); } }
       }
       Object.defineProperty(window, Symbol.for('kea.leave'), { value: function (on) {
         // The cut comes right behind this call. What fails later than that failed by itself.
@@ -109,12 +113,19 @@ public enum SiteFixes {
 
       const ask = window.fetch;
       if (typeof ask !== 'function') return;
-      window.fetch = function fetch(input) {
-        return apply(ask, this, arguments).then(null, function (error) {
+      function quiet(answer) {
+        return answer.then(null, function (error) {
           if (!(leaving() && error instanceof TypeError)) throw error;
           return new Promise(function (_, no) { keep(function () { no(error); }); });
         });
-      };
+      }
+      window.fetch = function fetch(input) { return quiet(apply(ask, this, arguments)); };
+      // Cut off halfway, an answer fails where it is read.
+      const R = Response.prototype;
+      for (const name of ['json', 'text', 'arrayBuffer', 'blob', 'formData']) {
+        const read = R[name];
+        if (typeof read === 'function') R[name] = ({ [name]() { return quiet(apply(read, this, arguments)); } })[name];
+      }
     })();
     """#
 }

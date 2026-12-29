@@ -46,10 +46,14 @@ public struct ElementFacts: Equatable, Sendable {
         switch tag {
         case "input": !["button", "submit", "reset", "image", "checkbox", "radio", "file", "range", "color", "hidden"].contains(type.lowercased())
         case "textarea": true
-        case "button", "select", "a": false
-        default: editable
+        case "button", "select", "a", "summary", "label", "option": false
+        // Whatever lies in an editable part counts as editable too, a button in there as well.
+        default: editable && ["", "textbox", "searchbox", "combobox"].contains(role.lowercased())
         }
     }
+
+    /// Something inside an editable part, not that part itself. It may be a button that does not say so.
+    var isInsideEditable: Bool { takesText && role.isEmpty && !["input", "textarea"].contains(tag) }
 
     /// Enter or space on it is a click on it.
     /// Any part of a page can be made into a button, so everything that has the keyboard and is no text field counts.
@@ -116,6 +120,11 @@ public enum RiskRules {
             if element.tag == "iframe" || element.tag == "frame" {
                 return .needsUser("This part of the page is from another site. Kea cannot see what the key does there.")
             }
+        }
+        // To type into a thing it is clicked first.
+        if case .type = action, element.isInsideEditable {
+            let press = assess(.click, on: element)
+            if press != .none { return press }
         }
         switch action {
         case .click:

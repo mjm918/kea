@@ -23,6 +23,9 @@ struct BottomBars: View {
             if DefaultBrowser.shared.asking, quiet {
                 DefaultBrowserBar().transition(.move(edge: .bottom).combined(with: .opacity))
             }
+            if PasswordsWaiting.asking, !DefaultBrowser.shared.asking, quiet {
+                PasswordsWaitingBar().transition(.move(edge: .bottom).combined(with: .opacity))
+            }
             ForEach(trials) { record in
                 TrialBar(record: record).transition(.move(edge: .bottom).combined(with: .opacity))
             }
@@ -50,6 +53,7 @@ struct BottomBars: View {
         .animation(theme.spring, value: browser.popupNotice)
         .animation(theme.spring, value: browser.tab?.hangs)
         .animation(theme.spring, value: DefaultBrowser.shared.asking)
+        .animation(theme.spring, value: PasswordsWaiting.asking)
         .animation(theme.spring, value: Casting.shared.session?.tabID)
         .animation(theme.spring, value: Casting.shared.session?.state)
         .animation(theme.spring, value: trials.map(\.id))

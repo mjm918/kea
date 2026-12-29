@@ -229,18 +229,18 @@ enum WebAppInfo {
             WebAppInfo.openInKea(url)
             return decisionHandler(.cancel)
         }
-        if action.targetFrame?.isMainFrame == true, SiteFixes.leaves(from: webView.url, to: url, reload: action.navigationType == .reload) {
-            webView.evaluateJavaScript(SiteFixes.leaving(true), in: nil, in: .page) { _ in }
+        if action.targetFrame?.isMainFrame == true, SiteFixes.leaves(from: webView.backForwardList.currentItem?.url, to: url, reload: action.navigationType == .reload) {
+            webView.tellLeaving(true)
         }
         decisionHandler(.allow)
     }
 
     // The page stays after all: a download, or loading was stopped.
     func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) {
-        webView.evaluateJavaScript(SiteFixes.leaving(false), in: nil, in: .page) { _ in }
+        webView.loadEnded(error)
     }
     func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) {
-        webView.evaluateJavaScript(SiteFixes.leaving(false), in: nil, in: .page) { _ in }
+        webView.loadEnded(error)
     }
 
     func webView(_ webView: WKWebView, decidePolicyFor response: WKNavigationResponse, decisionHandler: @escaping @MainActor (WKNavigationResponsePolicy) -> Void) {

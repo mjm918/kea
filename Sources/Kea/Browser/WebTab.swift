@@ -918,6 +918,25 @@ extension WKWebView {
     }
 
     /// Calls one of the agent helpers (`__keaPage.name(args…)`), loading them first if needed.
+    /// Tells the page it is being left, or that it stays after all (see `SiteFixes`). Nobody waits for it:
+    /// WebKit runs it before it gets the answer that lets the new page load.
+    /// It runs among the page's own scripts, so it must not count as a click of yours: a page could open windows
+    /// with that. WebKit's usual call does count as one. Without the other call the page is told nothing.
+    func tellLeaving(_ on: Bool) {
+        let call = Selector(("_evaluateJavaScriptWithoutUserGesture:completionHandler:"))
+        guard responds(to: call) else { return }
+        perform(call, with: SiteFixes.leaving(on), with: nil)
+    }
+
+    /// A load came to nothing, so the page stays. Not when another load took its place: a second click, or ⌘R twice.
+    func loadEnded(_ error: Error) {
+        guard (error as NSError).code == NSURLErrorCancelled else { return tellLeaving(false) }
+        Task { [weak self] in
+            try? await Task.sleep(for: .milliseconds(300))
+            if let self, !self.isLoading { self.tellLeaving(false) }
+        }
+    }
+
     func page(_ call: String, _ arguments: [String: Any] = [:]) async -> JSONValue {
         await run("if (!globalThis.__keaPage) {\n" + PageScripts.agent + "\n}\nconst out = __keaPage." + call + "; return out === undefined ? null : out;", arguments)
     }
@@ -1010,14 +1029,8 @@ extension WebTab: WKNavigationDelegate, WKUIDelegate, WKDownloadDelegate {
     func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) { failed(error) }
     func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) { failed(error) }
 
-    /// Tells the page it is being left, or that it stays after all (see `SiteFixes`). Nobody waits for it:
-    /// WebKit runs it before it gets the answer that lets the new page load.
-    private func tellLeaving(_ on: Bool) {
-        webView.evaluateJavaScript(SiteFixes.leaving(on), in: nil, in: .page) { _ in }
-    }
-
     private func failed(_ error: Error) {
-        tellLeaving(false)
+        webView.loadEnded(error)
         comingBackAnswer = false
         refreshOnShow = false
         signInGiven = nil
@@ -1089,8 +1102,8 @@ extension WebTab: WKNavigationDelegate, WKUIDelegate, WKDownloadDelegate {
                 return .cancel
             }
             if action.shouldPerformDownload { return .download }
-            if action.targetFrame?.isMainFrame == true, SiteFixes.leaves(from: webView.url, to: url, reload: action.navigationType == .reload) {
-                tellLeaving(true)
+            if action.targetFrame?.isMainFrame == true, SiteFixes.leaves(from: webView.backForwardList.currentItem?.url, to: url, reload: action.navigationType == .reload) {
+                webView.tellLeaving(true)
             }
             return .allow
         }

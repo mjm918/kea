@@ -62,6 +62,8 @@ final class Vault {
         if settings.vaultTouchID, Self.canUseTouchID { keepTouchIDKey() }
         used()
         PDFSignature.moveIntoVault()
+        // Passwords from the other Macs may have waited for a vault to go in.
+        SyncModel.shared.nudge()
     }
 
     /// Opens with the master password. False when it is wrong.
