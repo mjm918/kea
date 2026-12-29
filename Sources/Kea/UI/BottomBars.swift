@@ -23,6 +23,12 @@ struct BottomBars: View {
             if let tab = browser.tab, browser.popupNotice == tab.id {
                 PopupBar(tab: tab).transition(.move(edge: .bottom).combined(with: .opacity))
             }
+            if let tab = browser.tab, tab.hangs {
+                HungPageBar(tab: tab).transition(.move(edge: .bottom).combined(with: .opacity))
+            }
+            if DefaultBrowser.shared.asking, quiet {
+                DefaultBrowserBar().transition(.move(edge: .bottom).combined(with: .opacity))
+            }
             ForEach(trials) { record in
                 TrialBar(record: record).transition(.move(edge: .bottom).combined(with: .opacity))
             }
@@ -47,9 +53,19 @@ struct BottomBars: View {
         .animation(theme.spring, value: agents.humanCheckHost)
         .animation(theme.spring, value: browser.toast)
         .animation(theme.spring, value: browser.popupNotice)
+        .animation(theme.spring, value: browser.tab?.hangs)
+        .animation(theme.spring, value: DefaultBrowser.shared.asking)
         .animation(theme.spring, value: Casting.shared.session?.tabID)
         .animation(theme.spring, value: Casting.shared.session?.state)
         .animation(theme.spring, value: trials.map(\.id))
+    }
+
+    /// Nothing else at the bottom wants the person, so a question that can wait may show.
+    private var quiet: Bool {
+        let agents = app.agents
+        return browser === app.browsers.first && !browser.ghost && browser.tab?.hangs != true && browser.popupNotice == nil
+            && app.store.trials.isEmpty && agents.approval == nil && agents.session == nil && agents.humanCheckHost == nil
+            && Casting.shared.session == nil
     }
 }
 

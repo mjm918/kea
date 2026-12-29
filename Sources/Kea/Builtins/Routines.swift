@@ -15,7 +15,11 @@ final class RoutinesModel {
     func load(from file: URL) {
         store = RoutineStore(file: file)
         routines = store?.routines ?? []
+        if store?.lost == true { SyncModel.lost(["routine"], in: AppModel.shared.supportDir) }
     }
+
+    /// The last change reached the disk.
+    var wrote: Bool { store?.wrote ?? false }
 
     func find(_ key: String) -> Routine? { store?.find(key) }
 
@@ -24,6 +28,7 @@ final class RoutinesModel {
         let saved = store?.save(routine)
         routines = store?.routines ?? []
         SpotlightIndex.shared.changed(after: 2)
+        SyncModel.shared.nudge()
         return saved
     }
 
@@ -31,6 +36,7 @@ final class RoutinesModel {
         store?.remove(routine.id)
         routines = store?.routines ?? []
         SpotlightIndex.shared.changed(after: 2)
+        SyncModel.shared.nudge()
     }
 
     /// Opens the editor with what the user asked the Assistant in this chat.

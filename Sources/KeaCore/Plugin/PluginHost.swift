@@ -298,6 +298,16 @@ public final class PluginHost {
         if let i = records.firstIndex(where: { $0.id == id }) { records[i].loaded = false }
     }
 
+    /// Puts other notes in place of what a plugin kept (they came from another device), and starts it again with them.
+    public func replaceData(_ id: String, with values: [String: JSONValue]) {
+        guard let url = dataDirectory?.appendingPathComponent(id + ".json") else { return }
+        let text = JSONValue.object(values).serialized()
+        guard text.utf8.count <= PluginStorage.limitBytes, (try? Data(text.utf8).write(to: url, options: .atomic)) != nil else { return }
+        guard record(id)?.loaded == true else { return }
+        unload(id)
+        load(id)
+    }
+
     // MARK: Failures
 
     /// A plugin that fails three times is switched off, and the user is told.

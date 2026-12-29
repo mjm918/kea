@@ -387,7 +387,10 @@ final class MailModel {
     /// - Parameter startFresh: give up on what is saved here and fetch everything from the servers again.
     func unlockAgain(startFresh: Bool = false) {
         guard let problem = lockProblem else { return }
-        if startFresh, problem == .files { MailStore.setAside(in: folder) }
+        if startFresh, problem == .files {
+            MailStore.setAside(in: folder)
+            SyncModel.lost(["mailsort", "mailread", "mailsent"], in: app.supportDir)
+        }
         (store, lockProblem) = Self.unlock(folder)
         if lockProblem == nil, started { begin() }
     }
@@ -406,7 +409,7 @@ final class MailModel {
         if let data = try? Data(contentsOf: file), let saved = try? JSONDecoder().decode(Saved.self, from: data) {
             accounts = saved.accounts
             prefs = saved.prefs
-        }
+        } else { SyncModel.lost(["mail", "mailsettings"], in: app.supportDir) }
         moveOldSignatures()
         syncPins()
         MailNotices.start()
@@ -479,14 +482,21 @@ final class MailModel {
     private func saveFile() {
         guard started else { return }
         syncPins()
+        SyncModel.shared.nudge()
         try? FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
         if let data = try? encoder.encode(Saved(accounts: accounts, prefs: prefs)) {
-            try? data.write(to: file, options: .atomic)
+            do { try data.write(to: file, options: .atomic); wrote = true } catch { wrote = false }
             try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: file.path)
         }
     }
+
+    /// The last change of the accounts or the mail settings reached the disk.
+    @ObservationIgnored private(set) var wrote = true
+
+    /// The accounts are read and being kept fresh.
+    var running: Bool { started }
 
     func account(_ id: String) -> MailAccount? { accounts.first { $0.id == id } }
 

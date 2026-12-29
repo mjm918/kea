@@ -165,6 +165,60 @@ import Testing
         #expect(h.offers(for: "giraffe", in: "w").count == 1)
     }
 
+    /// The History page: its list, its search and its Clear keep to one profile.
+    @Test func historyIsReadAndClearedByProfile() throws {
+        let h = try store()
+        let url = "https://mail.example/inbox", now = Date()
+        for (i, (desk, profile, words)) in [("Work", "w", "giraffe"), ("Home", "h", "penguin"), ("Old desk", "gone", "walrus")].enumerated() {
+            let time = now.addingTimeInterval(-7200 + Double(i))
+            h.record(url: url, title: "Mail \(desk)", desk: desk, profile: profile, time: time)
+            h.setText(url: url, title: "Mail \(desk)", text: words, profile: profile)
+            h.record(url: "https://\(profile).example/", title: "Site \(desk)", desk: desk, profile: profile, time: now.addingTimeInterval(-60 + Double(i)))
+        }
+        let known = HistoryStore.Scope.outside(["w", "h"])
+        #expect(h.recent(in: .profile("w")).map(\.desk) == ["Work", "Work"])
+        #expect(h.recent(in: known).map(\.desk) == ["Old desk", "Old desk"])
+        #expect(h.recent().count == 6)
+        #expect(h.search("mail", in: .profile("h")).map(\.desk) == ["Home"])
+        #expect(h.search("", in: .profile("h")).allSatisfy { $0.desk == "Home" })
+        if h.hasWordSearch {
+            #expect(h.search("giraffe", in: .profile("h")).isEmpty)
+            #expect(h.search("giraffe", in: .profile("w")).count == 1)
+            #expect(h.search("walrus", in: known).count == 1)
+            #expect(h.search("giraffe", in: known).isEmpty)
+        }
+
+        h.clear(since: now.addingTimeInterval(-3600), in: .profile("w"))
+        #expect(h.recent(in: .profile("w")).map(\.url) == [url])
+        #expect(h.recent().count == 5)
+        h.clear(in: .profile("w"))
+        #expect(h.recent(in: .profile("w")).isEmpty && h.recent().count == 4)
+        if h.hasWordSearch {
+            #expect(h.search("giraffe").isEmpty)
+            #expect(h.search("penguin", in: .profile("h")).count == 1)
+        }
+        h.clear(in: known)
+        #expect(h.recent().map(\.desk) == ["Home", "Home"])
+        h.clear()
+        #expect(h.count == 0 && h.search("penguin").isEmpty)
+    }
+
+    /// Clearing the pages of a desk that is gone must not hand their words to a desk that saw the same address.
+    @Test func clearedWordsDoNotPassToAnotherProfile() throws {
+        let h = try store()
+        guard h.hasWordSearch else { return }
+        let url = "https://mail.example/inbox", now = Date()
+        h.record(url: url, title: "Mail", desk: "Work", profile: "w", time: now.addingTimeInterval(-7200))
+        let old = h.record(url: url, title: "Mail", desk: "Old name", time: now.addingTimeInterval(-60))
+        h.setText(url: url, title: "Mail", text: "walrus")
+        #expect(h.search("walrus", in: .outside(["w"])).count == 1)
+        h.clear(since: now.addingTimeInterval(-30), in: .outside(["w"]))
+        #expect(h.search("walrus", in: .profile("w")).isEmpty)
+        h.delete(id: old)
+        #expect(h.search("walrus").isEmpty && h.offers(for: "walrus", in: "w").isEmpty)
+        #expect(h.recent(in: .profile("w")).count == 1)
+    }
+
     /// Words kept by an older version belong to the page's last visit. They must not pass to another profile.
     @Test func oldWordsDoNotMoveToAnotherProfile() throws {
         let h = try store()
@@ -200,5 +254,42 @@ import Testing
         guard h.hasWordSearch else { return }
         #expect(h.offers(for: "cold pressed").first?.snippet.contains("⟨") == true)
         #expect(h.offers(for: "shop").count == 1, "found by its title and by its words, shown once")
+    }
+}
+
+@Suite struct HistorySyncTests {
+    private func store() throws -> HistoryStore {
+        try HistoryStore(path: FileManager.default.temporaryDirectory.appendingPathComponent("kea-history-\(UUID().uuidString)/history.sqlite"))
+    }
+
+    @Test func anHourGoesAcrossAndBack() throws {
+        let one = try store(), two = try store()
+        let start = Date(timeIntervalSince1970: 1_800_000_000)
+        one.record(url: "https://a.com/", title: "A", desk: "Work", profile: "main", time: start.addingTimeInterval(1.2345))
+        one.record(url: "https://b.com/", title: "B", desk: "Work", profile: "x", time: start.addingTimeInterval(700))
+        one.record(url: "https://c.com/", title: "C", desk: "Work", profile: "x", time: start.addingTimeInterval(5000))
+        two.setText(url: "https://z.com/", title: "Z", text: "zebra words")
+        two.record(url: "https://z.com/", title: "Z", desk: "Home", time: start.addingTimeInterval(30))
+        let hours = one.hours(since: start.addingTimeInterval(-10))
+        #expect(hours.count == 2)
+        for (hour, visits) in hours { two.setHour(hour, visits.objectValue ?? [:]) }
+        // The same on both, and what was only on the second is gone: it was made like the first.
+        #expect(two.hours(since: start.addingTimeInterval(-10)) == hours)
+        #expect(two.search("zebra").isEmpty)
+        #expect(two.recent().map(\.title) == ["C", "B", "A"])
+        // Again changes nothing.
+        let ids = two.recent().map(\.id)
+        for (hour, visits) in hours { two.setHour(hour, visits.objectValue ?? [:]) }
+        #expect(two.recent().map(\.id) == ids)
+        two.setHour(HistoryStore.hour(start), [:])
+        #expect(two.recent().map(\.title) == ["C"])
+    }
+
+    @Test func aCopyHoldsEverything() throws {
+        let one = try store()
+        one.record(url: "https://a.com/", title: "It's", desk: "Work")
+        let file = FileManager.default.temporaryDirectory.appendingPathComponent("kea's copy \(UUID().uuidString).sqlite")
+        #expect(one.copy(to: file))
+        #expect(try HistoryStore(path: file).recent().first?.title == "It's")
     }
 }

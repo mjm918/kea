@@ -33,21 +33,29 @@ final class Vault {
             file = read
             state = .locked
         } else {
-            state = .none
+            // While the screen is locked, the Mac does not let anyone read the file. That is not "no vault":
+            // a new one would take its place. It is read when the person unlocks it.
+            state = unreadable ? .locked : .none
         }
         watchForSleep()
     }
+
+    /// The vault is there, but the Mac does not hand it out right now.
+    private var unreadable: Bool { FileManager.default.fileExists(atPath: fileURL.path) && (try? Data(contentsOf: fileURL)) == nil }
 
     // MARK: Opening and closing
 
     /// Makes the vault, with what was saved before it in the Keychain.
     func create(password: String) throws {
+        // Never over one that is there.
+        guard !unreadable else { throw CocoaError(.fileWriteFileExists) }
         let earlier = Self.legacyLogins()
         let made = try VaultCrypto.create(password: password, contents: VaultContents(items: earlier))
         file = made.file
         key = made.key
         contents = VaultContents(items: earlier)
         try writeFile()
+        SyncModel.lost(["password", "vault"], in: AppModel.shared.supportDir)
         state = .unlocked
         Keychain.write("logins", "")
         legacyChecked = false
@@ -67,6 +75,7 @@ final class Vault {
         if settings.vaultTouchID, Self.canUseTouchID { keepTouchIDKey() }
         used()
         PDFSignature.moveIntoVault()
+        SyncModel.shared.nudge()
         return true
     }
 
@@ -92,6 +101,7 @@ final class Vault {
         notePasskeySites()
         used()
         PDFSignature.moveIntoVault()
+        SyncModel.shared.nudge()
         return true
     }
 
@@ -207,12 +217,47 @@ final class Vault {
         return result
     }
 
-    private func persist() {
+    /// Items from another device, as they are: `updated` stays theirs. It does not count as using the vault, so the
+    /// vault still locks itself on time.
+    /// - Returns: false when nothing could be written (while the screen is locked, the Mac lets nobody). Then
+    ///   nothing is taken: an item that is only in memory would look deleted after a restart.
+    func take(items: [VaultItem], gone: Set<String>) -> Bool {
+        guard state == .unlocked else { return false }
+        var next = contents.items.filter { !gone.contains($0.id) }
+        for item in items { if let i = next.firstIndex(where: { $0.id == item.id }) { next[i] = item } else { next.append(item) } }
+        guard next != contents.items else { return true }
+        return take { $0.items = next }
+    }
+
+    func take(neverSave: [String], signature: String?) -> Bool {
+        guard state == .unlocked else { return false }
+        guard Set(neverSave) != Set(contents.neverSave) || signature != contents.signature else { return true }
+        return take { $0.neverSave = neverSave; $0.signature = signature }
+    }
+
+    private func take(_ change: (inout VaultContents) -> Void) -> Bool {
+        let had = contents, hadFile = file, hadWrote = wrote
+        change(&contents)
+        persist(quiet: true)
+        guard !wrote else { return true }
+        contents = had
+        file = hadFile
+        wrote = hadWrote
+        return false
+    }
+
+    /// The last change reached the disk.
+    @ObservationIgnored private(set) var wrote = true
+
+    private func persist(quiet: Bool = false) {
+        wrote = false
         guard let key, let file, let next = try? VaultCrypto.write(contents, into: file, key: key) else { return }
         self.file = next
-        try? writeFile()
+        if (try? writeFile()) != nil { wrote = true }
         notePasskeySites()
+        guard !quiet else { return }
         used()
+        SyncModel.shared.nudge()
     }
 
     /// Kea's passkeys by site and id (the id is what a site itself hands out when it asks for a sign-in), kept

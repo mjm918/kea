@@ -630,6 +630,47 @@ public final class MailStore: @unchecked Sendable {
         }
     }
 
+    // MARK: Sync
+
+    /// A mail as other devices can know it too: by its Message-ID, not by the number it has here.
+    public struct SyncMail: Equatable, Sendable {
+        public var id: Int64
+        public var account: String
+        public var messageID: String
+        public var date: Date
+        public var size: Int
+        public var kind: String
+        /// "s" read, "f" flagged, "a" answered.
+        public var marks: String
+    }
+
+    private func syncMail(_ clause: String, _ args: [Any]) -> [SyncMail] {
+        queryRows("SELECT id, account, message_id, date, size, kind, seen, flagged, answered FROM messages WHERE message_id != '' AND " + clause, args).map { row in
+            SyncMail(id: int(row[0]), account: text(row[1]), messageID: text(row[2]), date: Date(timeIntervalSince1970: row[3] as? Double ?? 0),
+                     size: Int(int(row[4])), kind: text(row[5]),
+                     marks: (int(row[6]) > 0 ? "s" : "") + (int(row[7]) > 0 ? "f" : "") + (int(row[8]) > 0 ? "a" : ""))
+        }
+    }
+
+    /// Every mail of an account in one sort of folder, or in all but the trash.
+    public func syncMail(account: String, role: String? = nil) -> [SyncMail] {
+        lock.lock(); defer { lock.unlock() }
+        if let role { return syncMail("account = ? AND role = ? AND has_body = 1", [account, role]) }
+        return syncMail("account = ? AND role NOT IN ('trash', 'drafts', 'sent')", [account])
+    }
+
+    /// Mail the person put in a group by hand.
+    public func syncSorted() -> [SyncMail] {
+        lock.lock(); defer { lock.unlock() }
+        return syncMail("kind_by = 'you'", [])
+    }
+
+    /// The mail that has this Message-ID, in every folder it is in.
+    public func syncFind(account: String, messageID: String) -> [SyncMail] {
+        lock.lock(); defer { lock.unlock() }
+        return syncMail("account = ? AND message_id = ?", [account, messageID])
+    }
+
     /// Who decided the kind of a mail.
     public func kindBy(_ id: Int64) -> String {
         lock.lock(); defer { lock.unlock() }

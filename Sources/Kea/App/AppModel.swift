@@ -110,6 +110,9 @@ struct AppSettings: Codable, Equatable {
     var aiJobs: [String: String] = [:]
     /// The provider the Assistant runs on. Empty for Claude, with the model picked in `model`.
     var assistantWith = ""
+    /// How often you said "Not Now" to Kea as the default browser, and when (seconds since 1970).
+    var defaultAskTimes = 0
+    var defaultAskLast: Double = 0
 
     init() {}
 
@@ -140,6 +143,8 @@ struct AppSettings: Codable, Equatable {
         autoUpdate = try c.decodeIfPresent(Bool.self, forKey: .autoUpdate) ?? true
         lastUpdateCheck = try c.decodeIfPresent(Double.self, forKey: .lastUpdateCheck) ?? 0
         installedSamples = try c.decodeIfPresent(Bool.self, forKey: .installedSamples) ?? false
+        defaultAskTimes = try c.decodeIfPresent(Int.self, forKey: .defaultAskTimes) ?? 0
+        defaultAskLast = try c.decodeIfPresent(Double.self, forKey: .defaultAskLast) ?? 0
         removedWordCount = try c.decodeIfPresent(Bool.self, forKey: .removedWordCount) ?? false
         pageAccess = try c.decodeIfPresent([String: String].self, forKey: .pageAccess) ?? [:]
         sitePermissions = try c.decodeIfPresent([String: String].self, forKey: .sitePermissions) ?? [:]
@@ -226,7 +231,11 @@ struct SavedState: Codable {
 /// The API key lives in the Mac's Keychain, never in a settings file.
 enum Keychain {
     /// A test profile (KEA_HOME set) keeps its own entries, so it never reads the real key or asks for it.
-    private static let service = AppInfo.bundleID + ((ProcessInfo.processInfo.environment["KEA_HOME"] ?? "").isEmpty ? "" : ".test")
+    /// Each has its own: two of them can sync with each other.
+    private static let service: String = {
+        let home = ProcessInfo.processInfo.environment["KEA_HOME"] ?? ""
+        return AppInfo.bundleID + (home.isEmpty ? "" : ".test." + URL(fileURLWithPath: home).lastPathComponent)
+    }()
 
     private static func query(_ account: String) -> [String: Any] {
         [kSecClass as String: kSecClassGenericPassword, kSecAttrService as String: service, kSecAttrAccount as String: account]
@@ -376,11 +385,13 @@ final class AppModel: BrowserServices {
         guard !started else { return }
         started = true
         try? FileManager.default.createDirectory(at: supportDir, withIntermediateDirectories: true)
+        SyncBackup.restoreIfAsked(in: supportDir)
         if let data = try? Data(contentsOf: supportDir.appendingPathComponent("settings.json")),
            let saved = try? JSONDecoder().decode(AppSettings.self, from: data) {
             settings = saved
-        }
+        } else { SyncModel.lost(["settings"], in: supportDir) }
         refreshAPIKeyState()
+        if !FileManager.default.fileExists(atPath: supportDir.appendingPathComponent("History.sqlite").path) { SyncModel.lost(["history"], in: supportDir) }
         history = try? HistoryStore(path: supportDir.appendingPathComponent("History.sqlite"))
         SpotlightIndex.shared.changed(after: 8)
 
@@ -429,6 +440,7 @@ final class AppModel: BrowserServices {
 
         Builtins.register(in: host, enabled: settings.pluginEnabled)
         store.loadInstalled(enabled: settings.pluginEnabled)
+        DefaultBrowser.shared.start(first: !settings.installedSamples)
         if !settings.installedSamples, !safeMode {
             settings.installedSamples = true
             Builtins.installSamples(into: store)
@@ -447,6 +459,7 @@ final class AppModel: BrowserServices {
         mcp.authorize = { [weak self] name in await self?.agents.authorize(agent: name) ?? false }
         applyMCPSetting()
         save()
+        if !safeMode { SyncModel.shared.start() }
     }
 
     func applyMCPSetting() {
@@ -609,6 +622,7 @@ final class AppModel: BrowserServices {
         }
         if desks.isEmpty {
             desks.append(Desk(id: UUID().uuidString, name: "Personal", symbol: "house", usesDefaultStore: true))
+            SyncModel.lost(["desk", "settings"], in: supportDir)
         }
         trails.keepOnly(Set(desks.flatMap { $0.tabs.map(\.trailKey) }))
         // Visits from before Kea noted the profile. A name that two profiles have tells nothing.
@@ -652,7 +666,8 @@ final class AppModel: BrowserServices {
     }
 
     /// Deletes a desk with its tabs and its logins. The main logins stay while another desk (the Agents desk) still uses them.
-    func deleteDesk(_ desk: Desk) {
+    /// - Parameter keepLogins: what sites keep in the main store stays, also when no desk uses it now.
+    func deleteDesk(_ desk: Desk, keepLogins: Bool = false) {
         guard desks.count > 1, let index = desks.firstIndex(where: { $0.id == desk.id }) else { return }
         for tab in desk.tabs { WebInspector.close(tab); tab.webView.stopLoading(); tab.host.removeFromSuperview() }
         desk.tabs.removeAll()
@@ -660,7 +675,7 @@ final class AppModel: BrowserServices {
         for window in browsers where window.deskID == desk.id { window.switchDesk(desks[max(0, index - 1)]) }
         if desk.usesDefaultStore {
             // Personal (or the first desk) kept the main logins: they go too, unless another desk shares them.
-            if !desks.contains(where: \.usesDefaultStore) {
+            if !keepLogins, !desks.contains(where: \.usesDefaultStore) {
                 let store = WKWebsiteDataStore.default()
                 Task { await store.removeData(ofTypes: WKWebsiteDataStore.allWebsiteDataTypes(), modifiedSince: .distantPast) }
             }
@@ -738,12 +753,16 @@ final class AppModel: BrowserServices {
 
     /// `everyTrail`: at quit, every open tab's way back and forward is written afresh, so each page comes
     /// back where it was scrolled to.
-    func saveNow(everyTrail: Bool = false) {
-        guard started else { return }
+    /// - Returns: whether it reached the disk.
+    @discardableResult
+    func saveNow(everyTrail: Bool = false) -> Bool {
+        guard started else { return true }
+        saveTask?.cancel()
         SpotlightIndex.shared.changed()
+        SyncModel.shared.nudge()
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes]
-        try? encoder.encode(settings).write(to: supportDir.appendingPathComponent("settings.json"), options: .atomic)
+        let kept: Void? = try? encoder.encode(settings).write(to: supportDir.appendingPathComponent("settings.json"), options: .atomic)
         var state = SavedState()
         state.pinTabs = true
         // The first window is the one that comes back next time.
@@ -772,8 +791,13 @@ final class AppModel: BrowserServices {
                 if let trail = tab.trail() { trails.write(tab.trailKey, trail) }
             }
         }
-        try? encoder.encode(state).write(to: supportDir.appendingPathComponent("state.json"), options: .atomic)
+        let keptState: Void? = try? encoder.encode(state).write(to: supportDir.appendingPathComponent("state.json"), options: .atomic)
+        wrote = kept != nil && keptState != nil
+        return wrote
     }
+
+    /// The last change of settings and desks reached the disk.
+    @ObservationIgnored private(set) var wrote = true
 
     // MARK: What plugins can ask the browser
 

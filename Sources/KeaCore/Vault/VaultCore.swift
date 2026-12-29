@@ -58,6 +58,8 @@ public struct VaultItem: Codable, Identifiable, Equatable, Sendable {
     public struct OldPassword: Codable, Equatable, Sendable {
         public var password: String
         public var changed: Date
+
+        public init(password: String, changed: Date) { self.password = password; self.changed = changed }
     }
 
     public init(kind: Kind, name: String) { self.kind = kind; self.name = name }

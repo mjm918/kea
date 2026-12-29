@@ -45,6 +45,8 @@
 	<string>Kea</string>
 	<key>CFBundleIconFile</key>
 	<string>Kea</string>
+	<key>CFBundleIconName</key>
+	<string>Kea</string>
 	<key>CFBundleIdentifier</key>
 	<string>app.kea.desktop</string>
 	<key>CFBundleInfoDictionaryVersion</key>
@@ -54,7 +56,7 @@
 	<key>CFBundlePackageType</key>
 	<string>APPL</string>
 	<key>CFBundleShortVersionString</key>
-	<string>0.5.3</string>
+	<string>0.6.0</string>
 	<key>CFBundleURLTypes</key>
 	<array>
 		<dict>

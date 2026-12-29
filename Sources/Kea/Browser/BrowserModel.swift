@@ -80,6 +80,8 @@ final class BrowserModel {
     var inspectPinned: InspectBox?
     /// What History searches for when it opens (from a kea://history link).
     var historyQuery = ""
+    /// The History sheet shows the pages of desks that are gone, not those of the desk you are on.
+    var historyOfGoneDesks = false
     /// The panel open under the page, like Dev View, and how tall it is.
     var bottomPanel: String?
     var bottomHeight: CGFloat = 240

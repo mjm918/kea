@@ -22,6 +22,9 @@ public final class PluginStore {
     /// Ids of plugins that are loaded on trial right now.
     public private(set) var trials: [String] = []
 
+    /// A kept plugin's folder that could not be read at launch.
+    @ObservationIgnored public private(set) var unreadable = false
+
     @ObservationIgnored public let root: URL
     @ObservationIgnored public let host: PluginHost
     /// App state saved with each history point (which plugins are on, which look is in use).
@@ -53,7 +56,10 @@ public final class PluginStore {
     /// Registers every kept plugin. `enabled` says which ones the user had switched on.
     public func loadInstalled(enabled: [String: Bool] = [:]) {
         for dir in ((try? fm.contentsOfDirectory(at: pluginsDir, includingPropertiesForKeys: nil)) ?? []).sorted(by: { $0.path < $1.path }) {
-            guard let (manifest, origin) = read(dir) else { continue }
+            guard let (manifest, origin) = read(dir) else {
+                if !dir.lastPathComponent.hasPrefix(".") { unreadable = true }
+                continue
+            }
             host.register(manifest, origin: origin, directory: dir, enabled: enabled[manifest.id])
         }
     }

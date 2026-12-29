@@ -23,6 +23,12 @@ enum DebugTools {
         let value = input["value"]?.stringValue ?? ""
         switch input["do"]?.stringValue ?? "" {
         case "hand_back": app.agents.handBack()
+        case "default_browser":  // "ask", "hide", "no" (as Not Now) or "" for how it is. Never changes the Mac's default.
+            let ask = DefaultBrowser.shared
+            if value == "ask" { ask.testAsk(true) } else if value == "hide" { ask.testAsk(false) } else if value == "no" { ask.notNow() } else { ask.refresh() }
+            return ToolOutput("asking=\(ask.asking) default=\(ask.isDefault) now=\(ask.current) possible=\(ask.possible) times=\(app.settings.defaultAskTimes)")
+        case "sync": return await SyncDebug.run(value)
+        case "ui_parts": return await SyncDebug.parts(value)
         case "plugin_page":  // a plugin's page, by its id ("user.kanban/page")
             app.openPluginPage(value)
             return ToolOutput("page=\(app.browser.tab?.pluginPage ?? "-") title=\(app.browser.tab?.title ?? "-") pages=\(app.host.registry.panels(.page).map(\.0.id))")
@@ -399,6 +405,7 @@ enum DebugTools {
             let shown = browser.tab.map { "\($0.title.prefix(18))\($0.pinID != nil ? " (pin)" : "")\($0.isStartPage ? " (start)" : "")" } ?? "none"
             return ToolOutput("desk=\(browser.desk.name) shown=\(shown) tabs=[\(tabs.joined(separator: " | "))] pins=\(browser.desk.pinned.count)")
         case "history": app.browser.historyOpen = value != "close"
+        case "history_gone": app.browser.historyOfGoneDesks = value != "no"
         case "ghost": app.browser.toggleGhost()
         case "import": app.browser.importOpen = value != "close"
         case "click_at":
@@ -1697,7 +1704,8 @@ enum DebugTools {
             let value = asked.first ?? value
             let websOnTop = asked.count > 2 && asked[2] == "webs"
             let picked = asked.count > 1 && !asked[1].isEmpty ? NSApp.windows.first { $0.isVisible && $0.title.localizedCaseInsensitiveContains(asked[1]) } : app.browser.window
-            guard let window = picked, let view = window.contentView?.superview ?? window.contentView,
+            // "path|Settings|sheet" draws the sheet that hangs on that window.
+            guard let window = asked.last == "sheet" ? picked?.attachedSheet : picked, let view = window.contentView?.superview ?? window.contentView,
                   let bitmap = view.bitmapImageRepForCachingDisplay(in: view.bounds) else { return .error("No window") }
             view.cacheDisplay(in: view.bounds, to: bitmap)
             let image = NSImage(size: view.bounds.size)
@@ -1706,7 +1714,8 @@ enum DebugTools {
             func find(_ v: NSView) { if let web = v as? WKWebView, !web.isHiddenOrHasHiddenAncestor, web.window != nil { webs.append(web) } else { v.subviews.forEach(find) } }
             find(view)
             var shots: [(NSRect, NSImage)] = []
-            for web in webs {
+            // A page that does not answer never gives its picture.
+            for web in webs where web !== app.browser.tab?.webView || app.browser.tab?.hangs == false {
                 let config = WKSnapshotConfiguration()
                 config.afterScreenUpdates = false
                 if let shot = try? await web.takeSnapshot(configuration: config) { shots.append((web.convert(web.bounds, to: view), shot)) }
@@ -1905,6 +1914,27 @@ enum DebugTools {
             guard let tab = app.browser.tab else { return .error("No tab") }
             let found = await tab.refreshBotCheck()
             return ToolOutput("\(found) | \(tab.title) | \(tab.url?.host ?? "-")")
+        case "read_screen":
+            // Reads the page the way VoiceOver and other apps do, a few times. Then: did the page still answer?
+            guard let tab = app.browser.tab else { return .error("No tab") }
+            for _ in 0..<(Int(value) ?? 4) {
+                for one in tab.webView.accessibilityChildren() ?? [] { _ = (one as AnyObject).accessibilityChildren?() }
+                try? await Task.sleep(for: .milliseconds(500))
+            }
+            var answered = false
+            Task { answered = await tab.webView.run("return document.readyState").stringValue != nil }
+            for _ in 0..<40 where !answered { try? await Task.sleep(for: .milliseconds(100)) }
+            return ToolOutput("answers=\(answered) hangs=\(tab.hangs)")
+        case "press_page":
+            // A press handed straight to the page: in a window at the back, the Mac keeps the first click for itself.
+            guard let tab = app.browser.tab, let window = tab.webView.window else { return .error("No page") }
+            for type in [NSEvent.EventType.leftMouseDown, .leftMouseUp] {
+                guard let event = NSEvent.mouseEvent(with: type, location: tab.webView.convert(NSPoint(x: 200, y: 200), to: nil), modifierFlags: [], timestamp: ProcessInfo.processInfo.systemUptime,
+                                                     windowNumber: window.windowNumber, context: nil, eventNumber: 0, clickCount: 1, pressure: 1) else { continue }
+                if type == .leftMouseDown { tab.webView.mouseDown(with: event) } else { tab.webView.mouseUp(with: event) }
+            }
+        case "end_page_reload":
+            app.browser.tab?.reloadHungPage()
         case "page_js", "kea_js":  // a test script, in the page's world or Kea's
             guard let tab = app.browser.tab else { return .error("No tab") }
             let result = await tab.webView.run(value, world: input["do"]?.stringValue == "page_js" ? .page : PageWorld.kea)

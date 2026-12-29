@@ -61,7 +61,8 @@ if [ "$EXT_MODE" != off ]; then
 fi
 # Bundled plugins, if any: each in its own folder.
 if [ -d Plugins ]; then find Plugins -mindepth 1 -maxdepth 1 -type d -exec cp -R {} "$APP/Contents/Resources/Plugins/" \; ; fi
-if [ -f Resources/Kea.icns ]; then cp Resources/Kea.icns "$APP/Contents/Resources/Kea.icns"; fi
+# The icon. Made by scripts/make-icon.sh.
+cp Resources/Assets.car Resources/Kea.icns "$APP/Contents/Resources/"
 
 # Signing refuses files that carry Finder data. Some synced folders add it to the app folder.
 xattr -cr "$APP" 2>/dev/null || true

@@ -24,6 +24,7 @@ enum SettingsWindow {
         Pane(id: "general", title: "General", symbol: "gearshape.fill", words: "search engine new tab google start page colours version updates update install"),
         Pane(id: "looks", title: "Looks", symbol: "paintbrush.fill", words: "theme look glass colour color dark light"),
         Pane(id: "plugins", title: "Plugins", symbol: "puzzlepiece.extension.fill", words: "features history go back remove"),
+        Pane(id: "sync", title: "Sync", symbol: "arrow.triangle.2.circlepath", words: "sync devices macs other computer icloud backup recovery words server share same everywhere"),
         Pane(id: "agents", title: "Agents", symbol: "point.3.filled.connected.trianglepath.dotted", words: "mcp claude code codex cursor connect disconnect terminal"),
         Pane(id: "assistant", title: "AI", symbol: "sparkle", words: "assistant claude api key model effort opus sonnet haiku providers openai gemini google openrouter ollama lm studio local custom server jobs"),
         Pane(id: "passwords", title: "Passwords", symbol: "key.fill", words: "passwords logins sign in accounts keychain import csv"),
@@ -81,6 +82,7 @@ private struct SettingsRoot: View {
                 switch current.id {
                 case "looks": LooksPane()
                 case "plugins": PluginsPane()
+                case "sync": SyncPane()
                 case "agents": AgentsPane()
                 case "assistant": AIPane()
                 case "blocking": BlockingPane()
@@ -159,6 +161,7 @@ private struct GeneralPane: View {
     var body: some View {
         @Bindable var app = app
         Form {
+            DefaultBrowserRow()
             Picker("Search with", selection: $app.settings.searchTemplate) {
                 ForEach(AppSettings.searchEngines, id: \.template) { Text($0.name).tag($0.template) }
             }

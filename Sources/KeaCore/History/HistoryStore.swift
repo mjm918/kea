@@ -57,7 +57,16 @@ public final class HistoryStore: @unchecked Sendable {
         lock.lock(); defer { lock.unlock() }
         guard !queryRows("SELECT 1 FROM visits WHERE profile = '' LIMIT 1", []).isEmpty else { return }
         exec("BEGIN")
-        for (desk, profile) in profiles { run("UPDATE visits SET profile = ? WHERE profile = '' AND desk = ?", [profile, desk]) }
+        let marked = !queryRows("SELECT 1 FROM page_profiles WHERE profile = '' LIMIT 1", []).isEmpty
+        for (desk, profile) in profiles {
+            if marked, hasWordSearch {
+                run("""
+                    UPDATE page_profiles SET profile = ? WHERE profile = '' AND page IN
+                    (SELECT rowid FROM pages WHERE url IN (SELECT url FROM visits WHERE profile = '' AND desk = ?))
+                    """, [profile, desk])
+            }
+            run("UPDATE visits SET profile = ? WHERE profile = '' AND desk = ?", [profile, desk])
+        }
         exec("COMMIT")
     }
 
@@ -149,16 +158,41 @@ public final class HistoryStore: @unchecked Sendable {
         run("DELETE FROM visits WHERE id = ?", [id])
         // The words go once no visit to the page is left, in the profile they were seen in.
         let left = Set(queryRows("SELECT DISTINCT profile FROM visits WHERE url = ?", [url]).compactMap { $0[0] as? String })
-        for page in pageRows(url) where page.profile.isEmpty ? left.isEmpty : !left.contains(page.profile) { dropPage(page.row) }
+        for page in pageRows(url) where !left.contains(page.profile) { dropPage(page.row) }
     }
 
-    /// Clears visits since a time, or all of them.
-    public func clear(since: Date? = nil) {
+    /// Whose pages to read or clear.
+    public enum Scope: Sendable, Equatable {
+        case all
+        /// Those seen in one profile.
+        case profile(String)
+        /// Those of none of these profiles: their desk was deleted, or had another name before Kea noted the profile.
+        case outside([String])
+
+        /// The rest of a WHERE, for the column (or the words) that says the profile.
+        fileprivate func sql(_ column: String = "profile") -> String {
+            switch self {
+            case .all: ""
+            case .profile: " AND \(column) = ?"
+            case .outside(let known): " AND \(column) NOT IN (\(known.map { _ in "?" }.joined(separator: ", ")))"
+            }
+        }
+        fileprivate var args: [Any] {
+            switch self {
+            case .all: []
+            case .profile(let one): [one]
+            case .outside(let known): known
+            }
+        }
+    }
+
+    /// Clears visits since a time, or all of them. With a scope, only those in it: the others keep theirs.
+    public func clear(since: Date? = nil, in scope: Scope = .all) {
         lock.lock(); defer { lock.unlock() }
-        if let since {
-            let time = since.timeIntervalSince1970
-            if hasWordSearch { ownOldPages("url IN (SELECT url FROM visits WHERE time >= ?)", [time]) }
-            run("DELETE FROM visits WHERE time >= ?", [time])
+        if since != nil || scope != .all {
+            let time = since?.timeIntervalSince1970 ?? 0
+            if hasWordSearch { ownOldPages("url IN (SELECT url FROM visits WHERE time >= ?\(scope.sql()))", [time] + scope.args) }
+            run("DELETE FROM visits WHERE time >= ?\(scope.sql())", [time] + scope.args)
             if hasWordSearch {
                 run("DELETE FROM pages WHERE url NOT IN (SELECT url FROM visits)", [])
                 run("""
@@ -167,6 +201,8 @@ public final class HistoryStore: @unchecked Sendable {
                     """, [])
                 run("DELETE FROM page_profiles WHERE page NOT IN (SELECT rowid FROM pages)", [])
             }
+            // All of a profile: nothing of it stays in the file's free space either.
+            if since == nil { exec("VACUUM") }
         } else {
             run("DELETE FROM visits", [])
             run("DELETE FROM page_profiles", [])
@@ -178,16 +214,83 @@ public final class HistoryStore: @unchecked Sendable {
     /// Notes whose words the older pages hold, while the visits that tell are still there.
     private func ownOldPages(_ clause: String, _ args: [Any]) {
         for row in queryRows("SELECT rowid, \(Self.pageOwner) FROM pages WHERE \(clause)", args) {
-            if let page = row[0] as? Int64, let profile = row[1] as? String { own(page, by: profile) }
+            if let page = row[0] as? Int64, let profile = row[1] as? String {
+                run("INSERT OR REPLACE INTO page_profiles(page, profile) VALUES(?, ?)", [page, profile])
+            }
         }
+    }
+
+    // MARK: Sync
+
+    /// Hours since 1970, as text: what the visits of one hour go under when History syncs.
+    public static func hour(_ time: Date) -> String { String(Int(time.timeIntervalSince1970 / 3600)) }
+
+    /// Another number after every change.
+    public var changes: Int {
+        lock.lock(); defer { lock.unlock() }
+        return Int(sqlite3_total_changes(db))
+    }
+
+    /// The visits since a time, by hour, and in each hour by moment and address: `["title", "desk's name", "profile"]`.
+    public func hours(since: Date) -> [String: JSONValue] {
+        lock.lock(); defer { lock.unlock() }
+        var out: [String: [String: JSONValue]] = [:]
+        // Whole hours only: part of one would look as if the rest of it was deleted.
+        let start = (since.timeIntervalSince1970 / 3600).rounded(.down) * 3600
+        for row in queryRows("SELECT time, url, title, desk, profile FROM visits WHERE time >= ?", [start]) {
+            guard let time = row[0] as? Double, let url = row[1] as? String else { continue }
+            let texts = row[2...4].map { JSONValue.string($0 as? String ?? "") }
+            out[String(Int(time / 3600)), default: [:]][Self.moment(time, url)] = .array(texts)
+        }
+        return out.mapValues { .object($0) }
+    }
+
+    private static func moment(_ time: Double, _ url: String) -> String { "\(Int((time * 1000).rounded())) \(url)" }
+
+    /// Makes one hour just as it is in `visits`: what is not in it goes, what is missing is added.
+    /// - Parameter seen: when the pages here were read for this. What was visited after that stays.
+    public func setHour(_ hour: String, _ visits: [String: JSONValue], seen: Date = .distantFuture) {
+        guard let number = Int(hour) else { return }
+        lock.lock(); defer { lock.unlock() }
+        exec("BEGIN")
+        defer { exec("COMMIT") }
+        var missing = visits
+        for row in queryRows("SELECT id, time, url, title, desk, profile FROM visits WHERE time >= ? AND time < ?", [Double(number) * 3600, Double(number + 1) * 3600]) {
+            guard let id = row[0] as? Int64, let time = row[1] as? Double, let url = row[2] as? String else { continue }
+            guard let want = missing.removeValue(forKey: Self.moment(time, url)) else {
+                if time >= seen.timeIntervalSince1970 { continue }
+                if hasWordSearch { ownOldPages("url = ?", [url]) }
+                run("DELETE FROM visits WHERE id = ?", [id])
+                let left = Set(queryRows("SELECT DISTINCT profile FROM visits WHERE url = ?", [url]).compactMap { $0[0] as? String })
+                for page in pageRows(url) where !left.contains(page.profile) { dropPage(page.row) }
+                continue
+            }
+            let texts = (0..<3).map { want[$0]?.stringValue ?? "" }
+            if texts != row[3...5].map({ $0 as? String ?? "" }) {
+                run("UPDATE visits SET title = ?, desk = ?, profile = ? WHERE id = ?", [texts[0], texts[1], texts[2], id])
+            }
+        }
+        for (key, value) in missing {
+            guard let space = key.firstIndex(of: " "), let ms = Int(key[..<space]) else { continue }
+            let url = String(key[key.index(after: space)...])
+            run("INSERT INTO visits(url, title, host, desk, time, profile) VALUES(?, ?, ?, ?, ?, ?)",
+                [url, value[0]?.stringValue ?? "", URL(string: url)?.host ?? "", value[1]?.stringValue ?? "", Double(ms) / 1000, value[2]?.stringValue ?? ""])
+        }
+    }
+
+    /// A whole copy of the file, while it is in use.
+    public func copy(to file: URL) -> Bool {
+        lock.lock(); defer { lock.unlock() }
+        try? FileManager.default.removeItem(at: file)
+        return exec("VACUUM INTO '\(file.path.replacingOccurrences(of: "'", with: "''"))'")
     }
 
     // MARK: Reading
 
-    public func recent(limit: Int = 200, before: Date? = nil) -> [Visit] {
+    public func recent(limit: Int = 200, before: Date? = nil, in scope: Scope = .all) -> [Visit] {
         lock.lock(); defer { lock.unlock() }
-        let rows = queryRows("SELECT id, url, title, host, desk, time FROM visits WHERE time < ? ORDER BY time DESC LIMIT ?",
-                             [(before ?? .distantFuture).timeIntervalSince1970, Int64(limit)])
+        let rows = queryRows("SELECT id, url, title, host, desk, time FROM visits WHERE time < ?\(scope.sql()) ORDER BY time DESC LIMIT ?",
+                             [(before ?? .distantFuture).timeIntervalSince1970] + scope.args + [Int64(limit)])
         return rows.compactMap(Self.visit)
     }
 
@@ -198,7 +301,7 @@ public final class HistoryStore: @unchecked Sendable {
 
     /// Finds pages by title and address, and by the words on them. Newest first among equals.
     /// `days` keeps to pages seen in that many days.
-    public func search(_ text: String, days: Int? = nil, limit: Int = 30) -> [Hit] {
+    public func search(_ text: String, days: Int? = nil, in scope: Scope = .all, limit: Int = 30) -> [Hit] {
         let words = text.lowercased().split { !$0.isLetter && !$0.isNumber }.map(String.init).filter { !$0.isEmpty }
         let since = days.map { Date().addingTimeInterval(-Double($0) * 86_400).timeIntervalSince1970 } ?? 0
         lock.lock(); defer { lock.unlock() }
@@ -210,9 +313,10 @@ public final class HistoryStore: @unchecked Sendable {
             let clause = words.map { _ in "(lower(title) LIKE ? OR lower(url) LIKE ?)" }.joined(separator: " AND ")
             var args: [Any] = words.flatMap { ["%\($0)%", "%\($0)%"] as [Any] }
             args.append(since)
+            args += scope.args
             args.append(Int64(limit))
             let rows = queryRows("""
-                SELECT url, title, desk, MAX(time) AS t FROM visits WHERE \(clause) AND time >= ?
+                SELECT url, title, desk, MAX(time) AS t FROM visits WHERE \(clause) AND time >= ?\(scope.sql())
                 GROUP BY url ORDER BY t DESC LIMIT ?
                 """, args)
             for row in rows {
@@ -227,11 +331,11 @@ public final class HistoryStore: @unchecked Sendable {
             let match = words.map { "\"\($0.replacingOccurrences(of: "\"", with: ""))\"*" }.joined(separator: " ")
             // Best matches first; then each one's last visit, kept only if it is recent enough.
             let rows = queryRows("""
-                SELECT url, title, snippet(pages, 2, '⟨', '⟩', '…', 14) FROM pages WHERE pages MATCH ? ORDER BY rank LIMIT ?
-                """, [match, Int64(limit * 3)])
+                SELECT url, title, snippet(pages, 2, '⟨', '⟩', '…', 14) FROM pages WHERE pages MATCH ?\(scope.sql(Self.pageOwner)) ORDER BY rank LIMIT ?
+                """, [match] + scope.args + [Int64(limit * 3)])
             for row in rows {
                 guard hits.count < limit, let url = row[0] as? String, !seen.contains(url),
-                      let last = queryRows("SELECT desk, MAX(time) FROM visits WHERE url = ? AND time >= ?", [url, since]).first,
+                      let last = queryRows("SELECT desk, MAX(time) FROM visits WHERE url = ? AND time >= ?\(scope.sql())", [url, since] + scope.args).first,
                       let time = last[1] as? Double else { continue }
                 seen.insert(url)
                 hits.append(Hit(url: url, title: row[1] as? String ?? "", desk: last[0] as? String ?? "",
@@ -242,8 +346,8 @@ public final class HistoryStore: @unchecked Sendable {
         // Nothing typed: the pages seen last.
         if words.isEmpty {
             let rows = queryRows("""
-                SELECT url, title, desk, MAX(time) AS t FROM visits WHERE time >= ? GROUP BY url ORDER BY t DESC LIMIT ?
-                """, [since, Int64(limit)])
+                SELECT url, title, desk, MAX(time) AS t FROM visits WHERE time >= ?\(scope.sql()) GROUP BY url ORDER BY t DESC LIMIT ?
+                """, [since] + scope.args + [Int64(limit)])
             for row in rows {
                 guard let url = row[0] as? String else { continue }
                 hits.append(Hit(url: url, title: row[1] as? String ?? "", desk: row[2] as? String ?? "",

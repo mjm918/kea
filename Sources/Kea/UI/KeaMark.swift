@@ -1,6 +1,6 @@
 import SwiftUI
 
-// Kea's logo. scripts/make-icon.sh draws the app icon from this file too.
+// Kea's logo. scripts/make-icon.sh draws the app icon with it too.
 
 /// Kea's bird: a round little parrot with a hooked beak, in mixed macaw blues (sky at the head, cobalt,
 /// then deep navy at the tail), a teal-to-indigo wing and a warm gold underwing.
@@ -91,25 +91,5 @@ struct KeaMark: View {
         p.addCurve(to: CGPoint(x: 72, y: 27), control1: CGPoint(x: 74, y: 40), control2: CGPoint(x: 71, y: 33))
         p.closeSubpath()
         return p
-    }
-}
-
-/// The app icon: the bird on black, the same black as X (formerly Twitter).
-struct KeaIcon: View {
-    var body: some View {
-        GeometryReader { g in
-            let w = g.size.width
-            ZStack {
-                Color.black
-                KeaMark()
-                    .frame(width: w * 0.84, height: w * 0.84)
-                    .offset(x: -w * 0.025, y: w * 0.015)
-                // A faint light along the top edge, so the shape still shows on a dark Dock.
-                RoundedRectangle(cornerRadius: w * 0.2237, style: .continuous)
-                    .strokeBorder(LinearGradient(colors: [.white.opacity(0.22), .white.opacity(0.04)], startPoint: .top, endPoint: .bottom), lineWidth: w * 0.008)
-            }
-            .clipShape(RoundedRectangle(cornerRadius: w * 0.2237, style: .continuous))
-        }
-        .aspectRatio(1, contentMode: .fit)
     }
 }

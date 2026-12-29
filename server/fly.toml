@@ -1,0 +1,41 @@
+# The Kea sync server on Fly.io. Deploy from this folder: fly deploy --ha=false
+app = "kea-sync"
+primary_region = "sjc"
+# Devices may be waiting for news when it goes to sleep: let their requests end.
+kill_signal = "SIGTERM"
+kill_timeout = 5
+
+[env]
+  # Fly's proxy always overwrites this header, so it is safe to go by.
+  KEA_SYNC_ADDRESS_HEADER = "Fly-Client-IP"
+
+# Everything is in one SQLite file, so there is one machine with one volume.
+[mounts]
+  source = "kea_sync_data"
+  destination = "/data"
+  initial_size = "1gb"
+
+[http_service]
+  internal_port = 8080
+  force_https = true
+  # It sleeps while no Kea is open anywhere, and wakes for the next request.
+  auto_stop_machines = "stop"
+  auto_start_machines = true
+  min_machines_running = 0
+
+  [http_service.concurrency]
+    type = "requests"
+    soft_limit = 400
+    hard_limit = 1000
+
+  [[http_service.checks]]
+    interval = "30s"
+    timeout = "5s"
+    grace_period = "10s"
+    method = "GET"
+    path = "/healthz"
+
+[[vm]]
+  memory = "256mb"
+  cpus = 1
+  cpu_kind = "shared"

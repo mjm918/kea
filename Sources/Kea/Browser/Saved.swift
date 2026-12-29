@@ -162,6 +162,9 @@ final class ClipsModel {
     private(set) var current: [String: String] = [:]
     @ObservationIgnored private(set) var file: URL?
     @ObservationIgnored var pictures: URL? { file?.deletingLastPathComponent().appendingPathComponent("pictures", isDirectory: true) }
+    /// The last change reached the disk.
+    @ObservationIgnored private(set) var wroteClips = true
+    @ObservationIgnored private(set) var wroteBoards = true
     /// Small copies of pictures, for the sidebar's cards.
     @ObservationIgnored var thumbnails: [String: NSImage] = [:]
     @ObservationIgnored private var boardsFile: URL? { file?.deletingLastPathComponent().appendingPathComponent("boards.json") }
@@ -169,15 +172,19 @@ final class ClipsModel {
     func load(from folder: URL) {
         try? FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
         file = folder.appendingPathComponent("clips.json")
+        var clipsRead = false, boardsRead = false
         if let file, let data = try? Data(contentsOf: file) {
             let decoder = JSONDecoder()
             decoder.dateDecodingStrategy = .iso8601
-            clips = (try? decoder.decode([Clip].self, from: data)) ?? []
+            if let read = try? decoder.decode([Clip].self, from: data) { clips = read; clipsRead = true }
         }
         if let boardsFile, let data = try? Data(contentsOf: boardsFile), let shelf = try? JSONDecoder().decode(Shelf.self, from: data) {
             boards = shelf.boards
             current = shelf.current
+            boardsRead = true
         }
+        let lost = (clipsRead ? [] : ["clip", "picture"]) + (boardsRead ? [] : ["board"])
+        if !lost.isEmpty { SyncModel.lost(lost, in: AppModel.shared.supportDir) }
     }
 
     // MARK: Boards
@@ -287,7 +294,34 @@ final class ClipsModel {
         guard let boardsFile else { return }
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
-        try? encoder.encode(Shelf(boards: boards, current: current)).write(to: boardsFile, options: .atomic)
+        do { try encoder.encode(Shelf(boards: boards, current: current)).write(to: boardsFile, options: .atomic); wroteBoards = true } catch { wroteBoards = false }
+        SyncModel.shared.nudge()
+    }
+
+    /// Boards as another device has them.
+    func take(boards: [Board]) {
+        guard boards != self.boards else { return }
+        self.boards = boards
+        writeBoards()
+    }
+
+    /// What was on one desk is on another from now on.
+    func rehome(from old: String, to new: String) {
+        guard clips.contains(where: { $0.desk == old }) || boards.contains(where: { $0.desk == old }) else { return }
+        func moved(_ board: String) -> String { board == "main-" + old ? "main-" + new : board }
+        for i in clips.indices where clips[i].desk == old {
+            clips[i].desk = new
+            clips[i].board = clips[i].board.map(moved)
+        }
+        boards = boards.map { $0.desk == old ? Board(id: moved($0.id), desk: new, name: $0.name) : $0 }
+        if let shown = current.removeValue(forKey: old) { current[new] = moved(shown) }
+        write()
+        writeBoards()
+    }
+
+    func take(clips: [Clip]) {
+        if clips != self.clips { self.clips = clips }
+        write()
     }
 
 
@@ -318,6 +352,7 @@ final class ClipsModel {
         let encoder = JSONEncoder()
         encoder.dateEncodingStrategy = .iso8601
         encoder.outputFormatting = [.prettyPrinted]
-        try? encoder.encode(clips).write(to: file, options: .atomic)
+        do { try encoder.encode(clips).write(to: file, options: .atomic); wroteClips = true } catch { wroteClips = false }
+        SyncModel.shared.nudge()
     }
 }

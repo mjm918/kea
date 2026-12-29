@@ -22,6 +22,8 @@ extension WebTab {
     /// The page's own process stopped: it crashed, or macOS took its memory back. WebKit leaves the tab blank.
     /// Kea opens the page again, as Safari does. If it stops again right away, Kea says so and waits for you.
     func pageStopped() {
+        hangs = false
+        guard !endingHungPage else { return }
         isLoading = false
         hasVideo = false
         // WebKit forgets the address of a page that stopped. Its way back still has it.

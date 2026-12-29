@@ -36,6 +36,7 @@ enum Builtins {
         PluginManifest(id: "kea.watchers", name: "Watchers", summary: "Right-click a price, a count or a status and choose Watch. Kea checks it in the background and tells you when it changes.", native: "watchers"),
         PluginManifest(id: "kea.video-notes", name: "Video Notes", summary: "⌥⌘V: the words of a video beside it. Click a line to jump there, and write notes at the moment you are on.", native: "video-notes"),
         PluginManifest(id: "kea.routines", name: "Routines", summary: "Save a job you asked the Assistant to do, and run it again in one click, from Shortcuts or a kea:// link.", native: "routines"),
+        PluginManifest(id: "kea.other-macs", name: "Other Macs", summary: "The tabs open on your other Macs, in the sidebar. Needs sync, in Settings › Sync.", native: "other-macs"),
         PluginManifest(id: "kea.find", name: "Find on Page", summary: "⌘F: find words on the open page.", native: "find"),
         PluginManifest(id: "kea.pdf-editor", name: "PDF Editor", summary: "⇧⌘E: mark up, fill in and sign a PDF, move its pages around, save and print it.", native: "pdf-editor"),
         PluginManifest(id: "kea.browser-tools", name: "Browser Tools", summary: "Lets the Assistant and outside agents read and act on pages.", native: "browser-tools"),
@@ -59,6 +60,7 @@ enum Builtins {
         host.registerNative("history") { HistoryPlugin() }
         host.registerNative("dev-view") { DevViewPlugin() }
         host.registerNative("routines") { RoutinesPlugin() }
+        host.registerNative("other-macs") { OtherMacsPlugin() }
         host.registerNative("inspect") { InspectPlugin() }
         host.registerNative("local-servers") { LocalServersPlugin() }
         host.registerNative("watchers") { WatchersPlugin() }

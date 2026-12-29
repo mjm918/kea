@@ -40,13 +40,17 @@ public struct Routine: Codable, Identifiable, Equatable, Sendable {
 public final class RoutineStore {
     public private(set) var routines: [Routine] = []
     private let file: URL
+    /// There was no file, or it could not be read.
+    public private(set) var lost = true
+    /// The last change reached the disk.
+    public private(set) var wrote = true
 
     public init(file: URL) {
         self.file = file
         if let data = try? Data(contentsOf: file) {
             let decoder = JSONDecoder()
             decoder.dateDecodingStrategy = .iso8601
-            routines = (try? decoder.decode([Routine].self, from: data)) ?? []
+            if let read = try? decoder.decode([Routine].self, from: data) { routines = read; lost = false }
         }
     }
 
@@ -90,7 +94,7 @@ public final class RoutineStore {
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
         guard let data = try? encoder.encode(routines) else { return }
         try? FileManager.default.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
-        try? data.write(to: file, options: .atomic)
+        do { try data.write(to: file, options: .atomic); wrote = true } catch { wrote = false }
     }
 }
 

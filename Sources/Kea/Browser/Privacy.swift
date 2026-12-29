@@ -144,6 +144,7 @@ enum Privacy {
         let since = span.since
         if history {
             app.history?.clear(since: since)
+            SyncModel.shared.historyCleared()
             Task { await SpotlightIndex.shared.indexNow() }
         }
         var types = Set<String>()
@@ -181,7 +182,7 @@ struct ClearDataSheet: View {
             .frame(maxWidth: 260)
             VStack(alignment: .leading, spacing: 12) {
                 choice($history, "Browsing history",
-                       chosen == .all ? "All \(pages) pages, also from search in the address field and Spotlight." : "Pages you visited in that time, also from search in the address field and Spotlight.")
+                       chosen == .all ? "All \(pages) pages of every desk, also from search in the address field and Spotlight." : "Pages you visited in that time, in every desk, also from search in the address field and Spotlight.")
                 choice($siteData, "Cookies and other site data", "Signs you out of most sites, in every desk.")
                 choice($cache, "Cached images and files", "Frees space. Some sites may load more slowly the next time.")
             }

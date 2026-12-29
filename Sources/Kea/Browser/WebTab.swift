@@ -183,6 +183,9 @@ final class WebTab: NSObject, Identifiable {
     /// The page's own process stopped twice in a row. Kea shows a note instead of opening it a third time.
     var stopped = false
     @ObservationIgnored var lastStop = Date.distantPast
+    /// The page does not answer clicks any more (see PageHang.swift).
+    var hangs = false
+    @ObservationIgnored var endingHungPage = false
     /// The page's process stopped while the tab was not on screen: it opens again when the tab is shown.
     @ObservationIgnored var reloadWhenShown = false
     /// The name and password just given in the browser's own sign-in box, until the page opens.
@@ -525,6 +528,7 @@ final class WebTab: NSObject, Identifiable {
     }
     func goForward() { webView.goForward() }
     func reload() {
+        if hangs { reloadHungPage(); return }
         stopped = false
         if let fileShown { showFile(fileShown) }
         else if loadError != nil, let url { load(url) } else { webView.reload() }

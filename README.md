@@ -168,6 +168,21 @@ The Mail button sits in the top bar. Add Gmail, Outlook, iCloud or any other acc
   <img src="docs/command-bar.webp" alt="The command bar finding a site and an open tab" width="900">
 </p>
 
+### The same Kea on every Mac
+
+- **Sync without an account**: press **Turn On Sync** in Settings › Sync on your first Mac, and **Add This Mac** on the
+  next. Type the short code it shows, check that both show the same six digits, and it is done. It does not matter
+  which Apple Account each Mac uses.
+- **What syncs**: desks, pins, bookmarks, boards, settings, looks, plugins and routines. Passwords, mail accounts,
+  history and the list of open tabs each have a switch.
+- **Locked before it leaves your Mac.** The server keeps sealed records it cannot read. Website sign-ins, Ghost Mode
+  and downloads never leave a Mac. Turning sync on, adding a Mac and showing the recovery words ask for Touch ID or
+  your Mac's password.
+- **Nothing goes missing quietly**: changes made on two Macs are put together, an older password is kept in the item's
+  history, and Kea asks before it deletes many things everywhere. **Go Back** undoes a join.
+- **24 recovery words** bring everything back if you lose every Mac.
+- **Your own server, if you like**: it is a small Swift program in [`server/`](server/README.md).
+
 ### Built in, no extensions needed
 
 <p align="center">
@@ -206,7 +221,8 @@ The Mail button sits in the top bar. Add Gmail, Outlook, iCloud or any other acc
 - **Site permissions**: Kea asks before a site uses the camera, microphone, your location, screen sharing or
   notifications. It can remember the answer for that site, and Settings › Sites lists and changes every answer.
 - **Sign-in boxes**: sites that ask for a name and password with the browser's own box get one, with the vault's fill.
-- **A page that stops is brought back**: Kea reloads it once, and says so if it keeps stopping.
+- **A page that stops is brought back**: Kea reloads it once, and says so if it keeps stopping. When a page no longer
+  answers your clicks, Kea says so and offers Reload.
 - **A sidebar that stays still**: Bookmarks, Routines, Local Servers and the Board share one drawer at the bottom of
   the sidebar. Its name is a small menu: pick which one shows, or hide the drawer. One opens at a time, with a smooth
   change, so rows no longer jump around as you open and shut them.
@@ -216,6 +232,7 @@ The Mail button sits in the top bar. Add Gmail, Outlook, iCloud or any other acc
 - **Watchers**: right-click a price or a status and Kea tells you when it changes.
 - **Video Notes**: the transcript beside a video. Click a line to jump there.
 - **History you can search** by what the page said, not just its title. It is also in Spotlight.
+  Each desk has its own.
 
 </details>
 
@@ -291,6 +308,9 @@ open build/Kea.app
 you build it again. `scripts/make-dmg.sh build/Kea.app Kea.dmg` makes the installer; releases come from
 `.github/workflows/release.yml` when a `v1.2.3` tag is pushed.
 
+**Default browser:** Kea asks once you have used it for a day, and stops asking after three times "Not Now". You can
+also do it in **Settings › General**.
+
 To use Claude or another provider, add your key in **Settings › AI**. Without a key, Apple's on-device model
 answers what it can, right on your Mac.
 
@@ -339,6 +359,7 @@ answers what it can, right on your Mac.
 | `Sources/KeaCore` | Plugins, looks, safety rules, the ad filter converter, MCP server, the Claude client and the other AI providers, mail (IMAP, POP, JMAP, SMTP, sorting, rules), vault crypto, download planning. No UI. |
 | `Sources/Kea` | The app: window, tabs, panels, Mail, the PDF editor, settings and every built-in feature. |
 | `Sources/kea-cli` | The `kea` command that agents use. |
+| `server` | The sync server, a Swift package of its own. |
 | `Tests` | `swift test` |
 
 ## Status

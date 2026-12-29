@@ -12,8 +12,9 @@ final class HistoryPlugin: NativePlugin {
         }))
         ctx.add(.command, "clear-hour", order: 31, .command(.init(title: "Clear the Last Hour of History", symbol: "clock.badge.xmark") {
             app.history?.clear(since: Date().addingTimeInterval(-3600))
+            SyncModel.shared.historyCleared()
             Task { await SpotlightIndex.shared.indexNow() }
-            app.toast("Cleared the last hour of history")
+            app.toast("Cleared the last hour of history, in every desk")
         }))
         ctx.add(.agentTool, "history_search", order: 0, .tool(HistoryPlugin.searchTool))
         ctx.onUnload { app.historyOn = false }
@@ -62,6 +63,7 @@ extension AppModel {
 }
 
 /// ⌘Y: the History sheet. Pages by day, or, when you type, pages whose title, address or words match.
+/// It shows, and clears, the profile you are in: a page of another one would open without its logins.
 struct HistorySheet: View {
     @Environment(\.browser) private var browser
     private let app = AppModel.shared
@@ -72,7 +74,18 @@ struct HistorySheet: View {
     @State private var hits: [HistoryStore.Hit] = []
     @State private var selection = 0
     @State private var more = true
+    @State private var hasDeskless = false
     @FocusState private var focused: Bool
+
+    /// Pages of desks that are gone belong to no profile. They have a list of their own, so they can be seen and cleared.
+    private var deskless: Bool { browser.historyOfGoneDesks }
+
+    private var scope: HistoryStore.Scope {
+        deskless ? .outside(Array(Set(app.desks.map(\.profile)))) : .profile(browser.offeredProfile)
+    }
+    /// The desks that share the logins you are in: "Work", or "Personal and Agents".
+    private var deskNames: [String] { app.desks.filter { $0.profile == browser.offeredProfile }.map(\.name) }
+    private var place: String { deskless ? "desks that are gone" : ListFormatter.localizedString(byJoining: deskNames) }
 
     var body: some View {
         let shape = RoundedRectangle(cornerRadius: 20, style: .continuous)
@@ -80,9 +93,18 @@ struct HistorySheet: View {
             HStack(alignment: .center, spacing: 12) {
                 VStack(alignment: .leading, spacing: 2) {
                     Text("History").font(.system(size: 20, weight: .semibold))
-                    Text("Kept on this Mac. Search finds the words that were on a page, too.").foregroundStyle(.secondary).font(.callout)
+                    Text("Pages you saw in \(place), kept on this Mac.")
+                        .foregroundStyle(.secondary).font(.callout).lineLimit(1)
                 }
                 Spacer()
+                if hasDeskless {
+                    Picker("Pages of", selection: Binding(get: { deskless }, set: { browser.historyOfGoneDesks = $0 })) {
+                        Text(ListFormatter.localizedString(byJoining: deskNames)).tag(false)
+                        Text("Desks That Are Gone").tag(true)
+                    }
+                    .pickerStyle(.menu).labelsHidden().fixedSize()
+                    .help("Pages of desks you deleted, or renamed before Kea 0.5.3")
+                }
                 Menu {
                     Button("The Last Hour") { clear(Date().addingTimeInterval(-3600)) }
                     Button("Today") { clear(Calendar.current.startOfDay(for: Date())) }
@@ -121,24 +143,24 @@ struct HistorySheet: View {
             ScrollViewReader { proxy in
                 ScrollView {
                     LazyVStack(alignment: .leading, spacing: 0) {
-                        if query.trimmingCharacters(in: .whitespaces).isEmpty {
+                        if !searching {
                             ForEach(Array(visits.enumerated()), id: \.element.id) { index, visit in
                                 if index == 0 || !Calendar.current.isDate(visits[index - 1].time, inSameDayAs: visit.time) {
                                     SidebarHeader(text: Self.day(visit.time), first: index == 0)
                                 }
-                                HistoryRow(url: visit.url, title: visit.title, desk: visit.desk, time: visit.time, snippet: "",
-                                           selected: index == selection, open: { open(at: index) },
-                                           delete: { app.history?.delete(id: visit.id); reload() })
-                                    .id(index)
+                                HistoryRow(url: visit.url, title: visit.title, desk: shown(visit.desk), time: visit.time, snippet: "",
+                                           selected: index == selection, open: { open(visit.url) },
+                                           delete: { app.history?.delete(id: visit.id); SyncModel.shared.nudge(); reload() })
+                                    .id(AnyHashable(visit.id))
                             }
                             if more, !visits.isEmpty {
                                 Button("Show Older") { loadMore() }.buttonStyle(BarButtonStyle()).padding(.top, 10).padding(.leading, 8)
                             }
                         } else {
                             ForEach(Array(hits.enumerated()), id: \.element.id) { index, hit in
-                                HistoryRow(url: hit.url, title: hit.title, desk: hit.desk, time: hit.time, snippet: hit.snippet,
-                                           selected: index == selection, open: { open(at: index) }, delete: nil)
-                                    .id(index)
+                                HistoryRow(url: hit.url, title: hit.title, desk: shown(hit.desk), time: hit.time, snippet: hit.snippet,
+                                           selected: index == selection, open: { open(hit.url) }, delete: nil)
+                                    .id(AnyHashable(hit.id))
                             }
                         }
                         if count == 0 {
@@ -148,7 +170,11 @@ struct HistorySheet: View {
                     }
                 }
                 .scrollIndicators(.automatic)
-                .onChange(of: selection) { _, new in withAnimation(.snappy(duration: 0.15)) { proxy.scrollTo(new) } }
+                .onChange(of: selection) { _, new in
+                    // By the page, not its place: a row tied to a place kept showing the page that was there before.
+                    guard let row = searching ? hits[safe: new].map({ AnyHashable($0.id) }) : visits[safe: new].map({ AnyHashable($0.id) }) else { return }
+                    withAnimation(.snappy(duration: 0.15)) { proxy.scrollTo(row) }
+                }
             }
         }
         .padding(24)
@@ -159,22 +185,32 @@ struct HistorySheet: View {
         .shadow(color: .black.opacity(0.35), radius: 40, y: 20)
         .onAppear {
             if !browser.historyQuery.isEmpty { query = browser.historyQuery; browser.historyQuery = "" }
+            browser.historyOfGoneDesks = false
             reload()
             focused = true
         }
         .onChange(of: query) { search() }
+        .onChange(of: deskless) { reload(); focused = true }
+        .onChange(of: browser.offeredProfile) { browser.historyOfGoneDesks = false; reload() }
     }
 
-    private var count: Int { query.trimmingCharacters(in: .whitespaces).isEmpty ? visits.count : hits.count }
+    /// A page's desk is worth naming only where the list has pages of several.
+    private func shown(_ desk: String) -> String { deskless || deskNames.count > 1 ? desk : "" }
+
+    private var searching: Bool { !query.trimmingCharacters(in: .whitespaces).isEmpty }
+    private var count: Int { searching ? hits.count : visits.count }
 
     private func reload() {
-        visits = app.history?.recent(limit: 200) ?? []
+        hasDeskless = app.history?.recent(limit: 1, in: .outside(Array(Set(app.desks.map(\.profile))))).isEmpty == false
+        // The last of them is cleared: back to the desk you are on.
+        if deskless, !hasDeskless { browser.historyOfGoneDesks = false }
+        visits = app.history?.recent(limit: 200, in: scope) ?? []
         more = visits.count == 200
         search()
     }
 
     private func loadMore() {
-        let older = app.history?.recent(limit: 200, before: visits.last?.time) ?? []
+        let older = app.history?.recent(limit: 200, before: visits.last?.time, in: scope) ?? []
         visits += older
         more = older.count == 200
     }
@@ -182,14 +218,15 @@ struct HistorySheet: View {
     private func search() {
         selection = 0
         let text = query.trimmingCharacters(in: .whitespaces)
-        hits = text.isEmpty ? [] : (app.history?.search(text, limit: 60) ?? [])
+        hits = text.isEmpty ? [] : (app.history?.search(text, in: scope, limit: 60) ?? [])
     }
 
     private func open(at index: Int) {
-        let url: String? = query.trimmingCharacters(in: .whitespaces).isEmpty
-            ? (visits.indices.contains(index) ? visits[index].url : nil)
-            : (hits.indices.contains(index) ? hits[index].url : nil)
-        guard let url, let target = URL(string: url) else { return }
+        if let url = searching ? hits[safe: index]?.url : visits[safe: index]?.url { open(url) }
+    }
+
+    private func open(_ url: String) {
+        guard let target = URL(string: url) else { return }
         browser.historyOpen = false
         if let tab = browser.desk.tabs.first(where: { $0.url?.absoluteString == url }) { browser.select(tab) }
         else { browser.newTab(url: target) }
@@ -198,16 +235,17 @@ struct HistorySheet: View {
     private func clear(_ since: Date?) {
         if since == nil {
             let alert = NSAlert()
-            alert.messageText = "Clear all history?"
-            alert.informativeText = "Every page you visited, and the words kept for search, are deleted from this Mac."
+            alert.messageText = "Clear all history of \(place)?"
+            alert.informativeText = "Every page you visited there, and the words kept for search, are deleted from this Mac. The other desks keep theirs."
             alert.addButton(withTitle: "Clear All History")
             alert.addButton(withTitle: "Cancel")
             guard alert.runModal() == .alertFirstButtonReturn else { return }
         }
-        app.history?.clear(since: since)
+        app.history?.clear(since: since, in: scope)
+        SyncModel.shared.historyCleared()
         Task { await SpotlightIndex.shared.indexNow() }
+        app.toast("Cleared the history of \(place)")
         reload()
-        app.toast(since == nil ? "Cleared all history" : "Cleared")
     }
 
     static func day(_ date: Date) -> String {
@@ -293,4 +331,9 @@ private struct HistoryRow: View {
         flush()
         return out
     }
+}
+
+private extension Array {
+    /// The one at that place, or nothing when the list is shorter.
+    subscript(safe index: Int) -> Element? { indices.contains(index) ? self[index] : nil }
 }

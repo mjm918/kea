@@ -276,6 +276,10 @@ final class PageScriptInstaller {
             controller.addUserScript(WKUserScript(source: PageScripts.pressWatch, injectionTime: .atDocumentStart,
                                                   forMainFrameOnly: false, in: PageWorld.kea))
         }
+        // Keeps WebKit from hanging on lists with CSS text in them. In every frame.
+        if !TestOff.has("lists") {
+            controller.addUserScript(WKUserScript(source: PageScripts.listText, injectionTime: .atDocumentStart, forMainFrameOnly: false, in: PageWorld.kea))
+        }
         controller.addUserScript(WKUserScript(source: FullScreenRepair.watchScript, injectionTime: .atDocumentStart,
                                               forMainFrameOnly: false, in: PageWorld.kea))
         controller.addUserScript(WKUserScript(source: PageScripts.blockCounter, injectionTime: .atDocumentStart,

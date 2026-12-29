@@ -630,6 +630,7 @@ struct PanelContent: View {
         case .native("clips"): ClipsSection()
         case .native("bookmarks"): BookmarksSection()
         case .native("routines"): RoutinesSection()
+        case .native("other-macs"): OtherMacsSection()
         case .native("local-servers"): LocalServersSection()
         case .native("watchers"): WatchersSection()
         case .native("video-notes"): VideoNotesPanel(panelID: panelID)
