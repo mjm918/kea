@@ -1,9 +1,8 @@
 // Draws the two parts of Kea's app icon: the bird (Sources/Kea/UI/KeaMark.swift) and the glass behind it.
 // Run scripts/make-icon.sh.
 import AppKit
+import CoreImage
 import SwiftUI
-
-func rgb(_ v: UInt32) -> Color { Color(red: Double(v >> 16 & 255) / 255, green: Double(v >> 8 & 255) / 255, blue: Double(v & 255) / 255) }
 
 let side = 1024.0
 
@@ -16,30 +15,65 @@ struct Bird: View {
     }
 }
 
-/// Kea's window glass: a desktop picture seen through it, blurred, with smoke (dark) or milk (light) over it.
-/// The Mac does not let a stored icon be see-through (it puts such a one in a box), so what is behind is painted.
-struct Glass: View {
-    let dark: Bool
+/// Three sheets of glass behind the bird, like open tabs: gold and teal, the colours of its wing, and a clear one on
+/// top. Each shows what lies behind it, blurred.
+/// The Mac does not let a stored icon be see-through (it puts such a one in a box), so the glass is painted.
+enum Sheets {
+    static let space = CGColorSpace(name: CGColorSpace.sRGB)!
+    static let context = CIContext(options: [.workingColorSpace: space, .outputColorSpace: space])
+    static let whole = CGRect(x: 0, y: 0, width: side, height: side)
 
-    private func patch(_ dark: UInt32, _ light: UInt32, _ x: Double, _ y: Double, _ w: Double, _ h: Double, _ angle: Double) -> some View {
-        Ellipse().fill(rgb(self.dark ? dark : light)).frame(width: w, height: h).rotationEffect(.degrees(angle)).position(x: x, y: y)
+    static func colour(_ v: UInt32, _ alpha: Double = 1) -> CGColor {
+        CGColor(srgbRed: Double(v >> 16 & 255) / 255, green: Double(v >> 8 & 255) / 255, blue: Double(v & 255) / 255, alpha: alpha)
     }
 
-    var body: some View {
-        ZStack {
-            LinearGradient(colors: dark ? [rgb(0xA9BCE6), rgb(0x55689F)] : [rgb(0xCFE0F7), rgb(0x9DB4DC)], startPoint: .topTrailing, endPoint: .bottomLeading)
-            ZStack {
-                patch(0xF2A7A0, 0xFFD9CC, 900, 130, 760, 380, 24)
-                patch(0x7FC4DC, 0xBDE6F2, 90, 250, 760, 420, -34)
-                patch(0x5A6BB8, 0x9FB3EA, 420, 720, 1100, 330, -20)
-                patch(0x8E5BA6, 0xE0CDF2, 880, 860, 720, 420, -22)
+    /// The picture so far with more drawn on it, the zero point at the top left.
+    static func paint(on picture: CGImage?, _ draw: (CGContext) -> Void) -> CGImage {
+        let c = CGContext(data: nil, width: Int(side), height: Int(side), bitsPerComponent: 8, bytesPerRow: 0, space: space, bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue)!
+        if let picture { c.draw(picture, in: whole) }
+        c.translateBy(x: 0, y: side); c.scaleBy(x: 1, y: -1)
+        draw(c)
+        return c.makeImage()!
+    }
+
+    static func blurred(_ picture: CGImage, _ radius: Double) -> CGImage {
+        let image = CIImage(cgImage: picture)
+        return context.createCGImage(image.clampedToExtent().applyingGaussianBlur(sigma: radius).cropped(to: image.extent), from: image.extent, format: .RGBA8, colorSpace: space)!
+    }
+
+    static func fall(_ c: CGContext, _ from: CGColor, _ to: CGColor, _ top: Double, _ bottom: Double) {
+        let gradient = CGGradient(colorsSpace: space, colors: [from, to] as CFArray, locations: [0, 1])!
+        c.drawLinearGradient(gradient, start: CGPoint(x: side / 2, y: top), end: CGPoint(x: side / 2, y: bottom), options: [.drawsBeforeStartLocation, .drawsAfterEndLocation])
+    }
+
+    static func picture(dark: Bool) -> CGImage {
+        var picture = paint(on: nil) { fall($0, colour(dark ? 0x232B3A : 0xE9F1FA), colour(dark ? 0x0D1119 : 0xB7CBE4), 0, side) }
+        // Turn, place, colour in the dark and in the light look, how much of that colour covers what is behind.
+        let sheets: [(turn: Double, x: Double, y: Double, dark: UInt32, light: UInt32, cover: Double)] = [
+            (-19, -30, 22, 0xFF9D2E, 0xFFC04D, dark ? 0.86 : 0.88),
+            (-6, 2, 4, 0x12B5C4, 0x5FD6E4, dark ? 0.86 : 0.88),
+            (7, 34, -12, 0x39455B, 0xFFFFFF, dark ? 0.86 : 0.74),
+        ]
+        for sheet in sheets {
+            var place = CGAffineTransform(translationX: side / 2 + sheet.x, y: side / 2 + sheet.y).rotated(by: sheet.turn * .pi / 180)
+            let shape = CGPath(roundedRect: CGRect(x: -372, y: -372, width: 744, height: 744), cornerWidth: 168, cornerHeight: 168, transform: nil).copy(using: &place)!
+            let behind = blurred(picture, 26)
+            picture = paint(on: picture) { c in
+                c.saveGState()
+                c.setShadow(offset: CGSize(width: 0, height: 14), blur: 50, color: colour(0, dark ? 0.55 : 0.20))
+                c.addPath(shape); c.setFillColor(colour(dark ? 0x1B2230 : 0xDDE8F5)); c.fillPath()
+                c.restoreGState()
+                c.addPath(shape); c.clip()
+                c.saveGState()
+                c.translateBy(x: 0, y: side); c.scaleBy(x: 1, y: -1); c.draw(behind, in: whole)
+                c.restoreGState()
+                c.setFillColor(colour(dark ? sheet.dark : sheet.light, sheet.cover)); c.fill(whole)
+                fall(c, colour(0xFFFFFF, dark ? 0.16 : 0.42), colour(0xFFFFFF, 0), 120, 860)
+                // The bright edge. Half of it is outside, and cut off.
+                c.addPath(shape); c.setStrokeColor(colour(0xFFFFFF, dark ? 0.42 : 0.95)); c.setLineWidth(9); c.strokePath()
             }
-            .blur(radius: 130)
-            dark ? rgb(0x101418).opacity(0.44) : Color.white.opacity(0.42)
-            LinearGradient(colors: [.white.opacity(dark ? 0.10 : 0.30), .white.opacity(0)], startPoint: .top, endPoint: .center)
         }
-        .frame(width: side, height: side)
-        .clipped()
+        return picture
     }
 }
 
@@ -59,7 +93,12 @@ struct Framed: View {
 @MainActor func draw(_ view: some View, to path: String) {
     let renderer = ImageRenderer(content: view)
     renderer.scale = 1
-    guard let image = renderer.cgImage, let png = NSBitmapImageRep(cgImage: image).representation(using: .png, properties: [:]) else { fatalError("could not draw \(path)") }
+    guard let image = renderer.cgImage else { fatalError("could not draw \(path)") }
+    write(image, to: path)
+}
+
+func write(_ image: CGImage, to path: String) {
+    guard let png = NSBitmapImageRep(cgImage: image).representation(using: .png, properties: [:]) else { fatalError("could not write \(path)") }
     try! png.write(to: URL(fileURLWithPath: path))
 }
 
@@ -67,8 +106,8 @@ MainActor.assumeIsolated {
     let args = CommandLine.arguments
     if args[1] == "parts" {
         draw(Bird(), to: args[2] + "/bird.png")
-        draw(Glass(dark: true), to: args[2] + "/glass-dark.png")
-        draw(Glass(dark: false), to: args[2] + "/glass-light.png")
+        write(Sheets.picture(dark: true), to: args[2] + "/glass-dark.png")
+        write(Sheets.picture(dark: false), to: args[2] + "/glass-light.png")
     } else {
         draw(Framed(picture: NSImage(contentsOfFile: args[2])!, size: 256), to: args[3])
     }
