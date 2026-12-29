@@ -789,6 +789,12 @@ final class KeaWebView: WKWebView {
         agentDepth -= 1
     }
 
+    /// The keys agents pressed last. When a page has no use for a key, WebKit sends that same press through the whole
+    /// app once more. By then the keyboard may be yours again, and it would look as if you had pressed it.
+    private static var agentKeys: [NSEvent] = []
+    static func noteAgentKeys(_ events: [NSEvent]) { agentKeys = (agentKeys + events).suffix(8) }
+    static func isAgentKey(_ event: NSEvent) -> Bool { agentKeys.contains { $0 === event } }
+
     /// The page an agent works in is held a little away from its usual place. What you point at is then not what lies
     /// under the mouse for the page: that press only takes the page over, and the next one is yours.
     private var heldAway: Bool {

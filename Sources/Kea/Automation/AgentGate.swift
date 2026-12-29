@@ -430,7 +430,9 @@ final class AgentGate {
     func stopAll() {
         stops += 1
         places[.assistant] = nil
-        newcomers = nil
+        // One that was stopped a moment ago stays out when you press it again, for whichever agent.
+        let before = newcomers.flatMap { Date().timeIntervalSince($0.at) < 90 ? $0 : nil }
+        newcomers = (Date(), before?.told ?? true, before?.names ?? [])
         letIn = []
         for case .agent(let name, let origin) in Set(places.keys).union(asking.keys).union(caller.map { [$0] } ?? []) {
             let agent = ToolCaller.agent(name, origin)

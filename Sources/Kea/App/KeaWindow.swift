@@ -115,6 +115,12 @@ import SwiftUI
 /// Notes where you were typing when the keyboard goes to the page an agent works in. The agent's click does that, and
 /// so does the page itself a moment later: this is the one place that sees both.
 final class PageWindow: NSWindow {
+    override func sendEvent(_ event: NSEvent) {
+        // An agent's key that its page had no use for. It is nobody else's: not a field's, and not yours.
+        if event.type == .keyDown || event.type == .keyUp, KeaWebView.isAgentKey(event) { return }
+        super.sendEvent(event)
+    }
+
     override func makeFirstResponder(_ responder: NSResponder?) -> Bool {
         let page = responder as? KeaWebView, agents = AppModel.shared.agents
         // You went there yourself with the Tab key.

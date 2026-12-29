@@ -132,7 +132,7 @@ struct AgentMotionTests {
             #expect(RiskRules.assess(action, on: roleOnly) != .none)
             #expect(RiskRules.assess(action, on: ElementFacts(role: "button", name: "Next", tag: "button")) == .none)
             // What lies in another site's frame cannot be read, so you are asked.
-            #expect(RiskRules.assess(action, on: ElementFacts(tag: "iframe")) != .none)
+            for tag in ["iframe", "frame", "object", "embed"] { #expect(RiskRules.assess(action, on: ElementFacts(tag: tag)) != .none, "\(tag)") }
         }
         #expect(RiskRules.assess(.pressSpace, on: ElementFacts(role: "textbox", name: "Pay to", tag: "input", type: "text", editable: true)) == .none)
         #expect(RiskRules.assess(.pressSpace, on: ElementFacts(role: "textbox", tag: "input", type: "password", editable: true)) != .none)

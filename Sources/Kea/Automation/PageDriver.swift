@@ -100,6 +100,7 @@ struct PageDriver {
                              charactersIgnoringModifiers: key.text, isARepeat: false, keyCode: key.code)
         }
         guard let down = make(.keyDown), let up = make(.keyUp) else { return }
+        KeaWebView.noteAgentKeys([down, up])
         withKeyboard(lent: !isSeen) {
             view.asAgent {
                 view.keyDown(with: down)

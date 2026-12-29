@@ -436,18 +436,19 @@ enum PageScripts {
       if (globalThis.__keaPage) return;
       // A page can give an image the name "activeElement", and the document then answers with that image. So the
       // document is asked through the browser's own getters. A page cannot reach those in Kea's world.
-      const document = (function (real) {
+      // Always the document of now: a pop-up gets another one when its page arrives, and this script stays.
+      const document = (function () {
         const own = {};
         for (const name of ['activeElement', 'body', 'documentElement', 'title']) {
           const get = Object.getOwnPropertyDescriptor(Document.prototype, name).get;
-          Object.defineProperty(own, name, { get: function () { return get.call(real); } });
+          Object.defineProperty(own, name, { get: function () { return get.call(globalThis.document); } });
         }
         for (const name of ['querySelectorAll', 'getElementById', 'elementFromPoint', 'createRange', 'createTreeWalker']) {
           const ask = Document.prototype[name];
-          own[name] = function () { return ask.apply(real, arguments); };
+          own[name] = function () { return ask.apply(globalThis.document, arguments); };
         }
         return own;
-      })(globalThis.document);
+      })();
       // A form hands out its fields by name: one called "getAttribute" takes the place of the form's own.
       // So a form is never asked by its own methods.
       const E = Element.prototype;

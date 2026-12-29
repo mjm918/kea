@@ -57,7 +57,10 @@ public struct ElementFacts: Equatable, Sendable {
 
     /// Enter or space on it is a click on it.
     /// Any part of a page can be made into a button, so everything that has the keyboard and is no text field counts.
-    var isPressedByKeys: Bool { !takesText && !["select", "iframe", "frame", "body", "html", ""].contains(tag) }
+    var isPressedByKeys: Bool { !takesText && !showsAnotherPage && !["select", "body", "html", ""].contains(tag) }
+
+    /// It can show a page of another site, which Kea cannot look into.
+    var showsAnotherPage: Bool { ["iframe", "frame", "object", "embed"].contains(tag) }
 
     /// Password, one-time code and card fields. Agents never type into these and never read them.
     public var isSecretField: Bool {
@@ -117,7 +120,7 @@ public enum RiskRules {
         let label = element.name
         if action == .pressEnter || action == .pressSpace {
             if element.isPressedByKeys { return assess(.click, on: element) }
-            if element.tag == "iframe" || element.tag == "frame" {
+            if element.showsAnotherPage {
                 return .needsUser("This part of the page is from another site. Kea cannot see what the key does there.")
             }
         }
