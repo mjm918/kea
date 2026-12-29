@@ -6,6 +6,11 @@ public struct SyncStamp: Comparable, Equatable, Sendable {
     public var ms: Int
     public var n: Int
     public init(_ ms: Int = 0, _ n: Int = 0) { self.ms = ms; self.n = n }
+
+    /// The highest counter there is. After it the next millisecond begins.
+    static let most = 1 << 32
+    /// The first one that is later than this.
+    var next: SyncStamp { n < Self.most ? SyncStamp(ms, n + 1) : SyncStamp(ms + 1, 0) }
     public static func < (a: SyncStamp, b: SyncStamp) -> Bool { (a.ms, a.n) < (b.ms, b.n) }
 }
 

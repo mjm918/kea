@@ -133,7 +133,7 @@ public actor SyncEngine {
         // The marks of what is here are keyed with this device's own key: it outlives a change of the shared one.
         marks = HKDF<SHA256>.deriveKey(inputKeyMaterial: SymmetricKey(data: deviceKey.rawRepresentation), salt: Data("kea sync 1".utf8), info: Data("marks".utf8), outputByteCount: 32)
         let parts = (shadow.meta("clock") ?? "").split(separator: ".").compactMap { Int($0) }
-        if parts.count == 2 { last = SyncStamp(parts[0], parts[1]) }
+        if parts.count == 2 { last = SyncStamp(parts[0], min(parts[1], SyncStamp.most)) }
         // The file belongs to one space. With another secret it starts over.
         if let space = shadow.meta("space"), space != keys.space { shadow.clear(); last = SyncStamp() }
         shadow.setMeta("space", keys.space)
@@ -161,7 +161,7 @@ public actor SyncEngine {
         init?(_ json: JSONValue) {
             guard let kind = json["k"]?.stringValue, let id = json["i"]?.stringValue, let ms = json["s"]?[0]?.intValue, let n = json["s"]?[1]?.intValue,
                   // Room to count on from it, whatever is written there.
-                  (0...1 << 53).contains(ms), (0...1 << 53).contains(n) else { return nil }
+                  (0...1 << 52).contains(ms), (0...SyncStamp.most).contains(n) else { return nil }
             self.init(kind: kind, id: id, stamp: SyncStamp(ms, n), by: json["by"]?.stringValue ?? "", value: json["d"]?.boolValue == true ? nil : json["v"])
         }
     }
@@ -186,16 +186,38 @@ public actor SyncEngine {
     private func tick() -> SyncStamp {
         let ahead = (server as? SyncHTTP)?.clockAhead ?? 0
         let ms = Int((now().timeIntervalSince1970 + ahead) * 1000)
-        last = ms > last.ms ? SyncStamp(ms, 0) : SyncStamp(last.ms, last.n + 1)
+        last = ms > last.ms ? SyncStamp(ms, 0) : last.next
         shadow.setMeta("clock", "\(last.ms).\(last.n)")
         return last
+    }
+
+    /// No change is from later than this. Every device keeps the server's time, so a year is far more than any is off.
+    /// Of this Mac's clock and the server's the later one counts: neither alone can make good records look wrong.
+    private var latest: Int {
+        let here = now().timeIntervalSince1970
+        return Int((max(here, here + ((server as? SyncHTTP)?.clockAhead ?? 0)) + 366 * 86_400) * 1000)
+    }
+
+    /// The clock here was years ahead when changes were noted, and is right now that the server was heard: they get
+    /// the time of now, or the others would not take them.
+    private func settleClock() {
+        let latest = latest
+        guard last.ms > latest else { return }
+        let rows = shadow.all()
+        last = rows.map(\.stamp).filter { $0.ms <= latest }.max() ?? SyncStamp()
+        shadow.save(rows.filter { $0.dirty && $0.mine.ms > latest }.map { row in
+            var row = row
+            row.mine = tick()
+            return row
+        })
+        shadow.setMeta("clock", "\(last.ms).\(last.n)")
     }
 
     /// The time a change gets: its own when it knows, else now. Always after the copy it was made from.
     private func stamp(_ kind: SyncKind, _ value: JSONValue, after: SyncStamp) -> SyncStamp {
         let now = tick()
         guard let own = kind.time?(value)?.timeIntervalSince1970, own > 0, own < 1e11 else { return now }
-        return min(now, max(SyncStamp(Int(own * 1000)), SyncStamp(after.ms, after.n + 1)))
+        return min(now, max(SyncStamp(Int(own * 1000)), after.next))
     }
 
     /// Records of a kind as the group has them, for things that are only shown: the other devices and their tabs.
@@ -238,6 +260,7 @@ public actor SyncEngine {
         for kind in source.kinds { pictures[kind.name] = await look(kind, &report, &looked) }
         for round in 0..<6 {
             try await pull(&report, heal: &heal)
+            settleClock()
             report.waiting = [:]
             var touched = false
             for kind in source.kinds {
@@ -300,6 +323,15 @@ public actor SyncEngine {
             return
         }
         guard let e = open(got.blob, got.name) else { return }
+        guard e.stamp.ms <= latest else {
+            // From a time that is not yet. Taken as it is, it would win over every change for years. The copy here,
+            // if there is one, goes up again.
+            guard var row else { return }
+            row.rev = got.rev
+            if !row.blob.isEmpty { heal.insert(row.name) }
+            shadow.save(row)
+            return
+        }
         if last < e.stamp { last = e.stamp; shadow.setMeta("clock", "\(last.ms).\(last.n)") }
         if row == nil { row = .init(name: got.name, kind: e.kind, id: e.id) }
         guard var row, row.blob.isEmpty || row.rev < got.rev else { return }
@@ -603,27 +635,33 @@ public actor SyncEngine {
     /// - Parameter staying: who gets the new key, by id, with that device's own key: what the person saw and agreed to.
     ///   Anyone else on the list stops it, or a removed device could come back under another name.
     public func newKey(without removed: Set<String>, staying: [String: String]) async throws -> SyncSecret {
+        // Who is handed the new key, and with what. This device's own key is never read from the list: anyone with the
+        // old secret can write there, also under this device's name.
+        var handed = [device: deviceKey.publicKey]
         for one in values(Self.deviceKind) where !removed.contains(one.id) && one.id != device {
             let name = one.value["name"]?.stringValue ?? ""
             guard let agreed = staying[one.id] else { throw NewDevice(name: name) }
-            guard one.value["box"]?.stringValue == agreed, agreed == shadow.meta("box:" + one.id) ?? agreed else { throw ChangedDevice(name: name) }
+            guard one.value["box"]?.stringValue == agreed, agreed == shadow.meta("box:" + one.id) ?? agreed,
+                  let raw = Data(base64Encoded: agreed), let key = try? Curve25519.KeyAgreement.PublicKey(rawRepresentation: raw) else { throw ChangedDevice(name: name) }
+            handed[one.id] = key
         }
         let next = SyncSecret.new(), nextKeys = SyncKeys(next)
         var boxes: [String: JSONValue] = [:]
-        for one in values(Self.deviceKind) where !removed.contains(one.id) {
-            guard let raw = Data(base64Encoded: one.value["box"]?.stringValue ?? ""), let their = try? Curve25519.KeyAgreement.PublicKey(rawRepresentation: raw) else { continue }
-            var sender = try HPKE.Sender(recipientKey: their, ciphersuite: Self.suite, info: Data("kea sync new key".utf8))
-            let box = try sender.seal(next.raw, authenticating: Data(one.id.utf8))
-            boxes[one.id] = [.string(sender.encapsulatedKey.base64EncodedString()), .string(box.base64EncodedString())]
+        for (id, key) in handed {
+            var sender = try HPKE.Sender(recipientKey: key, ciphersuite: Self.suite, info: Data("kea sync new key".utf8))
+            let box = try sender.seal(next.raw, authenticating: Data(id.utf8))
+            boxes[id] = [.string(sender.encapsulatedKey.base64EncodedString()), .string(box.base64EncodedString())]
         }
-        let info = try await server.makeSpace(nextKeys)
-        // Everything goes along, also what this Kea does not know or cannot read now.
+        // Everything goes along, also what this Kea does not know or cannot read now. Put together before the server is
+        // asked for anything: what goes along is the list that was just looked at.
         var rows: [SyncShadow.Row] = []
         for row in shadow.all() {
-            guard let e = open(row.blob, row.name) else { continue }
+            guard var e = open(row.blob, row.name) else { continue }
+            if row.kind == Self.deviceKind, row.id == device { e.value?["box"] = .string(deviceKey.publicKey.rawRepresentation.base64EncodedString()) }
             let out = (row.kind == Self.deviceKind || row.kind == "tabs") && removed.contains(row.id)
             rows.append(try moved(row, e, to: nextKeys, tombstone: out))
         }
+        let info = try await server.makeSpace(nextKeys)
         var start = 0
         while start < rows.count {
             var end = start, size = 0

@@ -157,18 +157,20 @@ struct FakeDevice {
         SyncKind("picture", big: true),
     ]
 
-    init(_ name: String, _ secret: SyncSecret, _ server: FakeSyncServer, kinds: [SyncKind] = FakeDevice.kinds, now: @escaping @Sendable () -> Date = { Date() }) throws {
+    init(_ name: String, _ secret: SyncSecret, _ server: FakeSyncServer, kinds: [SyncKind] = FakeDevice.kinds, now: @escaping @Sendable () -> Date = { Date() }, file at: URL? = nil) throws {
         self.name = name
         key = Curve25519.KeyAgreement.PrivateKey()
         source = FakeSyncSource(kinds)
-        file = FileManager.default.temporaryDirectory.appendingPathComponent("kea-sync-\(UUID().uuidString)/sync.sqlite")
+        file = at ?? FileManager.default.temporaryDirectory.appendingPathComponent("kea-sync-\(UUID().uuidString)/sync.sqlite")
         engine = try SyncEngine(file: file, secret: secret, device: name, deviceKey: key, server: server, source: source, now: now)
     }
 
     /// Puts this device on the list, as the app does.
     func signIn() async {
-        await source.put(SyncEngine.deviceKind, name, ["name": .string(name), "box": .string(key.publicKey.rawRepresentation.base64EncodedString())])
+        await source.put(SyncEngine.deviceKind, name, ["name": .string(name), "box": .string(box)])
     }
+
+    var box: String { key.publicKey.rawRepresentation.base64EncodedString() }
 
     /// The list as the person sees it, all of them ticked.
     func seen() async -> [String: String] {

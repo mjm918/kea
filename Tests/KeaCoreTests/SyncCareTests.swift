@@ -171,6 +171,105 @@ import Testing
         await #expect(throws: SyncEngine.Ended.moved(next)) { try await b.engine.run() }
     }
 
+    /// Whoever has the old secret can also write this device's own entry, with another key in it.
+    @Test func thisDevicesOwnKeyIsNotReadFromTheList() async throws {
+        let (a, b) = try pair()
+        await b.signIn()
+        try await settle(a, b)
+        // The thief calls itself "one", as this device is called, and wins the race: it has written last.
+        let thief = try FakeDevice("one", secret, server)
+        await thief.signIn()
+        _ = try await thief.engine.run(); _ = try await a.engine.run()
+        let next = try await a.engine.newKey(without: [], staying: ["two": b.box])
+        // It finds an entry under its name, but one it cannot open.
+        do { _ = try await thief.engine.run(); Issue.record("The thief goes on as if nothing was") } catch { #expect(error as? SyncEngine.Ended != .moved(next)) }
+        await #expect(throws: SyncEngine.Ended.moved(next)) { try await b.engine.run() }
+        // And the list in the new place has the right key again.
+        let c = try FakeDevice("three", next, server)
+        _ = try await c.engine.run()
+        #expect(await c.seen()["one"] == a.box)
+    }
+
+    /// A key that is none, on a device that was agreed to, stops it. It is not left out without a word.
+    @Test func aDeviceWithABrokenKeyIsNotLeftOutQuietly() async throws {
+        let (a, b) = try pair()
+        await b.source.put(SyncEngine.deviceKind, "two", ["name": "two", "box": "bm9uZQ=="])
+        try await settle(b, a)
+        await #expect(throws: SyncEngine.ChangedDevice(name: "two")) { try await a.engine.newKey(without: [], staying: ["two": "bm9uZQ=="]) }
+        #expect(await a.engine.secret == secret)
+    }
+
+    /// Someone in the group counts up to the end, so that nobody could come after it.
+    @Test func aCounterAtItsEndGoesOnInTheNextMoment() async throws {
+        let clock = Clock(), (a, b) = try pair(clock)
+        await a.source.put("item", "x", "start")
+        try await settle(a, b)
+        for n in [SyncStamp.most - 1, SyncStamp.most] {
+            let bad = try forged("bad\(n)", clock: "\(1_800_000_000_000 + 86_400_000).\(n)", at: clock.now)
+            await bad.source.put("item", "x", .string("counted \(n)"))
+            _ = try await bad.engine.run(); try await settle(a, b)
+            await b.source.put("item", "x", .string("b after \(n)")); try await settle(b, a)
+            #expect(await a.source.get("item", "x") == .string("b after \(n)"))
+            await a.source.put("item", "x", .string("a after \(n)")); try await settle(a, b)
+            #expect(await b.source.get("item", "x") == .string("a after \(n)"))
+        }
+    }
+
+    /// A change from years ahead would win over every other one until then.
+    @Test func aChangeFromYearsAheadIsNotTaken() async throws {
+        let clock = Clock(), (a, b) = try pair(clock)
+        await a.source.put("item", "x", "ours")
+        try await settle(a, b)
+        let bad = try FakeDevice("bad", secret, server, now: { clock.now.addingTimeInterval(5 * 366 * 86_400) })
+        _ = try await bad.engine.run()
+        await bad.source.put("item", "x", "from 2032"); await bad.source.put("item", "y", "new from 2032")
+        _ = try await bad.engine.run()
+        try await settle(a, b)
+        for one in [a, b] {
+            #expect(await one.source.get("item", "x") == "ours")
+            #expect(await one.source.get("item", "y") == nil)
+        }
+        // What is there goes on: also under the name of the one that was not taken.
+        clock.day(1)
+        await b.source.put("item", "x", "b later"); await b.source.put("item", "y", "b made it"); try await settle(b, a)
+        #expect(await a.source.get("item", "x") == "b later")
+        #expect(await a.source.get("item", "y") == "b made it")
+        let c = try FakeDevice("three", secret, server, now: { clock.now })
+        _ = try await c.engine.run()
+        #expect(await c.source.get("item", "x") == "b later")
+    }
+
+    /// The clock of this Mac was years ahead while it was offline, and was put right.
+    @Test func aClockPutRightIsNotHeldAgainstThisMac() async throws {
+        let mine = Clock(), theirs = Clock()
+        let a = try FakeDevice("one", secret, server, now: { mine.now }), b = try FakeDevice("two", secret, server, now: { theirs.now })
+        await a.source.put("item", "x", "start")
+        try await settle(a, b)
+        mine.day(5 * 366)
+        await server.setOffline(true)
+        await a.source.put("item", "x", "written with a wrong clock")
+        _ = try? await a.engine.run()
+        await server.setOffline(false)
+        mine.day(1); theirs.day(1)
+        try await settle(a, b)
+        #expect(await b.source.get("item", "x") == "written with a wrong clock")
+        await b.source.put("item", "x", "b later"); theirs.day(1.1); try await settle(b, a)
+        #expect(await a.source.get("item", "x") == "b later")
+        await a.source.put("item", "x", "a later"); mine.day(1.2); try await settle(a, b)
+        #expect(await b.source.get("item", "x") == "a later")
+    }
+
+    /// A device whose clock stands where the test wants it.
+    private func forged(_ name: String, clock: String, at now: Date) throws -> FakeDevice {
+        let file = FileManager.default.temporaryDirectory.appendingPathComponent("kea-sync-\(UUID().uuidString)/sync.sqlite")
+        try FileManager.default.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
+        do {
+            let shadow = try SyncShadow(path: file)
+            shadow.setMeta("clock", clock)
+        }
+        return try FakeDevice(name, secret, server, now: { now }, file: file)
+    }
+
     /// The server may leave the end of a long push without an answer. That goes up in the next round.
     @Test func whatGotNoAnswerIsSentAgain() async throws {
         let clock = Clock(), (a, b) = try pair(clock)
