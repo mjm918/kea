@@ -802,18 +802,20 @@ final class AppModel: BrowserServices {
 
     // MARK: What plugins can ask the browser
 
+    // A plugin can save or send what it reads, so these three say nothing of Ghost Mode.
+
     func pageInfo() -> JSONValue {
-        guard let tab = browser.tab, let url = tab.url else { return .null }
+        guard let tab = browser.tab, !tab.desk.isGhost, let url = tab.url else { return .null }
         return ["url": .string(url.absoluteString), "title": .string(tab.title), "host": .string(tab.displayHost), "tab": .string(tab.id)]
     }
 
     func pageText() async -> String {
-        guard let tab = browser.tab, tab.url != nil else { return "" }
+        guard let tab = browser.tab, !tab.desk.isGhost, tab.url != nil else { return "" }
         return await tab.webView.run("return " + PageScripts.pageText).stringValue ?? ""
     }
 
     func tabsList() -> JSONValue {
-        .array(browser.desk.tabs.map { tab in
+        .array((browser.ghost ? [] : browser.desk.tabs).map { tab in
             ["id": .string(tab.id), "title": .string(tab.title), "url": .string(tab.url?.absoluteString ?? ""),
              "selected": .bool(tab.id == browser.tab?.id)]
         })

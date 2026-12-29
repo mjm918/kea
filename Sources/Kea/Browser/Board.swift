@@ -68,7 +68,7 @@ extension ClipsModel {
 
     /// With no board named, it goes on the board the desk shows.
     func addPicture(_ data: Data, desk: String, board: String? = nil, caption: String = "", title: String = "", url: String = "") {
-        guard let folder = pictures, let image = NSImage(data: data) else { return }
+        guard !AppModel.shared.ghostKeepsNothing(desk), let folder = pictures, let image = NSImage(data: data) else { return }
         try? FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
         var clip = Clip(desk: desk, text: caption, title: title, url: url, kind: "picture", board: board ?? self.board(in: desk).id)
         let name = "\(clip.id).\(Self.fileExtension(of: data))"
@@ -84,6 +84,7 @@ extension ClipsModel {
 
     @discardableResult
     func addNote(desk: String, board: String? = nil, text: String = "") -> String {
+        guard !AppModel.shared.ghostKeepsNothing(desk) else { return "" }
         let clip = Clip(desk: desk, text: text, title: "", url: "", kind: "note", board: board ?? self.board(in: desk).id)
         clips.append(clip)
         write()

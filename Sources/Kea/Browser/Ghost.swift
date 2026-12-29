@@ -15,6 +15,10 @@ extension BrowserModel {
         let ghostDesk = app.ghostDesk ?? Desk(id: UUID().uuidString, name: "Ghost Mode", symbol: "eye.slash", usesDefaultStore: false, ghost: true)
         app.ghostDesk = ghostDesk
         deskBeforeGhost = deskID
+        // A board or a question about one that is still open belongs to the desk you leave.
+        boardOpen = false
+        bookmarkOpen = false
+        finishPick(nil)
         TabPeek.shared.hide(now: true)
         deskID = ghostDesk.id
         if ghostDesk.tabs.isEmpty { _ = newTab() }

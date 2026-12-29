@@ -310,6 +310,8 @@ final class PageScriptInstaller {
         }
         for (contribution, spec) in app.host.registry.pageScripts() {
             guard let record = app.host.record(contribution.pluginID) else { continue }
+            // Only Kea's own parts work inside a page in Ghost Mode, not the plugins you added.
+            if tab.desk.isGhost, record.origin != .builtin { continue }
             switch app.pageAccess(record.manifest) {
             case true?:
                 let seesSecrets = record.manifest.permissions.contains(PluginPermission.pageSecrets.rawValue)

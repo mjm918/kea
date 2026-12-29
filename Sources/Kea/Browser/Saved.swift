@@ -247,6 +247,7 @@ final class ClipsModel {
 
     @discardableResult
     func newBoard(in desk: String, name: String? = nil, show: Bool = true) -> Board? {
+        guard !AppModel.shared.ghostKeepsNothing(desk) else { return nil }
         let all = boards(in: desk)
         guard all.count < Self.boardLimit else { return nil }
         // The desk's one stand-in board becomes a real one first, so it keeps its place and its pieces.
