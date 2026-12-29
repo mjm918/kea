@@ -21,7 +21,7 @@ enum SyncDebug {
         case "erase": return ToolOutput(await sync.turnOff(erase: true) ?? "erased")
         case "remove":
             guard let device = sync.devices.first(where: { !$0.isThis }) else { return .error("No other device") }
-            return ToolOutput(await sync.remove(device) ?? "removed \(device.name)")
+            return ToolOutput(await sync.testRemove(device) ?? "removed \(device.name)")
         case "now": sync.syncNow()
         case "sheet": sync.testSheet = part(1)
         case "front": sync.testFront = part(1) != "off"; sync.syncNow()

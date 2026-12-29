@@ -170,6 +170,8 @@ enum MailPerfTools {
         let mail = MailModel.shared
         guard let account = mail.accounts.first else { return "no account" }
         let store = mail.store, own = mail.ownAddresses
+        // With no mail server behind the test, there is no inbox yet.
+        if store.mailboxes(account: account.id).isEmpty { store.saveMailboxes(account: account.id, [KeaCore.MailBox(account: account.id, path: "INBOX", name: "Inbox", role: "inbox")]) }
         let inbox = store.mailboxes(account: account.id).first { $0.role == "inbox" }?.path ?? "INBOX"
         let me = (account.name, account.address)
         let began = Date()
@@ -317,6 +319,14 @@ enum MailPerfTools {
         func part(_ index: Int) -> String { parts.indices.contains(index) ? parts[index] : "" }
         switch part(0) {
         case "fill": return await fill(Int(part(1)) ?? 1000)
+        case "leave":  // "leave|address": asks a stand-in list on this Mac to stop, as after a yes. "leave" says how it stands.
+            guard let message = MailModel.shared.messages.last else { return "no mail is open" }
+            if let url = URL(string: part(1)), url.host == "127.0.0.1" {
+                var request = URLRequest(url: url)
+                request.httpMethod = "POST"
+                MailActions.leave(message, with: request)
+            }
+            return "leaving=\(MailModel.shared.leaving[MailLeave.key(message)].map { "\($0)" } ?? "-") toast=\(AppModel.shared.browser.toast ?? "-")"
         case "churn":
             startChurn(Double(part(1)) ?? 20)
             return "churn started"
@@ -335,7 +345,8 @@ enum MailPerfTools {
             let all = scrollViews()
             guard let index = Int(part(1)), all.indices.contains(index) else { return listScrolls() }
             let scroll = all[index], clip = scroll.contentView
-            let bottom = max(0, (scroll.documentView?.frame.height ?? 0) - clip.bounds.height)
+            // What lies over the end of the list, as the reply box does, can be scrolled free.
+            let bottom = max(0, (scroll.documentView?.frame.height ?? 0) - clip.bounds.height + scroll.contentInsets.bottom)
             clip.scroll(to: NSPoint(x: 0, y: min(bottom, CGFloat(Double(part(2)) ?? 0))))
             scroll.reflectScrolledClipView(clip)
             return "at=\(Int(clip.bounds.minY)) of \(Int(bottom))"

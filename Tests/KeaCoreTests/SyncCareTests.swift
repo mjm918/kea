@@ -143,11 +143,51 @@ import Testing
         await thief.source.put(SyncEngine.deviceKind, "two", ["name": "two", "box": own["box"]!])
         _ = try await thief.engine.run()
         _ = try await a.engine.run()
-        await #expect(throws: SyncEngine.ChangedDevice(name: "two")) { try await a.engine.newKey(without: ["three"]) }
+        await #expect(throws: SyncEngine.ChangedDevice(name: "two")) { try await a.newKey(without: ["three"]) }
         // The second puts its own entry right as soon as it sees it.
         try await settle(b, a)
         #expect(await a.engine.values(SyncEngine.deviceKind).first { $0.id == "two" }?.value["box"] == theirs["box"])
-        _ = try await a.engine.newKey(without: ["three"])
+        _ = try await a.newKey(without: ["three"])
+    }
+
+    /// A stolen device holds the group's secret, so it can write a made-up device on the list, with a key of its own.
+    /// That one is handed nothing the person did not agree to.
+    @Test func aMadeUpDeviceIsNotHandedTheNewKey() async throws {
+        let (a, b) = try pair()
+        let thief = try FakeDevice("three", secret, server)
+        for one in [a, b, thief] { await one.signIn() }
+        try await settle(a, b, thief)
+        let seen = await a.seen()
+        // It comes while the person looks at the question.
+        let again = try FakeDevice("four", secret, server)
+        await again.source.put(SyncEngine.deviceKind, "four", ["name": "two", "box": .string(again.key.publicKey.rawRepresentation.base64EncodedString())])
+        _ = try await again.engine.run()
+        _ = try await a.engine.run()
+        await #expect(throws: SyncEngine.NewDevice(name: "two")) { try await a.engine.newKey(without: ["three"], staying: seen) }
+        #expect(await a.engine.secret == secret)
+        // Now it was on the screen, and its tick taken off.
+        let next = try await a.engine.newKey(without: ["three", "four"], staying: seen)
+        for one in [thief, again] { await #expect(throws: SyncEngine.Ended.removed) { try await one.engine.run() } }
+        await #expect(throws: SyncEngine.Ended.moved(next)) { try await b.engine.run() }
+    }
+
+    /// The server may leave the end of a long push without an answer. That goes up in the next round.
+    @Test func whatGotNoAnswerIsSentAgain() async throws {
+        let clock = Clock(), (a, b) = try pair(clock)
+        for i in 0..<6 { await a.source.put("item", "n\(i)", .string("a\(i)")) }
+        try await settle(a, b)
+        for i in 0..<6 { await a.source.put("item", "n\(i)", .string("second \(i)")) }
+        _ = try await a.engine.run()
+        clock.day(0.01)
+        for i in 0..<6 { await b.source.put("item", "m\(i)", .string("mine \(i)")); await b.source.put("item", "n\(i)", .string("b\(i)")) }
+        await server.setAnswers(1)
+        for _ in 0..<12 { _ = try await b.engine.run() }
+        await server.setAnswers(.max)
+        try await settle(a, b)
+        for i in 0..<6 {
+            #expect(await a.source.get("item", "m\(i)") == .string("mine \(i)"))
+            #expect(await a.source.get("item", "n\(i)") == .string("b\(i)"))
+        }
     }
 
     @Test func oneThatDoesNotFitDoesNotHoldUpTheRest() async throws {

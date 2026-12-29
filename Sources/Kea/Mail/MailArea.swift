@@ -44,10 +44,13 @@ struct MailArea: View {
         }
         .overlay(alignment: .bottom) {
             VStack(spacing: 8) {
+                // The bars over a page are not here: Mail takes the page's place.
+                if let text = browser.toast { ToastBar(text: text) }
                 MailDoneBar()
                 MailUndoBar()
             }
-            .padding(.bottom, 22)
+            .padding(.bottom, 22).padding(.horizontal, 16)
+            .animation(reduceMotion ? nil : theme.spring, value: browser.toast)
             .animation(reduceMotion ? nil : .spring(duration: 0.3, bounce: 0.1), value: mail.done == nil)
         }
         .overlay {

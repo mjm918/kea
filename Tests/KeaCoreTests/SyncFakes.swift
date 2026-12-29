@@ -16,6 +16,8 @@ actor FakeSyncServer: SyncServing, SyncMeeting {
 
     func setOffline(_ on: Bool) { offline = on }
     func setBeforePush(_ run: (@Sendable () async throws -> Void)?) { beforePush = run }
+    private var answers = Int.max
+    func setAnswers(_ most: Int) { answers = most }
     func setLimit(_ bytes: Int) { limit = bytes }
     /// A server that lies: empties a record, or puts an old copy back under a new number.
     func force(_ keys: SyncKeys, _ name: String, _ blob: Data) {
@@ -53,6 +55,8 @@ actor FakeSyncServer: SyncServing, SyncMeeting {
         pushes += 1
         var out: [SyncPutAnswer] = []
         for put in puts {
+            // As the real one does when it sent back a lot already.
+            if out.count >= answers { break }
             if let had = s.rows[put.name], had.rev != put.base { out.append(.clash(had)); continue }
             if put.blob.isEmpty { s.rows[put.name] = nil; out.append(.kept(name: put.name, rev: s.head)); continue }
             let had = s.rows[put.name]?.blob.count ?? 0
@@ -165,4 +169,11 @@ struct FakeDevice {
     func signIn() async {
         await source.put(SyncEngine.deviceKind, name, ["name": .string(name), "box": .string(key.publicKey.rawRepresentation.base64EncodedString())])
     }
+
+    /// The list as the person sees it, all of them ticked.
+    func seen() async -> [String: String] {
+        Dictionary(await engine.values(SyncEngine.deviceKind).map { ($0.id, $0.value["box"]?.stringValue ?? "") }, uniquingKeysWith: { a, _ in a })
+    }
+
+    func newKey(without removed: Set<String>) async throws -> SyncSecret { try await engine.newKey(without: removed, staying: await seen()) }
 }

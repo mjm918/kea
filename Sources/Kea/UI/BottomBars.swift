@@ -13,13 +13,7 @@ struct BottomBars: View {
         let agents = app.agents
         let trials = app.store.trials.compactMap { app.host.record($0) }
         VStack(spacing: 10) {
-            if let text = browser.toast {
-                Text(text)
-                    .font(theme.font()).foregroundStyle(theme.ink)
-                    .padding(.horizontal, 14).padding(.vertical, 9)
-                    .panelSurface(radius: 12)
-                    .transition(.move(edge: .bottom).combined(with: .opacity))
-            }
+            if let text = browser.toast { ToastBar(text: text) }
             if let tab = browser.tab, browser.popupNotice == tab.id {
                 PopupBar(tab: tab).transition(.move(edge: .bottom).combined(with: .opacity))
             }
@@ -66,6 +60,21 @@ struct BottomBars: View {
         return browser === app.browsers.first && !browser.ghost && browser.tab?.hangs != true && browser.popupNotice == nil
             && app.store.trials.isEmpty && agents.approval == nil && agents.session == nil && agents.humanCheckHost == nil
             && Casting.shared.session == nil
+    }
+}
+
+/// A short message that goes away by itself.
+struct ToastBar: View {
+    let text: String
+    @Environment(\.theme) private var theme
+
+    var body: some View {
+        Text(text)
+            .font(theme.font()).foregroundStyle(theme.ink)
+            .fixedSize(horizontal: false, vertical: true)
+            .padding(.horizontal, 14).padding(.vertical, 9)
+            .panelSurface(radius: 12)
+            .transition(.move(edge: .bottom).combined(with: .opacity))
     }
 }
 

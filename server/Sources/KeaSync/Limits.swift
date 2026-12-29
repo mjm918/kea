@@ -24,7 +24,9 @@ actor Limits {
         bucket.time = now
         guard bucket.left >= 1 else {
             buckets[who] = bucket
-            throw Refusal.busy(max(1, Int(((1 - bucket.left) / rate).rounded(.up))))
+            // With a limit of 0 it never fills.
+            let wait = rate > 0 ? ((1 - bucket.left) / rate).rounded(.up) : seconds
+            throw Refusal.busy(Int(min(max(1, wait), 86_400)))
         }
         bucket.left -= amount
         buckets[who] = bucket

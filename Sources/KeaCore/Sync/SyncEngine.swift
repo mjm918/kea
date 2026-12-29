@@ -98,6 +98,10 @@ public actor SyncEngine {
     /// whoever has the group's secret can write such a record, also a Mac that is about to be removed.
     public struct ChangedDevice: Error, Equatable { public var name: String }
 
+    /// A device is on the list that the person was not shown when they said who stays. A stolen one can write such an
+    /// entry too, to be handed the new key under another name.
+    public struct NewDevice: Error, Equatable { public var name: String }
+
     public static let maxRecord = 3_000_000
     static let batchRows = 200, batchBytes = 3_500_000
     static let movedKind = "moved"
@@ -155,7 +159,9 @@ public actor SyncEngine {
         }
 
         init?(_ json: JSONValue) {
-            guard let kind = json["k"]?.stringValue, let id = json["i"]?.stringValue, let ms = json["s"]?[0]?.intValue, let n = json["s"]?[1]?.intValue else { return nil }
+            guard let kind = json["k"]?.stringValue, let id = json["i"]?.stringValue, let ms = json["s"]?[0]?.intValue, let n = json["s"]?[1]?.intValue,
+                  // Room to count on from it, whatever is written there.
+                  (0...1 << 53).contains(ms), (0...1 << 53).contains(n) else { return nil }
             self.init(kind: kind, id: id, stamp: SyncStamp(ms, n), by: json["by"]?.stringValue ?? "", value: json["d"]?.boolValue == true ? nil : json["v"])
         }
     }
@@ -594,9 +600,13 @@ public actor SyncEngine {
 
     /// Makes a new key without some devices: the group moves to a new space, the others are handed the new key, each
     /// locked with that device's own. What a removed device has already, it keeps; it gets nothing new.
-    public func newKey(without removed: Set<String>) async throws -> SyncSecret {
+    /// - Parameter staying: who gets the new key, by id, with that device's own key: what the person saw and agreed to.
+    ///   Anyone else on the list stops it, or a removed device could come back under another name.
+    public func newKey(without removed: Set<String>, staying: [String: String]) async throws -> SyncSecret {
         for one in values(Self.deviceKind) where !removed.contains(one.id) && one.id != device {
-            guard let box = one.value["box"]?.stringValue, box == shadow.meta("box:" + one.id) ?? box else { throw ChangedDevice(name: one.value["name"]?.stringValue ?? "") }
+            let name = one.value["name"]?.stringValue ?? ""
+            guard let agreed = staying[one.id] else { throw NewDevice(name: name) }
+            guard one.value["box"]?.stringValue == agreed, agreed == shadow.meta("box:" + one.id) ?? agreed else { throw ChangedDevice(name: name) }
         }
         let next = SyncSecret.new(), nextKeys = SyncKeys(next)
         var boxes: [String: JSONValue] = [:]

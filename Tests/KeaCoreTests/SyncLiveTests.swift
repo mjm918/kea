@@ -54,7 +54,7 @@ import Testing
         let a = try device("one", secret)
         await a.source.put("item", "x", "1")
         _ = try await a.engine.run()
-        let next = try await a.engine.newKey(without: [])
+        let next = try await a.engine.newKey(without: [], staying: [:])
         await a.source.put("item", "x", "2")
         _ = try await a.engine.run()
         let c = try device("three", next)

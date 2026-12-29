@@ -297,6 +297,8 @@ final class MailModel {
     var showsUnsubscribes = false { didSet { if showsUnsubscribes != oldValue { reload() } } }
     /// How many such mails Sent holds.
     private(set) var unsubscribes = 0
+    /// Lists that were asked to stop, by `MailLeave.key`.
+    var leaving: [String: MailLeave] = [:]
     /// The message being written, in the reader's place.
     var composer: MailComposer?
     private(set) var outbox: [MailOutgoing] = []

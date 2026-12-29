@@ -15,13 +15,11 @@ struct SyncPane: View {
 
     enum Ask: Identifiable {
         case off, erase, goBack
-        case remove(SyncModel.Device)
         var id: String {
             switch self {
             case .off: "off"
             case .erase: "erase"
             case .goBack: "back"
-            case .remove(let device): device.id
             }
         }
     }
@@ -38,7 +36,8 @@ struct SyncPane: View {
                 case "add": sheet = .add
                 case "join": sheet = .join
                 case "type": sheet = .typeWords
-                case "words": sheet = .words(await sync.testWords() ?? SyncSecret.new().words, first: true)
+                case "words": sheet = .words(await sync.testWords() ?? SyncSecret.new().words, .first)
+                case "key": sheet = .newKey(without: sync.devices.first { !$0.isThis })
                 default: sheet = nil
                 }
             }
@@ -95,7 +94,7 @@ struct SyncPane: View {
             let secret = SyncSecret.new()
             trouble = await sync.turnOn(secret, joining: false)
             working = false
-            if trouble == nil { sheet = .words(secret.words, first: true) }
+            if trouble == nil { sheet = .words(secret.words, .first) }
         }
     }
 
@@ -142,7 +141,7 @@ struct SyncPane: View {
                         Text(device.isThis ? "This Mac" : "Last used \(Self.day(device.seen))").font(.caption).foregroundStyle(.secondary)
                     }
                     Spacer()
-                    if !device.isThis { Button("Remove…") { asking = .remove(device) }.controlSize(.small).disabled(working) }
+                    if !device.isThis { Button("Remove…") { trouble = nil; sheet = .newKey(without: device) }.controlSize(.small).disabled(working) }
                 }
             }
             HStack(spacing: 10) {
@@ -179,6 +178,9 @@ struct SyncPane: View {
         Section {
             SyncRow(title: "Recovery words", text: "24 words that bring everything back if you lose every Mac.") {
                 Button("Show…") { showWords() }.controlSize(.small)
+            }
+            SyncRow(title: "New key", text: "Makes new recovery words and locks out everyone else. For when a Mac or the words got into other hands.") {
+                Button("Make New…") { trouble = nil; sheet = .newKey(without: nil) }.controlSize(.small).disabled(working)
             }
             if sync.report.limit > 0 {
                 LabeledContent("Space used") {
@@ -225,7 +227,7 @@ struct SyncPane: View {
 
     private func showWords() {
         Task {
-            if let secret = await sync.secret(because: "show the recovery words") { sheet = .words(secret.words, first: false) }
+            if let secret = await sync.secret(because: "show the recovery words") { sheet = .words(secret.words, .again) }
         }
     }
 
@@ -245,7 +247,6 @@ struct SyncPane: View {
         case .off: "Stop syncing this Mac?"
         case .erase: "Turn sync off on every Mac?"
         case .goBack: "Go back to before this Mac joined?"
-        case .remove(let device): "Remove \(device.name)?"
         case nil: ""
         }
     }
@@ -255,7 +256,6 @@ struct SyncPane: View {
         case .off: "What is on this Mac stays. Changes here no longer reach your other Macs."
         case .erase: "The server’s copy is erased and can’t be brought back. Every Mac keeps what it has now."
         case .goBack: "Desks, settings, plugins, passwords, mail accounts and history go back to how they were. Changes since then are lost on this Mac. Your other Macs keep theirs. Kea restarts."
-        case .remove: "It gets nothing new from now on, but keeps what it already has. If it was lost or stolen, change your important passwords too."
         }
     }
 
@@ -264,7 +264,6 @@ struct SyncPane: View {
         case .off: "Turn Off"
         case .erase: "Erase and Turn Off"
         case .goBack: "Go Back"
-        case .remove: "Remove"
         }
     }
 
@@ -278,7 +277,6 @@ struct SyncPane: View {
             case .goBack:
                 _ = await sync.turnOff()
                 sync.backup.goBack()
-            case .remove(let device): trouble = await sync.remove(device)
             }
             working = false
         }
@@ -307,13 +305,17 @@ private struct SyncRow<Buttons: View>: View {
 
 enum SyncSheet: Identifiable {
     /// The recovery words. `first`: right after sync was turned on.
-    case words([String], first: Bool)
+    case words([String], Words)
     /// This Mac is new: it shows a code.
     case join
     /// This Mac is new: the 24 words are typed.
     case typeWords
     /// This Mac syncs already: the other one's code is typed.
     case add
+    /// A new key for the Macs that stay, without one of them or without anyone.
+    case newKey(without: SyncModel.Device?)
+
+    enum Words { case first, again, new }
 
     var id: String {
         switch self {
@@ -321,6 +323,7 @@ enum SyncSheet: Identifiable {
         case .join: "join"
         case .typeWords: "type"
         case .add: "add"
+        case .newKey: "key"
         }
     }
 }
@@ -332,10 +335,11 @@ struct SyncSheetView: View {
     var body: some View {
         Group {
             switch sheet {
-            case .words(let words, let first): WordsSheet(words: words, first: first) { go(nil) }
+            case .words(let words, let why): WordsSheet(words: words, why: why) { go(nil) }
             case .join: JoinSheet(go: go)
             case .typeWords: TypeWordsSheet(go: go)
             case .add: AddSheet { go(nil) }
+            case .newKey(let device): NewKeySheet(without: device, go: go)
             }
         }
         .frame(width: 460)
@@ -357,14 +361,14 @@ private struct SheetTitle: View {
 
 private struct WordsSheet: View {
     let words: [String]
-    let first: Bool
+    let why: SyncSheet.Words
     let done: () -> Void
     @State private var copied = false
 
     var body: some View {
         VStack(alignment: .leading, spacing: 18) {
-            SheetTitle(title: first ? "Sync is on. Keep these words" : "Recovery words",
-                       text: "Write them down or keep them in a safe place. They bring everything back if you lose every Mac. Anyone who has them can read what you sync, so do not share them.")
+            SheetTitle(title: why == .first ? "Sync is on. Keep these words" : why == .new ? "Keep your new words" : "Recovery words",
+                       text: (why == .new ? "The old words no longer work. " : "") + "Write them down or keep them in a safe place. They bring everything back if you lose every Mac. Anyone who has them can read what you sync, so do not share them.")
             Grid(alignment: .leading, horizontalSpacing: 14, verticalSpacing: 7) {
                 ForEach(0..<8, id: \.self) { row in
                     GridRow {
@@ -386,14 +390,23 @@ private struct WordsSheet: View {
             HStack {
                 Button(copied ? "Copied" : "Copy") {
                     let board = NSPasteboard.general
-                    board.clearContents()
+                    // For this Mac only: they do not go to an iPhone or another Mac nearby.
+                    board.prepareForNewContents(with: .currentHostOnly)
                     board.setString(words.joined(separator: " "), forType: .string)
                     // Clipboard keepers leave out what is marked as secret.
                     board.setString("", forType: NSPasteboard.PasteboardType("org.nspasteboard.ConcealedType"))
+                    let count = board.changeCount
                     copied = true
+                    // They open everything, so they never stay there, whatever is set for passwords.
+                    Task {
+                        try? await Task.sleep(for: .seconds(60))
+                        if board.changeCount == count { board.clearContents() }
+                        copied = false
+                    }
                 }
+                if copied { Text("They leave the clipboard in a minute.").font(.caption).foregroundStyle(.secondary) }
                 Spacer()
-                Button(first ? "I Kept Them" : "Done", action: done).buttonStyle(.borderedProminent).keyboardShortcut(.defaultAction)
+                Button(why == .again ? "Done" : "I Kept Them", action: done).buttonStyle(.borderedProminent).keyboardShortcut(.defaultAction)
             }
         }
     }
@@ -589,6 +602,69 @@ private struct AddSheet: View {
                 typed = ""
                 step = .typing
             }
+        }
+    }
+}
+
+/// Who gets a new key. Everyone on the list is named: whoever has the group's key, also a stolen Mac, can put a name on it.
+private struct NewKeySheet: View {
+    let without: SyncModel.Device?
+    let go: (SyncSheet?) -> Void
+    private let sync = SyncModel.shared
+    /// What the list held when the sheet opened. Only what was on the screen counts as agreed to.
+    @State private var others: [SyncModel.Device] = []
+    @State private var out: Set<String> = []
+    @State private var trouble: String?
+    @State private var working = false
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 18) {
+            SheetTitle(title: without.map { "Remove “\($0.name)”?" } ?? "Make a new key?",
+                       text: without == nil
+                           ? "Your Macs go on with a new key and new recovery words. The old words stop working."
+                           : "It gets nothing new from now on, but keeps what it already has. If it was lost or stolen, change your important passwords too. You get new recovery words.")
+            if !others.isEmpty {
+                VStack(alignment: .leading, spacing: 10) {
+                    Text("These Macs stay. Take the tick off any you do not know.").fixedSize(horizontal: false, vertical: true)
+                    ForEach(others) { device in
+                        Toggle(isOn: Binding { !out.contains(device.id) } set: { if $0 { out.remove(device.id) } else { out.insert(device.id) } }) {
+                            VStack(alignment: .leading, spacing: 1) {
+                                Text(device.name)
+                                Text("Last used \(device.seen.formatted(date: .abbreviated, time: .omitted))").font(.caption).foregroundStyle(.secondary)
+                            }
+                            .padding(.leading, 4)
+                        }
+                        .toggleStyle(.checkbox).disabled(working)
+                    }
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(14)
+                .background(Color.primary.opacity(0.06), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+            }
+            if let trouble { Text(trouble).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true) }
+            HStack {
+                if working { ProgressView().controlSize(.small) }
+                Spacer()
+                Button("Cancel") { go(nil) }.keyboardShortcut(.cancelAction).disabled(working)
+                Button(without == nil ? "Make New Key" : "Remove", action: make).buttonStyle(.borderedProminent).disabled(working)
+            }
+        }
+        .onAppear(perform: read)
+    }
+
+    private func read() { others = sync.devices.filter { !$0.isThis && $0.id != without?.id } }
+
+    private func make() {
+        working = true
+        trouble = nil
+        Task {
+            let removed = others.filter { out.contains($0.id) } + (without.map { [$0] } ?? [])
+            let done = await sync.newKey(without: removed, staying: others.filter { !out.contains($0.id) })
+            working = false
+            if let words = done.words { go(.words(words, .new)); return }
+            trouble = done.trouble
+            // The list may be another one now: it is read again, and agreed to again.
+            if done.trouble != nil { read() }
         }
     }
 }

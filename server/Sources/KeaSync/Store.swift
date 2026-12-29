@@ -144,19 +144,22 @@ public actor Store {
     }
 
     /// Takes changes. One made from an older copy than the one here is not taken: the newer copy goes back instead.
-    func push(_ id: String, _ puts: [Put], now: Int) throws -> (space: Space, answers: [Answer]) {
+    /// After `most` bytes of those the rest is left without an answer, or a few names could ask for the whole space
+    /// many times over. Devices send again what got no answer.
+    func push(_ id: String, _ puts: [Put], now: Int, most: Int = 2_000_000) throws -> (space: Space, answers: [Answer]) {
         guard var space = try space(id) else { throw Refusal.missing }
         if space.state == .closed { throw Refusal.closed }
         if space.state == .erased { throw Refusal.erased }
         let before = space.bytes
-        var answers: [Answer] = []
+        var answers: [Answer] = [], back = 0
         try exec("BEGIN IMMEDIATE")
         do {
             for put in puts {
+                if back > most { break }
                 let had = try query("SELECT name, rev, blob FROM rows WHERE space = ? AND name = ?", [id, put.name]) {
                     Row(name: Self.text($0, 0), rev: Self.int($0, 1), blob: Self.data($0, 2))
                 }.first
-                if let had, had.rev != put.base { answers.append(.clash(had)); continue }
+                if let had, had.rev != put.base { answers.append(.clash(had)); back += had.blob.count; continue }
                 if put.blob.isEmpty {
                     // Too old to keep. The other devices know that by themselves, so nothing of it stays.
                     if let had {
@@ -189,8 +192,12 @@ public actor Store {
     func close(_ id: String, keep: String) throws { try end(id, .closed, "DELETE FROM rows WHERE space = ? AND name <> ?", [id, keep]) }
     func erase(_ id: String) throws { try end(id, .erased, "DELETE FROM rows WHERE space = ?", [id]) }
 
+    /// A closed space stays as it is: a device that was left out still has the old key, and must not be able to take
+    /// away the record that tells the others where the group went.
     private func end(_ id: String, _ state: Space.State, _ delete: String, _ args: [Any]) throws {
         guard let space = try space(id) else { throw Refusal.missing }
+        if space.state == .closed { throw Refusal.closed }
+        if space.state == .erased { throw Refusal.erased }
         try exec("BEGIN IMMEDIATE")
         do {
             try run(delete, args)

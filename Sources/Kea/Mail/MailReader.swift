@@ -360,13 +360,7 @@ struct MailMessageCard: View {
                 }
                 ForEach(body.cards) { card in MailCardView(card: card, account: message.account) }
                 ForEach(body.dates) { date in MailDateCard(date: date, message: message) }
-                if let unsubscribe = body.unsubscribe {
-                    HStack(spacing: 6) {
-                        Text("This is a mailing list.").font(.system(size: 12)).foregroundStyle(.secondary)
-                        Button("Unsubscribe") { MailActions.unsubscribe(unsubscribe, message: message) }.buttonStyle(BarButtonStyle(small: true)).fixedSize()
-                            .help(unsubscribe.oneClick ? "Kea tells the list to stop, without opening its page." : "Opens the list’s own page to stop its mail.")
-                    }
-                }
+                if let unsubscribe = body.unsubscribe { MailLeaveRow(unsubscribe: unsubscribe, message: message) }
                 if !body.files.isEmpty {
                     MailFlow(spacing: 8) {
                         ForEach(body.files) { file in MailFileBox(file: file, message: message) }

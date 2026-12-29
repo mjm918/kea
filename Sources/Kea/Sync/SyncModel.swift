@@ -41,6 +41,8 @@ final class SyncModel {
         var app: String
         var seen: Date
         var isThis: Bool
+        /// Its own key, which a new secret is locked with.
+        var box = ""
     }
 
     struct OtherTabs: Identifiable, Equatable {
@@ -271,16 +273,32 @@ final class SyncModel {
         await was?.value
     }
 
-    /// Takes a device out: the others get a new key, it gets nothing new. What it has, it keeps.
-    func remove(_ device: Device) async -> String? {
-        guard on, let engine else { return nil }
+    /// Makes a new key and new recovery words. The devices that stay are handed the key, the removed ones get nothing
+    /// new. What they have, they keep.
+    /// - Parameter staying: the ones the person saw and left ticked. This Mac always stays.
+    /// - Returns: the new words, or what went wrong. Neither when the owner of this Mac said no.
+    func newKey(without removed: [Device], staying: [Device]) async -> (words: [String]?, trouble: String?) {
+        guard await Self.owner(removed.isEmpty ? "make a new sync key" : "remove a Mac from sync") else { return (nil, nil) }
+        let trouble = await rotate(without: removed, staying: staying)
+        return (trouble == nil ? await engine?.secret.words : nil, trouble)
+    }
+
+    #if DEBUG
+    func testRemove(_ device: Device) async -> String? { await rotate(without: [device], staying: devices.filter { $0.id != device.id }) }
+    #endif
+
+    private func rotate(without removed: [Device], staying: [Device]) async -> String? {
+        guard on, let engine else { return "Sync is off." }
         await quiet()
         defer { run() }
         do {
             // Everything newer first, so the new place starts complete.
             _ = try await round(engine)
-            let next = try await engine.newKey(without: [device.id])
+            let next = try await engine.newKey(without: Set(removed.map(\.id)), staying: Dictionary(staying.map { ($0.id, $0.box) }, uniquingKeysWith: { a, _ in a }))
             return keep(next) ? nil : "Kea could not save the new key in the Keychain."
+        } catch let new as SyncEngine.NewDevice {
+            await look(engine)
+            return "\(new.name.isEmpty ? "Another Mac" : "“\(new.name)”") was added a moment ago, so no key was made. Look at your Macs again: take out any you do not know."
         } catch let changed as SyncEngine.ChangedDevice {
             let name = changed.name.isEmpty ? "another Mac" : "“\(changed.name)”"
             return "The key of \(name) is not the one this Mac knows, so the new key would not be safe with it. Remove \(name) first, then add it again."
@@ -428,7 +446,7 @@ final class SyncModel {
         let me = config.device
         let list = await engine.values(SyncEngine.deviceKind).map { one in
             Device(id: one.id, name: one.value["name"]?.stringValue ?? "Mac", model: one.value["model"]?.stringValue ?? "", app: one.value["app"]?.stringValue ?? "",
-                   seen: Date(timeIntervalSince1970: (one.value["day"]?.doubleValue ?? 0) * 86_400), isThis: one.id == me)
+                   seen: Date(timeIntervalSince1970: (one.value["day"]?.doubleValue ?? 0) * 86_400), isThis: one.id == me, box: one.value["box"]?.stringValue ?? "")
         }.sorted { ($0.isThis ? 0 : 1, $0.name, $0.id) < ($1.isThis ? 0 : 1, $1.name, $1.id) }
         if list != devices { devices = list }
         let names = Dictionary(list.map { ($0.id, $0.name) }, uniquingKeysWith: { a, _ in a })

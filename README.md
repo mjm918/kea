@@ -176,8 +176,9 @@ The Mail button sits in the top bar. Add Gmail, Outlook, iCloud or any other acc
 - **What syncs**: desks, pins, bookmarks, boards, settings, looks, plugins and routines. Passwords, mail accounts,
   history and the list of open tabs each have a switch.
 - **Locked before it leaves your Mac.** The server keeps sealed records it cannot read. Website sign-ins, Ghost Mode
-  and downloads never leave a Mac. Turning sync on, adding a Mac and showing the recovery words ask for Touch ID or
-  your Mac's password.
+  and downloads never leave a Mac. Turning sync on, adding or removing a Mac and showing the recovery words ask for
+  Touch ID or your Mac's password.
+- **A Mac got lost?** Remove it. Kea shows the Macs that stay, and only those get a new key.
 - **Nothing goes missing quietly**: changes made on two Macs are put together, an older password is kept in the item's
   history, and Kea asks before it deletes many things everywhere. **Go Back** undoes a join.
 - **24 recovery words** bring everything back if you lose every Mac.

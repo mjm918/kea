@@ -205,19 +205,27 @@ enum MailActions {
             alert.addButton(withTitle: "Unsubscribe")
             alert.addButton(withTitle: "Cancel")
             guard alert.runModal() == .alertFirstButtonReturn else { return }
-            Task {
-                do {
-                    let (_, response) = try await MailQuietWeb.session.data(for: request)
-                    let status = (response as? HTTPURLResponse)?.statusCode ?? 0
-                    app.toast((200..<400).contains(status) ? "Asked \(message.from.shown) to stop. It can take a few days." : "The list answered \(status). Try its own page: right-click the mail.")
-                } catch {
-                    app.toast("The list could not be reached: \(error.localizedDescription)")
-                }
-            }
+            leave(message, with: request)
         } else if let link = unsubscribe.links.first {
             MailLinkOpener.open(link, account: message.account)
         } else if let mailto = unsubscribe.mailto {
             write(mailto: mailto, from: message.account)
+        }
+    }
+
+    /// Asks the list to stop, after the person said yes. How it goes shows in the mail, beside the button.
+    static func leave(_ message: MailRow, with request: URLRequest, session: URLSession = MailQuietWeb.session) {
+        let mail = MailModel.shared, list = MailLeave.key(message)
+        guard mail.leaving[list] != .asking else { return }
+        mail.leaving[list] = .asking
+        Task {
+            do {
+                let (_, response) = try await session.data(for: request)
+                let status = (response as? HTTPURLResponse)?.statusCode ?? 0
+                mail.leaving[list] = (200..<400).contains(status) ? .asked : .failed("The list said no (\(status)).")
+            } catch {
+                mail.leaving[list] = .failed("The list could not be reached.")
+            }
         }
     }
 

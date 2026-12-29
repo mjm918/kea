@@ -173,6 +173,8 @@ import Testing
         // The same thing changed on both: whoever did it last.
         await a.source.put("item", "x", "from a"); _ = try await a.engine.run(); _ = try await b.engine.run()
         await b.source.put("item", "x", "b first"); _ = try? await b.engine.run()
+        // Within one thousandth of a second nobody can tell who was last.
+        try await Task.sleep(for: .milliseconds(3))
         await a.source.put("item", "x", "a last"); try await settle(a, b)
         #expect(await b.source.get("item", "x") == "a last")
     }
@@ -402,7 +404,7 @@ import Testing
         await a.source.put("item", "x", "before")
         try await settle(a, b, c)
         #expect(await a.engine.values(SyncEngine.deviceKind).count == 3)
-        let next = try await a.engine.newKey(without: ["three"])
+        let next = try await a.newKey(without: ["three"])
         #expect(next != secret)
         await a.source.put("item", "x", "after")
         _ = try await a.engine.run()

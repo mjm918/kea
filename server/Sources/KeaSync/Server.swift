@@ -52,6 +52,8 @@ public struct Server: Sendable {
     let limits = Limits(), bell = Bell(), rooms = Rooms(), gate = Gate(3), senders = Senders()
 
     static let maxBody = 5_500_000, maxRecord = 3_200_000, maxRows = 500
+    /// Bytes one address may be sent, filling again in ten minutes.
+    static let downBurst = 120_000_000.0
 
     public init(_ config: Config) throws {
         self.config = config
@@ -132,8 +134,10 @@ public struct Server: Sendable {
               let sign = request.headers[HTTPField.Name("X-Kea-Sign")!].flatMap({ Data(base64Encoded: $0) }) else { throw Refusal.unsigned }
         let space = try await store.space(id)
         guard let raw = given ?? space?.key else { throw Refusal.missing }
+        // Compared, never subtracted: `time` is anything a stranger cares to write, also the smallest number there is.
+        let now = Int(Date().timeIntervalSince1970)
         // A space is named after its key, so a key opens only its own.
-        guard Self.spaceID(raw) == id, abs(Int(Date().timeIntervalSince1970) - time) <= 120,
+        guard Self.spaceID(raw) == id, time >= now - 120, time <= now + 120,
               let key = try? Curve25519.Signing.PublicKey(rawRepresentation: raw),
               key.isValidSignature(sign, for: Self.signText(method: request.method.rawValue, path: request.uri.string, space: id, time: time, body: body)) else { throw Refusal.unsigned }
         if space?.state == .erased { throw Refusal.erased }
@@ -202,11 +206,11 @@ public struct Server: Sendable {
                 guard let space = try await signed(request, body: Data()) else { throw Refusal.missing }
                 let since = request.uri.queryParameters.get("since", as: Int.self) ?? 0
                 // An answer is in memory until it is read, however slowly.
-                try await limits.take("down " + who, 0, burst: 120_000_000, seconds: 600)
+                try await limits.take("down " + who, 0, burst: Self.downBurst, seconds: 600)
                 return try await gate.pass {
                     let (space, rows, more) = try await store.pull(space.id, since: since)
                     try await store.touch(space.id, now: Int(Date().timeIntervalSince1970))
-                    await limits.charge("down " + who, rows.reduce(0) { $0 + $1.blob.count }, burst: 120_000_000, seconds: 600)
+                    await limits.charge("down " + who, rows.reduce(0) { $0 + $1.blob.count }, burst: Self.downBurst, seconds: 600)
                     var info = Info(space, limit: limit)
                     info.more = more
                     info.rows = rows.map { .init(n: $0.name, rev: $0.rev, b: $0.blob) }
@@ -221,6 +225,7 @@ public struct Server: Sendable {
                 try await limits.take("all " + who, burst: 240, seconds: 60)
                 try await known(request)
                 try await limits.take("grow " + who, 0, burst: most, seconds: 86_400)
+                try await limits.take("down " + who, 0, burst: Self.downBurst, seconds: 600)
                 // Whole first, and only then to the few who work at a time: a slow sender holds nobody up.
                 let body = try await senders.pass(who) { try await Self.body(request, upTo: Self.maxBody) }
                 return try await gate.pass {
@@ -229,6 +234,8 @@ public struct Server: Sendable {
                     guard puts.count <= Self.maxRows, puts.allSatisfy({ Self.isHex($0.name, 40) && $0.blob.count <= Self.maxRecord }) else { throw Refusal.bad("Those records do not fit.") }
                     let (after, answers) = try await store.push(space.id, puts, now: Int(Date().timeIntervalSince1970))
                     await limits.charge("grow " + who, after.bytes - space.bytes, burst: most, seconds: 86_400)
+                    // What goes back is read from the disk and sent, as in a pull.
+                    await limits.charge("down " + who, answers.reduce(0) { if case .clash(let row) = $1 { $0 + row.blob.count } else { $0 } }, burst: Self.downBurst, seconds: 600)
                     if after.head > space.head { await bell.ring(space.id) }
                     var info = Info(after, limit: limit)
                     info.results = answers.map {
