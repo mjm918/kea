@@ -140,9 +140,8 @@ struct BrowserRoot: View {
                 } else {
                 VStack(spacing: 0) {
                     if !floating {
-                        // In front of the page below it, whatever that page draws: a page that reaches up under
-                        // the title bar (a fill does, by itself) must never take the top bar's clicks.
-                        ToolbarStrip(lightsOverlap: lights).zIndex(1)
+                        // Room for the toolbar, which lies over all this.
+                        Color.clear.frame(height: strip).allowsHitTesting(false)
                         ForEach(topBars, id: \.0.id) { item, spec in
                             PanelContent(pluginID: item.pluginID, content: spec.content)
                                 .frame(height: spec.size.map { CGFloat($0) })
@@ -173,10 +172,11 @@ struct BrowserRoot: View {
                             .transition(.move(edge: .bottom).combined(with: .opacity))
                     }
                 }
-                if floating {
-                    if !(browser.tab?.isStartPage ?? true) { ScrollUnderBand(height: strip + 22) }
-                    ToolbarStrip(lightsOverlap: lights)
-                }
+                if floating, !(browser.tab?.isStartPage ?? true) { ScrollUnderBand(height: strip + 22) }
+                // One toolbar, floating or not: with two, one faded out and the other in each time a panel opened.
+                // In front of the page, whatever that page draws: a page that reaches up under the title bar (a fill
+                // does, by itself) must never take the top bar's clicks.
+                ToolbarStrip(lightsOverlap: lights)
                 }
             }
             if let (item, spec) = right {
@@ -649,6 +649,8 @@ struct PanelContent: View {
 struct WebContainer: NSViewRepresentable {
     let tab: WebTab?
     let browser: BrowserModel
+    /// Keeps the page still while its room changes.
+    let calm: PageCalm
     /// How much of the page's top sits under a floating toolbar. The page lays out below it and
     /// scrolls under it.
     var topInset: CGFloat = 0
@@ -658,18 +660,11 @@ struct WebContainer: NSViewRepresentable {
     var onClick: (() -> Void)?
 
     func makeNSView(context: Context) -> NSView {
-        let root = NSView()
-        root.wantsLayer = true
         // Behind the page and out of sight: the agents' tab while you are on another desk.
-        let stage = StageView(frame: root.bounds)
-        stage.autoresizingMask = [.width, .height]
-        stage.wantsLayer = true
+        let stage = StageView()
         stage.alphaValue = 0
-        let page = NSView(frame: root.bounds)
-        page.autoresizingMask = [.width, .height]
-        page.wantsLayer = true
-        root.addSubview(stage)
-        root.addSubview(page)
+        let root = PageStand(stage: stage)
+        calm.stand = root
         if isMain { browser.stageHost = stage }
         if onClick != nil {
             let coordinator = context.coordinator
@@ -709,14 +704,15 @@ struct WebContainer: NSViewRepresentable {
 
     func updateNSView(_ root: NSView, context: Context) {
         context.coordinator.onClick = onClick
-        guard root.subviews.count == 2 else { return }
-        let container = root.subviews[1]
+        guard let root = root as? PageStand else { return }
+        calm.stand = root
+        let container = root.page
         // A new tab shows Kea's start screen on the window, so its empty page stays out of sight.
         container.isHidden = tab?.isStartPage ?? true
         let me = ObjectIdentifier(browser)
         // Another window has this tab: leave it there until the user asks for it here.
         if let tab, let owner = tab.shownBy, owner != me {
-            for sub in container.subviews { sub.removeFromSuperview() }
+            root.show(nil)
             if context.coordinator.shown !== tab { context.coordinator.release(me) }
             context.coordinator.shown = nil
             return
@@ -725,15 +721,10 @@ struct WebContainer: NSViewRepresentable {
         if context.coordinator.shown !== tab { context.coordinator.release(me) }
         context.coordinator.shown = tab
         if let tab, tab.shownBy != me { tab.shownBy = me }
-        for sub in container.subviews where sub !== wanted { sub.removeFromSuperview() }
-        if let wanted, wanted.superview !== container {
-            wanted.frame = container.bounds
-            wanted.autoresizingMask = [.width, .height]
-            container.addSubview(wanted)
-        }
-        if let page = tab?.webView, page.obscuredContentInsets.top != topInset {
-            page.obscuredContentInsets = NSEdgeInsets(top: topInset, left: 0, bottom: 0, right: 0)
-        }
+        // Told a moment later: a view must not change what is shown while it is being shown.
+        root.cameIn = { [weak calm, weak tab] in DispatchQueue.main.async { if let calm, let tab { calm.cameIn(tab) } } }
+        root.show(wanted)
+        root.inset(top: topInset)
     }
 }
 
@@ -807,9 +798,10 @@ struct PageArea: View {
 
         ZStack {
             if let split = browser.currentSplit {
-                SplitArea(split: split, topInset: topInset)
+                SplitArea(split: split, topInset: topInset).transition(.identity)
             } else {
-                WebContainer(tab: tab, browser: browser, topInset: topInset)
+                // No fade between the two: a page is in one place at a time, and the other faded over nothing.
+                SteadyPage(tab: tab, browser: browser, topInset: topInset).transition(.identity)
             }
             if browser.currentSplit != nil {
                 // Each pane shows its own start page or error.

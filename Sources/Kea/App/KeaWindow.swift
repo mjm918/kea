@@ -80,17 +80,28 @@ import SwiftUI
     // In full screen the Mac draws a window's toolbar as a solid bar across the top. Ours is empty and
     // would only cover the real top strip, so it is hidden for as long as full screen lasts.
     func windowWillEnterFullScreen(_ notification: Notification) {
+        browser.changingScreen = true
         window.toolbar?.isVisible = false
         browser.isFullScreen = true
     }
 
+    func windowDidEnterFullScreen(_ notification: Notification) { browser.changingScreen = false }
+
     func windowDidFailToEnterFullScreen(_ window: NSWindow) {
+        browser.changingScreen = false
         leaveFullScreen()
         FullScreenRepair.refused(window)
     }
-    func windowWillExitFullScreen(_ notification: Notification) { leaveFullScreen() }
-    func windowDidExitFullScreen(_ notification: Notification) { leaveFullScreen() }
+    func windowWillExitFullScreen(_ notification: Notification) {
+        browser.changingScreen = true
+        leaveFullScreen()
+    }
+    func windowDidExitFullScreen(_ notification: Notification) {
+        browser.changingScreen = false
+        leaveFullScreen()
+    }
     func windowDidFailToExitFullScreen(_ window: NSWindow) {
+        browser.changingScreen = false
         window.toolbar?.isVisible = false
         browser.isFullScreen = true
     }

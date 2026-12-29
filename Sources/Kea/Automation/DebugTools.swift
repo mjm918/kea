@@ -1022,6 +1022,16 @@ enum DebugTools {
         case "hover_rows":
             // "on" shows every tab row as it looks with the pointer on it (the next change to a row redraws it).
             DebugState.hoverRows = value == "on"
+        case "drag_window":
+            // "-300": the right edge of the window goes that far and back, step by step, as a hand drags it.
+            guard let window = app.browser.window, let far = Double(value) else { return .error("No window, or no number") }
+            let start = window.frame
+            for step in 1...90 {
+                let way = step <= 40 ? Double(step) / 40 : step <= 50 ? 1 : 1 - Double(step - 50) / 40
+                window.setFrame(CGRect(x: start.minX, y: start.minY, width: start.width + far * way, height: start.height), display: true)
+                try? await Task.sleep(for: .milliseconds(step == 50 ? 500 : 14))
+            }
+            return ToolOutput("\(Int(window.frame.width))")
         case "main_menu":
             // "Tabs" lists that menu as it would show now. "Tabs>Mute Tab" picks an item, as its shortcut would.
             let path = value.split(separator: ">").map(String.init)

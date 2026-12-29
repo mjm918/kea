@@ -144,7 +144,7 @@ private struct SplitPane: View {
     var body: some View {
         let shape = RoundedRectangle(cornerRadius: 12, style: .continuous)
         ZStack {
-            WebContainer(tab: tab, browser: browser, isMain: main) { [weak browser, weak tab] in
+            SteadyPage(tab: tab, browser: browser, isMain: main) { [weak browser, weak tab] in
                 guard let browser, let tab, browser.tab?.id != tab.id else { return }
                 browser.select(tab)
             }

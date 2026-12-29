@@ -93,6 +93,8 @@ final class BrowserModel {
     var popupNotice: String?
     /// The window is in full screen (no traffic lights to leave room for).
     var isFullScreen = false
+    /// On the way into or out of full screen: macOS films the window then, so the page changes size without a blur.
+    @ObservationIgnored var changingScreen = false
     /// Height of the top strip. It matches the window's title bar so the window buttons sit in its middle.
     var stripHeight: CGFloat = 40
     /// Where the window's close, minimise and zoom buttons end, from the window's left edge.
