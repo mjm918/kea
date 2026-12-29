@@ -434,6 +434,26 @@ enum PageScripts {
     static let agent = #"""
     (function () {
       if (globalThis.__keaPage) return;
+      // A page can give an image the name "activeElement", and the document then answers with that image. So the
+      // document is asked through the browser's own getters. A page cannot reach those in Kea's world.
+      const document = (function (real) {
+        const own = {};
+        for (const name of ['activeElement', 'body', 'documentElement', 'title']) {
+          const get = Object.getOwnPropertyDescriptor(Document.prototype, name).get;
+          Object.defineProperty(own, name, { get: function () { return get.call(real); } });
+        }
+        for (const name of ['querySelectorAll', 'getElementById', 'elementFromPoint', 'createRange', 'createTreeWalker']) {
+          const ask = Document.prototype[name];
+          own[name] = function () { return ask.apply(real, arguments); };
+        }
+        return own;
+      })(globalThis.document);
+      // A form hands out its fields by name: one called "getAttribute" takes the place of the form's own.
+      // So a form is never asked by its own methods.
+      const E = Element.prototype;
+      function attr(el, name) { return E.getAttribute.call(el, name); }
+      const askChildren = Object.getOwnPropertyDescriptor(E, 'children').get, askShadow = Object.getOwnPropertyDescriptor(E, 'shadowRoot').get;
+      function childrenOf(el) { return askChildren.call(el); }
       const S = { next: 1, ids: new WeakMap(), els: new Map() };
 
       function refFor(el) {
@@ -453,7 +473,7 @@ enum PageScripts {
       function shown(el) {
         const cs = getComputedStyle(el);
         if (cs.display === 'none' || cs.visibility === 'hidden' || cs.visibility === 'collapse') return false;
-        if (el.getAttribute('aria-hidden') === 'true') return false;
+        if (attr(el, 'aria-hidden') === 'true') return false;
         return true;
       }
       function hasBox(el) {
@@ -461,14 +481,14 @@ enum PageScripts {
         return r.width > 0 && r.height > 0;
       }
       function isSecret(el) {
-        const ac = (el.getAttribute('autocomplete') || '').toLowerCase();
+        const ac = (attr(el, 'autocomplete') || '').toLowerCase();
         return el.type === 'password' || ac.indexOf('password') >= 0 || ac.indexOf('one-time-code') >= 0 || ac.indexOf('cc-') === 0;
       }
       function roleOf(el) {
-        const explicit = el.getAttribute('role');
+        const explicit = attr(el, 'role');
         if (explicit) return explicit;
         const tag = el.tagName.toLowerCase();
-        if (tag === 'a') return el.hasAttribute('href') ? 'link' : '';
+        if (tag === 'a') return (attr(el, 'href') !== null) ? 'link' : '';
         if (tag === 'button' || tag === 'summary') return 'button';
         if (tag === 'select') return 'combobox';
         if (tag === 'textarea') return 'textbox';
@@ -489,9 +509,9 @@ enum PageScripts {
       const interactiveRoles = new Set(['link', 'button', 'checkbox', 'radio', 'tab', 'menuitem', 'menuitemcheckbox', 'menuitemradio',
         'option', 'switch', 'combobox', 'textbox', 'searchbox', 'slider', 'spinbutton', 'treeitem', 'file']);
       function labelOf(el) {
-        const aria = el.getAttribute('aria-label');
+        const aria = attr(el, 'aria-label');
         if (aria) return clean(aria, 80);
-        const by = el.getAttribute('aria-labelledby');
+        const by = attr(el, 'aria-labelledby');
         if (by) {
           const t = by.split(/\s+/).map(function (id) { const n = document.getElementById(id); return n ? n.innerText : ''; }).join(' ');
           if (t.trim()) return clean(t, 80);
@@ -501,13 +521,13 @@ enum PageScripts {
           if (el.labels && el.labels.length) { const t = clean(el.labels[0].innerText, 80); if (t) return t; }
           const t = (el.type || '').toLowerCase();
           if (t === 'submit' || t === 'button' || t === 'reset') return clean(el.value || t, 80);
-          return clean(el.getAttribute('placeholder') || el.getAttribute('title') || el.getAttribute('name') || '', 80);
+          return clean(attr(el, 'placeholder') || attr(el, 'title') || attr(el, 'name') || '', 80);
         }
         const text = clean(el.innerText, 80);
         if (text) return text;
         const img = el.querySelector('img[alt], svg[aria-label]');
-        if (img) return clean(img.getAttribute('alt') || img.getAttribute('aria-label'), 80);
-        return clean(el.getAttribute('title') || '', 80);
+        if (img) return clean(attr(img, 'alt') || attr(img, 'aria-label'), 80);
+        return clean(attr(el, 'title') || '', 80);
       }
       function q(text) { return '"' + text.replace(/"/g, "'") + '"'; }
 
@@ -515,14 +535,14 @@ enum PageScripts {
         const tag = el.tagName.toLowerCase();
         let line = '[' + refFor(el) + '] ' + role + ' ' + q(labelOf(el));
         if (role === 'link') {
-          const href = el.getAttribute('href') || '';
+          const href = attr(el, 'href') || '';
           if (href && href[0] !== '#' && href.indexOf('javascript:') !== 0) line += ' → ' + clean(href, 90);
         } else if (tag === 'select') {
           const opts = Array.prototype.slice.call(el.options, 0, 30).map(function (o) { return clean(o.text, 40); });
           line += ' value=' + q(clean(el.selectedOptions[0] ? el.selectedOptions[0].text : '', 40)) + ' options: ' + opts.join(' | ');
           if (el.options.length > 30) line += ' | … ' + (el.options.length - 30) + ' more';
         } else if (role === 'checkbox' || role === 'radio' || role === 'switch') {
-          const on = tag === 'input' ? el.checked : el.getAttribute('aria-checked') === 'true';
+          const on = tag === 'input' ? el.checked : attr(el, 'aria-checked') === 'true';
           line += on ? ' (checked)' : ' (not checked)';
         } else if (role === 'textbox' || role === 'searchbox' || role === 'spinbutton') {
           if (tag === 'input' || tag === 'textarea') {
@@ -535,11 +555,11 @@ enum PageScripts {
             if (t) line += ' value=' + q(t);
           }
         }
-        if (el.disabled || el.getAttribute('aria-disabled') === 'true') line += ' (disabled)';
+        if (el.disabled || attr(el, 'aria-disabled') === 'true') line += ' (disabled)';
         if (el.required) line += ' (required)';
-        const expanded = el.getAttribute('aria-expanded');
+        const expanded = attr(el, 'aria-expanded');
         if (expanded) line += expanded === 'true' ? ' (open)' : ' (closed)';
-        if (el.getAttribute('aria-selected') === 'true' || el.getAttribute('aria-current')) line += ' (selected)';
+        if (attr(el, 'aria-selected') === 'true' || attr(el, 'aria-current')) line += ' (selected)';
         return line;
       }
 
@@ -567,7 +587,7 @@ enum PageScripts {
           if (skipTags.has(tag)) return;
           if (!shown(el)) return;
           if (tag === 'iframe') { if (hasBox(el)) push(depth, 'frame ' + q(clean(el.title || el.name || '', 60)) + ' (its content is not read) ' + clean(el.src || '', 90)); return; }
-          if (tag === 'img') { const alt = clean(el.getAttribute('alt') || '', 80); if (alt && hasBox(el)) push(depth, 'image ' + q(alt)); return; }
+          if (tag === 'img') { const alt = clean(attr(el, 'alt') || '', 80); if (alt && hasBox(el)) push(depth, 'image ' + q(alt)); return; }
           const role = roleOf(el);
           if (interactiveRoles.has(role)) {
             if (hasBox(el) || tag === 'option') push(depth, describe(el, role));
@@ -578,14 +598,14 @@ enum PageScripts {
             if (t) push(depth, '#'.repeat(Number(tag[1])) + ' ' + t);
             if (!el.querySelector('a, button, input')) return;
           } else if (tag === 'form') {
-            push(depth, 'form ' + q(clean(el.getAttribute('aria-label') || el.getAttribute('name') || '', 60)) + ':');
+            push(depth, 'form ' + q(clean(attr(el, 'aria-label') || attr(el, 'name') || '', 60)) + ':');
             depth += 1;
           } else if (tag === 'nav' || tag === 'main' || tag === 'header' || tag === 'footer' || tag === 'aside' || role === 'dialog' || role === 'alert' || role === 'alertdialog' || tag === 'dialog') {
-            push(depth, (role || tag) + (el.getAttribute('aria-label') ? ' ' + q(clean(el.getAttribute('aria-label'), 60)) : '') + ':');
+            push(depth, (role || tag) + (attr(el, 'aria-label') ? ' ' + q(clean(attr(el, 'aria-label'), 60)) : '') + ':');
             depth += 1;
           } else if (tag === 'label' && el.control) {
             // The control carries this text as its name already.
-            for (const child of el.children) walk(child, depth);
+            for (const child of childrenOf(el)) walk(child, depth);
             return;
           } else if (blockTags.has(tag) && !el.querySelector('a, button, input, select, textarea, [role], p, li, div')) {
             const t = clean(el.innerText, 300);
@@ -595,32 +615,30 @@ enum PageScripts {
             const t = ownText(el);
             if (t && hasBox(el)) push(depth, t);
           }
-          for (const child of el.children) walk(child, depth);
-          if (el.shadowRoot) for (const child of el.shadowRoot.children) walk(child, depth);
+          for (const child of childrenOf(el)) walk(child, depth);
+          const shadow = askShadow.call(el);
+          if (shadow) for (const child of shadow.children) walk(child, depth);
         }
         if (document.body) walk(document.body, 0);
         if (cut) out.push('… the page goes on. Scroll and read again, or use find.');
         return out.join('\n');
       }
 
-      // A form hands out its fields by name: one called "querySelectorAll" takes the place of the form's own.
-      // So a form is never asked by its own methods.
-      const E = Element.prototype;
       function formFacts(el) {
-        const form = el.form || el.closest('form');
+        const form = el.form || E.closest.call(el, 'form');
         const facts = { formSubmitName: '', formHasPassword: false, formHasPayment: false, formIsSearch: false, submitsForm: false };
         if (!form) return facts;
         const fields = Array.prototype.slice.call(E.querySelectorAll.call(form, 'input, textarea, select'));
         facts.formHasPassword = fields.some(function (f) { return f.type === 'password'; });
-        facts.formHasPayment = fields.some(function (f) { return (f.getAttribute('autocomplete') || '').toLowerCase().indexOf('cc-') === 0; });
+        facts.formHasPayment = fields.some(function (f) { return (attr(f, 'autocomplete') || '').toLowerCase().indexOf('cc-') === 0; });
         const texty = fields.filter(function (f) { return f.tagName === 'TEXTAREA' || ['text', 'search', 'email', 'tel', 'url', 'number', ''].indexOf((f.type || '').toLowerCase()) >= 0; });
-        const action = (E.getAttribute.call(form, 'action') || '').toLowerCase();
-        facts.formIsSearch = E.getAttribute.call(form, 'role') === 'search' || !!E.closest.call(form, '[role="search"]')
+        const action = (attr(form, 'action') || '').toLowerCase();
+        facts.formIsSearch = attr(form, 'role') === 'search' || !!E.closest.call(form, '[role="search"]')
           || fields.some(function (f) { return f.type === 'search'; })
           || (texty.length === 1 && (/^(q|query|search|s|k|keyword|keywords|term)$/i.test(texty[0].name || '') || /search|find|query/.test(action)));
         const submit = E.querySelector.call(form, 'button[type="submit"], input[type="submit"], input[type="image"], button:not([type])');
         if (submit) facts.formSubmitName = labelOf(submit);
-        const tag = el.tagName.toLowerCase(), type = (el.getAttribute('type') || '').toLowerCase();
+        const tag = el.tagName.toLowerCase(), type = (attr(el, 'type') || '').toLowerCase();
         facts.submitsForm = (tag === 'button' && (type === 'submit' || type === '')) || (tag === 'input' && (type === 'submit' || type === 'image'));
         return facts;
       }
@@ -685,8 +703,8 @@ enum PageScripts {
           const el = byRef(ref);
           if (!el) return null;
           const tag = el.tagName.toLowerCase();
-          return Object.assign({ role: roleOf(el), name: labelOf(el), tag: tag, type: (el.getAttribute('type') || '').toLowerCase(),
-            autocomplete: el.getAttribute('autocomplete') || '', href: el.getAttribute('href') || '',
+          return Object.assign({ role: roleOf(el), name: labelOf(el), tag: tag, type: (attr(el, 'type') || '').toLowerCase(),
+            autocomplete: attr(el, 'autocomplete') || '', href: attr(el, 'href') || '',
             disabled: !!el.disabled, editable: tag === 'input' || tag === 'textarea' || el.isContentEditable }, formFacts(el));
         },
         /// The last look right before the act: what it is now, where it is, and what lies over it. Nothing moves.

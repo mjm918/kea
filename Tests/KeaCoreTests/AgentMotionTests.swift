@@ -113,10 +113,12 @@ struct AgentMotionTests {
         #expect(!field("summary", editable: true))
     }
 
-    @Test func typingInsideAnEditablePartIsJudgedLikeTheClickItStartsWith() {
+    @Test func typingAndKeysInsideAnEditablePartAreJudgedLikeTheClickItStartsWith() {
         // Typing starts with a click. A thing inside an editable part may be a button that does not say so.
-        #expect(RiskRules.assess(.type(submit: false), on: ElementFacts(name: "Delete account", tag: "div", editable: true)) != .none)
-        #expect(RiskRules.assess(.type(submit: false), on: ElementFacts(name: "Dear all", tag: "div", editable: true)) == .none)
+        for action in [AgentAction.type(submit: false), .type(submit: true), .pressEnter, .pressSpace] {
+            #expect(RiskRules.assess(action, on: ElementFacts(name: "Delete account", tag: "div", editable: true)) != .none)
+            #expect(RiskRules.assess(action, on: ElementFacts(name: "Dear all", tag: "div", editable: true)) == .none)
+        }
         #expect(RiskRules.assess(.type(submit: false), on: ElementFacts(role: "textbox", name: "Pay to", tag: "input", type: "text", editable: true)) == .none)
         #expect(RiskRules.assess(.type(submit: false), on: ElementFacts(role: "textbox", name: "Write a reply", tag: "div", editable: true)) == .none)
     }

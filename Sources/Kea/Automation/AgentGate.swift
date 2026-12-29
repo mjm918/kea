@@ -215,20 +215,27 @@ final class AgentGate {
     /// Agents from outside that you stopped, since when, and whether they heard it. Kea can't call them, so one that
     /// was thinking hears it at its next step.
     @ObservationIgnored private var stopped: [ToolCaller: (at: Date, told: Bool)] = [:]
-
-    /// `kea call` in a shell makes a new connection for every step. For a stop it is one and the same agent.
-    private static func forStop(_ caller: ToolCaller) -> ToolCaller {
-        if case .agent(let name, .connection) = caller, name.hasPrefix("kea call") { return .connection("kea call", shell) }
-        return caller
-    }
-    private static let shell = UUID()
+    /// An agent can come back on a new connection, under any name (`kea call` makes a new one for every step). So
+    /// after a stop nobody new gets in until it has been quiet, and one with a stopped agent's name hears it later too.
+    @ObservationIgnored private var newcomers: (at: Date, told: Bool, names: Set<String>)?
+    @ObservationIgnored private var letIn: Set<ToolCaller> = []
 
     /// An agent that just tries again after a stop does not get back in: it has to be quiet for a while first.
     private func refusedAfterStop(_ caller: ToolCaller) -> Bool {
-        let caller = Self.forStop(caller)
-        guard let mark = stopped[caller] else { return false }
-        guard Date().timeIntervalSince(mark.at) < (mark.told ? 10 : 90) else { stopped[caller] = nil; return false }
-        stopped[caller] = (Date(), true)
+        if let mark = stopped[caller] {
+            guard Date().timeIntervalSince(mark.at) < (mark.told ? 10 : 90) else { stopped[caller] = nil; letIn.insert(caller); return false }
+            stopped[caller] = (Date(), true)
+            newcomers?.at = Date()
+            return true
+        }
+        guard case .agent(let name, .connection) = caller, let mark = newcomers, !letIn.contains(caller) else { return false }
+        let since = Date().timeIntervalSince(mark.at)
+        guard since < (!mark.told && mark.names.contains(name) ? 90 : 10) else {
+            letIn.insert(caller)
+            if since >= 90 || mark.told { newcomers = nil; letIn = [] }
+            return false
+        }
+        newcomers = (Date(), true, mark.names)
         return true
     }
 
@@ -423,10 +430,14 @@ final class AgentGate {
     func stopAll() {
         stops += 1
         places[.assistant] = nil
+        newcomers = nil
+        letIn = []
         for case .agent(let name, let origin) in Set(places.keys).union(asking.keys).union(caller.map { [$0] } ?? []) {
             let agent = ToolCaller.agent(name, origin)
             // One in the middle of a step hears it as the answer to that step.
-            stopped[Self.forStop(agent)] = (Date(), asking[agent] != nil)
+            stopped[agent] = (Date(), asking[agent] != nil)
+            guard case .connection = origin else { continue }
+            newcomers = (Date(), (newcomers?.told ?? true) && asking[agent] != nil, (newcomers?.names ?? []).union([name]))
         }
         endHungPage(workingTab)
         assistant?.stop()

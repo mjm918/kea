@@ -121,8 +121,8 @@ public enum RiskRules {
                 return .needsUser("This part of the page is from another site. Kea cannot see what the key does there.")
             }
         }
-        // To type into a thing it is clicked first.
-        if case .type = action, element.isInsideEditable {
+        // To type into a thing it is clicked first, and Enter or Space may press it.
+        if action != .click, action != .select, element.isInsideEditable {
             let press = assess(.click, on: element)
             if press != .none { return press }
         }
