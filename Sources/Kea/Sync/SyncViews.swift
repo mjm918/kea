@@ -146,7 +146,7 @@ struct SyncPane: View {
             }
             HStack(spacing: 10) {
                 Image(systemName: "plus.circle.fill").frame(width: 24).foregroundStyle(.secondary)
-                SyncRow(title: "Another Mac", text: "Open Settings › Sync there and choose Add This Mac.") {
+                SyncRow(title: "Another Mac", text: "On that Mac, open Settings › Sync and choose Add This Mac. If sync is already on there, turn it off first.") {
                     Button("Add a Mac…") { sheet = .add }.controlSize(.small)
                 }
             }
@@ -193,7 +193,7 @@ struct SyncPane: View {
         }
         if let date = sync.backup.date { goBackSection(date) }
         Section {
-            SyncRow(title: "Stop syncing this Mac", text: "Everything stays here and on your other Macs.") {
+            SyncRow(title: "Stop syncing this Mac", text: "Everything stays here and on your other Macs. Do this first if you want to add this Mac to another one.") {
                 Button("Turn Off…") { asking = .off }.controlSize(.small).disabled(working)
             }
             SyncRow(title: "Stop everywhere", text: "Turns sync off on every Mac and erases the server’s copy.") {
@@ -439,7 +439,7 @@ private struct JoinSheet: View {
         VStack(alignment: .leading, spacing: 18) {
             switch step {
             case .starting, .code:
-                SheetTitle(title: "Type this on your other Mac", text: "There, open Kea’s Settings › Sync and choose Add a Mac. The code works for \(SyncPairing.minutes) minutes.")
+                SheetTitle(title: "Type this on your other Mac", text: "On that Mac, open Kea’s Settings › Sync and choose Add a Mac. The code works for \(SyncPairing.minutes) minutes.")
                 Group {
                     if case .code(let code) = step { Text(SyncPairing.shown(code)).textSelection(.enabled) } else { Text("····-····").foregroundStyle(.tertiary) }
                 }
@@ -534,7 +534,7 @@ private struct AddSheet: View {
         VStack(alignment: .leading, spacing: 18) {
             switch step {
             case .typing, .looking:
-                SheetTitle(title: "Add a Mac", text: "On the new Mac, open Kea’s Settings › Sync and choose Add This Mac. It shows eight letters.")
+                SheetTitle(title: "Add a Mac", text: "On the new Mac, open Kea’s Settings › Sync and choose Add This Mac. It shows eight letters. If sync is already on there, turn it off first.")
                 TextField("Code", text: $typed, prompt: Text("ABCD-EFGH"))
                     .font(.system(size: 24, weight: .semibold, design: .monospaced))
                     .textFieldStyle(.roundedBorder).labelsHidden().multilineTextAlignment(.center)
