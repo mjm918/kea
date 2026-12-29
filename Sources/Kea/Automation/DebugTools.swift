@@ -233,6 +233,42 @@ enum DebugTools {
             }
             return ToolOutput(blocks.joined(separator: "\n") + "\ntold=\(app.assistant.lastPartReport ?? "-")")
         case "stop": app.agents.stopAll()
+        case "my_tab":  // as you would: "new|address" opens a tab, "words" goes to the tab with these words in its title or address
+            if value.hasPrefix("new|") { app.browser.newTab(url: URL(string: String(value.dropFirst(4)))) }
+            else if let tab = app.browser.desk.tabs.first(where: { $0.title.contains(value) || ($0.url?.absoluteString ?? "").contains(value) }) { app.browser.select(tab) }
+            else { return .error("No such tab") }
+        case "my_keys":
+            // Your own keys, through the window: "box" puts the caret in the Assistant's box, "page" in the page, anything else is typed.
+            guard let window = app.browser.window, let root = window.contentView else { return .error("No window") }
+            func boxes(_ view: NSView) -> [NSView] {
+                (((view as? NSTextField)?.isEditable == true || (view as? NSTextView)?.isEditable == true) && !view.isHiddenOrHasHiddenAncestor ? [view] : []) + view.subviews.flatMap(boxes)
+            }
+            let box = boxes(root).max { $0.convert($0.bounds, to: nil).midX < $1.convert($1.bounds, to: nil).midX }
+            if value == "box" { window.makeFirstResponder(box) }
+            else if value == "page" { if let view = app.browser.tab?.webView { window.makeFirstResponder(view) } }
+            else {
+                for letter in value {
+                    let text = letter == "⏎" ? "\r" : String(letter)
+                    for type in [NSEvent.EventType.keyDown, .keyUp] {
+                        if let event = NSEvent.keyEvent(with: type, location: .zero, modifierFlags: [], timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: window.windowNumber,
+                                                        context: nil, characters: text, charactersIgnoringModifiers: text, isARepeat: false, keyCode: letter == "⏎" ? 36 : 0) { window.sendEvent(event) }
+                    }
+                    try? await Task.sleep(for: .milliseconds(60))
+                }
+            }
+            let text = (box as? NSTextField)?.currentEditor()?.string ?? (box as? NSTextField)?.stringValue ?? (box as? NSTextView)?.string ?? "-"
+            return ToolOutput("box=\"\(text)\" keys=\(window.firstResponder.map { String(describing: type(of: $0)) } ?? "-") takenOver=\(app.agents.takenOver)")
+        case "agent_setup":  // "look", "go" presses the big button, "-claude" takes that one out
+            let model = AgentSetupModel.shared
+            await model.look()
+            if value == "go" { await model.setUp() }
+            if value.hasPrefix("-"), let row = model.rows.first(where: { $0.id == value.dropFirst() }) { await model.change(row, add: false) }
+            return ToolOutput(model.rows.map { "\($0.id) \($0.state) \(model.said[$0.id] ?? "")" }.joined(separator: "\n"))
+        case "still": app.agents.glass.testStill = value != "off"
+        case "pause": app.agents.pause()
+        case "go_on": app.agents.goOn()
+        case "glass": return ToolOutput(app.agents.glass.report + " paused=\(app.agents.paused) outcome=\(app.agents.outcome.map { "\($0)" } ?? "-") background=\(app.agents.inBackground) working=\(app.agents.workingTab?.displayHost ?? "-") onPage=\(app.agents.asksOnPage(in: app.browser))")
+        case "pace": app.settings.agentPace = value == "quick" ? "quick" : "calm"
         case "allow": if let id = app.agents.approval?.id { app.agents.answer(id, allow: true) }
         case "deny": if let id = app.agents.approval?.id { app.agents.answer(id, allow: false) }
         case "always": if let id = app.agents.approval?.id { app.agents.answer(id, .always) }
@@ -1817,7 +1853,7 @@ enum DebugTools {
                 let xy = asked[2].split(separator: ",").compactMap { Double($0) }
                 guard xy.count == 2 else { return .error("x,y") }
                 app.browser.select(tab)
-                do { try await PageDriver(tab: tab).click(at: CGPoint(x: xy[0], y: xy[1])) } catch { return .error("click failed: \(error)") }
+                do { try await PageDriver(tab: tab).click(at: CGPoint(x: xy[0], y: xy[1]), app.agents.stops) { CGPoint(x: xy[0], y: xy[1]) } } catch { return .error("click failed: \(error)") }
                 try? await Task.sleep(for: .milliseconds(700))
             }
             let press = tab.lastPress.map { "seen=\($0.seen) player=\($0.overPlayer) control=\($0.control) big=\($0.big) fills=\($0.fillsPage) link=\($0.link?.host ?? "-")" } ?? "none"

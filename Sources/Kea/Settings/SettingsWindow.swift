@@ -143,7 +143,7 @@ struct GradientSwitchKnob: View {
 }
 
 /// A small rounded square with an icon in it, for rows in Settings.
-private struct IconTile: View {
+struct IconTile: View {
     let symbol: String
     var size: CGFloat = 28
 
@@ -394,13 +394,6 @@ private struct PluginRow: View {
 
 private struct AgentsPane: View {
     private let app = AppModel.shared
-    @State private var copied = false
-
-    private var cli: String { Bundle.main.bundleURL.appendingPathComponent("Contents/Helpers/kea").path }
-    private var command: String {
-        let path = cli.contains(" ") ? "\"\(cli)\"" : cli
-        return "\(path) connect claude-code"
-    }
 
     var body: some View {
         @Bindable var app = app
@@ -434,6 +427,21 @@ private struct AgentsPane: View {
                         }
                     }
                 }
+            }
+
+            AgentSetupSection()
+                .disabled(!app.settings.mcpEnabled)
+
+            Section {
+                Picker(selection: $app.settings.agentPace) {
+                    Text("Calm").tag(AgentPace.calm.rawValue)
+                    Text("Quick").tag(AgentPace.quick.rawValue)
+                } label: {
+                    Text("Pace")
+                    Text("How fast the Assistant and other agents move, click and type in a page you can see.")
+                }
+            } header: {
+                Text("In the page")
             }
 
             Section {
@@ -472,33 +480,6 @@ private struct AgentsPane: View {
                     .font(.callout).foregroundStyle(.secondary)
             }
             .disabled(!app.settings.mcpEnabled)
-
-            Section("Connect an agent") {
-                HStack(alignment: .bottom, spacing: 12) {
-                    Image(systemName: "terminal.fill").foregroundStyle(.secondary).padding(.bottom, 7)
-                    VStack(alignment: .leading, spacing: 6) {
-                        Text("Run this in Terminal to add Kea to Claude Code")
-                        Text(command)
-                            .font(.system(size: 12, design: .monospaced))
-                            .lineLimit(1).truncationMode(.head)
-                            .textSelection(.enabled)
-                            .padding(.horizontal, 10)
-                            .frame(maxWidth: .infinity, minHeight: 30, alignment: .leading)
-                            .background(Color.primary.opacity(0.07), in: RoundedRectangle(cornerRadius: 7, style: .continuous))
-                            .overlay(RoundedRectangle(cornerRadius: 7, style: .continuous).strokeBorder(Color.primary.opacity(0.1), lineWidth: 0.5))
-                    }
-                    Button {
-                        NSPasteboard.general.clearContents()
-                        NSPasteboard.general.setString(command, forType: .string)
-                        copied = true
-                    } label: {
-                        Label(copied ? "Copied" : "Copy", systemImage: copied ? "checkmark" : "doc.on.doc.fill").frame(minWidth: 64)
-                    }
-                    .controlSize(.large)
-                }
-                Text("Codex, Cursor and others: add an MCP server that runs \(cli) mcp")
-                    .font(.callout).foregroundStyle(.secondary).textSelection(.enabled)
-            }
 
             Section("Connected") {
                 if !app.mcp.isRunning {
@@ -548,6 +529,7 @@ private struct AgentsPane: View {
         .onChange(of: app.settings.mcpEnabled) { _, _ in app.applyMCPSetting(); app.save() }
         .onChange(of: app.settings.askBeforeAgentConnects) { _, _ in app.save() }
         .onChange(of: app.settings.agentsOwnDesk) { _, _ in app.save() }
+        .onChange(of: app.settings.agentPace) { _, _ in app.save() }
     }
 
     private func deskBinding(for name: String) -> Binding<String> {

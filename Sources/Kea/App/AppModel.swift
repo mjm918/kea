@@ -36,6 +36,8 @@ struct AppSettings: Codable, Equatable {
     var askBeforeAgentConnects = true
     /// Outside agents open and use tabs in a desk of their own, not the desk you are on.
     var agentsOwnDesk = false
+    /// How fast agents work in a page you can see: "calm" or "quick".
+    var agentPace = AgentPace.calm.rawValue
     /// Where each outside agent works, by the name it gives: "current" (the desk on screen), "own"
     /// (the Agents desk) or a desk's id. Agents not listed follow `agentsOwnDesk`.
     var agentDesks: [String: String] = [:]
@@ -137,6 +139,7 @@ struct AppSettings: Codable, Equatable {
         mcpEnabled = try c.decodeIfPresent(Bool.self, forKey: .mcpEnabled) ?? true
         askBeforeAgentConnects = try c.decodeIfPresent(Bool.self, forKey: .askBeforeAgentConnects) ?? true
         agentsOwnDesk = try c.decodeIfPresent(Bool.self, forKey: .agentsOwnDesk) ?? d.agentsOwnDesk
+        agentPace = try c.decodeIfPresent(String.self, forKey: .agentPace) ?? d.agentPace
         agentDesks = try c.decodeIfPresent([String: String].self, forKey: .agentDesks) ?? [:]
         knownAgents = try c.decodeIfPresent([String].self, forKey: .knownAgents) ?? []
         alwaysAllowedAgents = try c.decodeIfPresent([String].self, forKey: .alwaysAllowedAgents) ?? []

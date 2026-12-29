@@ -33,6 +33,25 @@ public final class AgentRun {
         public var title: String
         public var status: Status
         public var note: String?
+        /// The tool it was taken with.
+        public var tool: String
+        /// What it was about to do, as a small picture.
+        public var picture: Data?
+
+        public init(id: String, title: String, status: Status, note: String? = nil, tool: String = "", picture: Data? = nil) {
+            self.id = id; self.title = title; self.status = status; self.note = note; self.tool = tool; self.picture = picture
+        }
+    }
+
+    /// What a tool says about the step it is taking, once it knows more than the model did: "Clicking “Sign In”".
+    public struct Telling: Equatable, Sendable {
+        public var doing: String?
+        public var done: String?
+        public var picture: Data?
+
+        public init(doing: String? = nil, done: String? = nil, picture: Data? = nil) {
+            self.doing = doing; self.done = done; self.picture = picture
+        }
     }
 
     /// A picture sent with a message, such as a marked-up screenshot.
@@ -376,19 +395,32 @@ public final class AgentRun {
         }
     }
 
+    private var telling = Telling()
+
+    /// Called by the tool that is running now. What it leaves out stays as it was.
+    public func tell(_ news: Telling) {
+        guard state.isActive, let at = entries.lastIndex(where: { if case .steps = $0 { true } else { false } }),
+              case .steps(let id, var steps) = entries[at], let last = steps.indices.last, steps[last].status == .running else { return }
+        if let doing = news.doing { telling.doing = doing; steps[last].title = doing; currentActivity = doing }
+        if let done = news.done { telling.done = done }
+        if let picture = news.picture { telling.picture = picture; steps[last].picture = picture }
+        entries[at] = .steps(id: id, steps: steps)
+    }
+
     private func runTools(_ reply: ClaudeReply, _ mine: Int) async throws {
         let available = tools()
         var results: [JSONValue] = []
         var steps: [Step] = []
         let stepsID = newID()
         for use in reply.toolUses {
-            var step = Step(id: use.id, title: describe(use.name, use.input), status: .running, note: nil)
+            var step = Step(id: use.id, title: describe(use.name, use.input), status: .running, tool: use.name)
             steps.append(step)
             setSteps(stepsID, steps)
             currentActivity = step.title
 
             // Paused part-way: wait here, then carry on with the rest. Stopped: `stop()` has closed the turn.
             try await gate(mine)
+            telling = Telling()
             let output: ToolOutput
             if let raw = reply.brokenInputs[use.id] {
                 output = .error(JSONValue.object(["INVALID_JSON": .string(raw)]).serialized())
@@ -402,6 +434,8 @@ public final class AgentRun {
             // written: not into the list on screen, and not into what the model is sent next.
             try stillMine(mine)
             step.status = output.isError ? .failed : .done
+            step.title = (output.isError ? telling.doing : telling.done ?? telling.doing) ?? step.title
+            step.picture = telling.picture
             step.note = output.isError ? String(output.text.prefix(160)) : nil
             steps[steps.count - 1] = step
             setSteps(stepsID, steps)

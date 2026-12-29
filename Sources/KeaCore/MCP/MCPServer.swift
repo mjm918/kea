@@ -114,7 +114,7 @@ public final class MCPServer {
                 "protocolVersion": .string(version),
                 "capabilities": ["tools": ["listChanged": true]],
                 "serverInfo": ["name": "kea", "title": "Kea", "version": .string(appVersion)],
-                "instructions": "Kea is a web browser on the user's Mac. Use read_page before you act: it gives each element a ref for click and type. Risky steps (pay, send, delete, sign in) wait for the user to approve them in Kea; you cannot approve them. If a page asks to prove you are human, stop and tell the user.",
+                "instructions": .string(AgentGuide.instructions),
             ])
 
         case "notifications/initialized", "notifications/cancelled", "notifications/roots/list_changed":

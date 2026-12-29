@@ -270,6 +270,11 @@ final class PageScriptInstaller {
             controller.addUserScript(WKUserScript(source: Passkeys.pageScript, injectionTime: .atDocumentStart,
                                                   forMainFrameOnly: true, in: .page))
         }
+        // Dates and cut-off requests the way Chrome handles them, for sites that were only tried there.
+        if !TestOff.has("sites") {
+            controller.addUserScript(WKUserScript(source: SiteFixes.script, injectionTime: .atDocumentStart,
+                                                  forMainFrameOnly: true, in: .page))
+        }
         TestOff.addPageScript(to: controller)
         // What was pressed, for the pop-up guard. In every frame: players and their ads sit in frames.
         if !TestOff.has("popups") {

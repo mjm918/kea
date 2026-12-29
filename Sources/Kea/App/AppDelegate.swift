@@ -50,6 +50,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         makeWindow()
         launched = true
         Updater.shared.start()
+        AgentSetupModel.shared.refreshGuides()
         // Addresses given on the command line open too: Kea https://example.com
         let typed = CommandLine.arguments.dropFirst().compactMap { arg in
             arg.hasPrefix("http://") || arg.hasPrefix("https://") ? URL(string: arg) : nil
@@ -60,6 +61,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
         keyMonitor = NSEvent.addLocalMonitorForEvents(matching: [.keyDown, .flagsChanged]) { [weak self] event in
             guard let self, let browser = self.model.browsers.first(where: { $0.window === event.window }) else { return event }
+            // An agent's click took the keyboard for the page. Your keys, ⌘V too, go where you were typing.
+            if event.type == .keyDown { (event.window?.firstResponder as? KeaWebView)?.returnKeyboard() }
             // ⌘Z brings back a closed tab, ⇧Tab moves between recent tabs: only when no text box has the key.
             guard let event = MailKeys.handle(event, browser: browser) else { return nil }
             guard let event = TabKeys.handle(event, browser: browser) else { return nil }

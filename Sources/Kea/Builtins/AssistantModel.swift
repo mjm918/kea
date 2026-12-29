@@ -177,7 +177,7 @@ final class AssistantModel {
         run.reset()
         app.onDevice.forget()
         MailAssist.forget()
-        app.agents.assistantEnded()
+        app.agents.assistantDropped()
     }
 
     // MARK: What the model is told

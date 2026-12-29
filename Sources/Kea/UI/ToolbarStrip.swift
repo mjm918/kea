@@ -197,7 +197,7 @@ struct ToolbarItemView: View {
             Button { tab?.goForward() } label: { Image(systemName: "chevron.right") }
                 .buttonStyle(IconButtonStyle(tint: ink, size: 26, iconSize: 13)).disabled(!(tab?.canGoForward ?? false)).help("Forward (⌘])")
         case "address":
-            if let tab = browser.tab, !tab.isStartPage || tab.pluginPage != nil { AddressButton() }
+            AddressPlace()
         case "shield":
             ShieldButton()
         case "ghost":

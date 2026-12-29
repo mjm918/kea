@@ -26,15 +26,15 @@ struct BottomBars: View {
             ForEach(trials) { record in
                 TrialBar(record: record).transition(.move(edge: .bottom).combined(with: .opacity))
             }
-            if let approval = agents.approval {
-                ApprovalCard(approval: approval).transition(.scale(scale: 0.96, anchor: .bottom).combined(with: .opacity))
+            if let approval = agents.approval, !agents.asksOnPage(in: browser) {
+                ApprovalCard(approval: approval).id(approval.id).transition(.scale(scale: 0.96, anchor: .bottom).combined(with: .opacity))
             }
             if let cast = Casting.shared.session, let tab = browser.tab, cast.tab === tab {
                 CastBar(session: cast).transition(.move(edge: .bottom).combined(with: .opacity))
             }
             if agents.humanCheckHost != nil {
                 YourTurnCard().transition(.scale(scale: 0.96, anchor: .bottom).combined(with: .opacity))
-            } else if agents.session != nil {
+            } else if agents.session != nil, needsBar {
                 TakeOverBar().transition(.move(edge: .bottom).combined(with: .opacity))
             }
         }
@@ -45,6 +45,7 @@ struct BottomBars: View {
         .animation(theme.spring, value: agents.session)
         .animation(theme.spring, value: agents.takenOver)
         .animation(theme.spring, value: agents.humanCheckHost)
+        .animation(theme.spring, value: agents.waitingReason)
         .animation(theme.spring, value: browser.toast)
         .animation(theme.spring, value: browser.popupNotice)
         .animation(theme.spring, value: browser.tab?.hangs)
@@ -52,6 +53,14 @@ struct BottomBars: View {
         .animation(theme.spring, value: Casting.shared.session?.tabID)
         .animation(theme.spring, value: Casting.shared.session?.state)
         .animation(theme.spring, value: trials.map(\.id))
+    }
+
+    /// The address bar says what the agent does, and so does the small picture when its page is out of sight. This bar
+    /// comes when there is something to read (why it waits for you), or when a look has no address bar.
+    private var needsBar: Bool {
+        let agents = app.agents
+        if agents.takenOver, agents.waitingReason != nil || agents.inBackground { return true }
+        return !agents.inBackground && !app.host.registry.toolbarItems().contains { $0.1.native == "address" }
     }
 
     /// Nothing else at the bottom wants the person, so a question that can wait may show.
@@ -126,6 +135,9 @@ struct TakeOverBar: View {
                     .fixedSize(horizontal: false, vertical: true)
                 Spacer(minLength: 12)
                 Button("Stop") { agents.stopAll() }.buttonStyle(BarButtonStyle())
+                if agents.inBackground, let tab = agents.workingTab {
+                    Button("Show the Page") { browser.select(tab) }.buttonStyle(BarButtonStyle())
+                }
                 Button("Hand Back") { agents.handBack() }.buttonStyle(BarButtonStyle(main: true))
             } else {
                 ZStack {
@@ -137,16 +149,13 @@ struct TakeOverBar: View {
                 }
                 .frame(width: 18)
                 VStack(alignment: .leading, spacing: 1) {
-                    Text(agents.inBackground ? "\(agents.session ?? "An agent") is working in the \(agents.workDesk?.name ?? "other") desk" : "\(agents.session ?? "An agent") is working here")
+                    Text("\(agents.session ?? "An agent") is working here")
                         .font(theme.font()).foregroundStyle(theme.ink)
-                    Text(agents.activity.isEmpty ? (agents.inBackground ? "Your tabs are left alone. Watch to see it work." : "Click or type in the page to take over. Esc twice stops it.") : agents.activity)
+                    Text(agents.activity.isEmpty ? "Click or type in the page to take over. Esc twice stops it." : agents.activity)
                         .font(theme.font(-2)).foregroundStyle(theme.ink2).lineLimit(1)
                 }
                 Spacer(minLength: 12)
                 Button("Stop") { agents.stopAll() }.buttonStyle(BarButtonStyle())
-                if agents.inBackground {
-                    Button("Watch") { if let desk = agents.workDesk { browser.switchDesk(desk) } }.buttonStyle(BarButtonStyle(main: true))
-                }
             }
         }
         .padding(.leading, 14).padding(.trailing, 10).padding(.vertical, 9)
@@ -185,7 +194,7 @@ struct YourTurnCard: View {
                     Spacer()
                     Button("Stop the Task") { agents.stopAll() }.buttonStyle(BarButtonStyle())
                     if agents.inBackground {
-                        Button("Show the Page") { if let desk = agents.workDesk { browser.switchDesk(desk) } }.buttonStyle(BarButtonStyle())
+                        Button("Show the Page") { if let tab = agents.workingTab { browser.select(tab) } }.buttonStyle(BarButtonStyle())
                     }
                     Button { agents.handBack() } label: {
                         HStack(spacing: 5) { Text("Hand Back"); Text("⌘↩").fontWeight(.regular) }
@@ -205,7 +214,10 @@ struct YourTurnCard: View {
 /// A risky step, waiting for the user. Only a real click here answers it.
 struct ApprovalCard: View {
     let approval: AgentGate.Approval
+    /// For the first moment it takes no clicks: it may have come up right under your mouse.
+    @State private var ready = false
     private let app = AppModel.shared
+    @Environment(\.browser) private var browser
     @Environment(\.theme) private var theme
 
     var body: some View {
@@ -215,6 +227,10 @@ struct ApprovalCard: View {
                 .fixedSize(horizontal: false, vertical: true)
             Text(approval.reason).font(theme.font()).foregroundStyle(theme.ink2).fixedSize(horizontal: false, vertical: true)
             HStack(spacing: 8) {
+                // It asks about a page you do not see now: have a look first.
+                if approval.onPage, app.agents.inBackground, let tab = app.agents.workingTab {
+                    Button("Show the Page") { browser.select(tab) }.buttonStyle(BarButtonStyle())
+                }
                 Spacer()
                 Button("Don’t Allow") { app.agents.answer(approval.id, allow: false) }.buttonStyle(BarButtonStyle())
                 if approval.canRemember {
@@ -224,6 +240,11 @@ struct ApprovalCard: View {
                 Button(approval.allowLabel) { app.agents.answer(approval.id, allow: true) }.buttonStyle(BarButtonStyle(main: true))
             }
             .padding(.top, 6)
+            .allowsHitTesting(ready)
+        }
+        .task {
+            try? await Task.sleep(for: .milliseconds(600))
+            ready = !Task.isCancelled
         }
         .padding(16)
         .frame(width: 440, alignment: .leading)

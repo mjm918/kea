@@ -137,6 +137,8 @@ struct BrowserRoot: View {
                 if browser.inMail {
                     // Mail takes the place of the toolbar and the page: its own band, its own card.
                     MailArea(lightsOverlap: lights)
+                        .background { MailStage(browser: browser) }
+                        .overlay { AgentBesideMail() }
                 } else {
                 VStack(spacing: 0) {
                     if !floating {
@@ -150,16 +152,19 @@ struct BrowserRoot: View {
                     // A new tab sits on the window itself, like the sidebar: no card around it.
                     // In split view each pane is a card of its own.
                     let card = anyPanel && !(browser.tab?.isStartPage ?? true) && browser.currentSplit == nil
+                    // An agent holds the page a step back: it floats, and its place shows no outline.
+                    let lifted = app.agents.glass.away && app.agents.shows(in: browser)
                     PageArea(topInset: floating ? strip : 0)
                         .clipShape(RoundedRectangle(cornerRadius: card ? 12 : 0, style: .continuous))
                         .overlay {
                             if card {
                                 RoundedRectangle(cornerRadius: 12, style: .continuous)
-                                    .strokeBorder(chrome.ink.opacity(0.1), lineWidth: 0.5)
+                                    .strokeBorder(chrome.ink.opacity(lifted ? 0 : 0.1), lineWidth: 0.5)
+                                    .animation(.easeOut(duration: 0.25), value: lifted)
                                     .allowsHitTesting(false)
                             }
                         }
-                        .shadow(color: .black.opacity(card && theme.usesGlass ? 0.22 : 0), radius: 16, y: 6)
+                        .shadow(color: .black.opacity((card || lifted) && theme.usesGlass ? 0.22 : 0), radius: 16, y: 6)
                         .padding(.leading, anyPanel && left == nil ? 8 : 0)
                         .padding(.trailing, anyPanel && right == nil && rail.isEmpty ? 8 : 0)
                         .padding(.bottom, anyPanel || bottom != nil ? 8 : 0)
@@ -665,7 +670,6 @@ struct WebContainer: NSViewRepresentable {
         stage.alphaValue = 0
         let root = PageStand(stage: stage)
         calm.stand = root
-        if isMain { browser.stageHost = stage }
         if onClick != nil {
             let coordinator = context.coordinator
             coordinator.monitor = NSEvent.addLocalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown]) { [weak root] event in
@@ -702,10 +706,17 @@ struct WebContainer: NSViewRepresentable {
         override func hitTest(_ point: NSPoint) -> NSView? { nil }
     }
 
+
     func updateNSView(_ root: NSView, context: Context) {
         context.coordinator.onClick = onClick
         guard let root = root as? PageStand else { return }
         calm.stand = root
+        // A new stage, after Mail or a split view: what an agent works in out of sight comes over to it.
+        if isMain, !browser.inMail, browser.stageHost !== root.stage {
+            browser.stageHost = root.stage
+            Task { @MainActor [browser] in AppModel.shared.agents.moved(in: browser) }
+        }
+        root.standsAlone = browser.currentSplit == nil
         let container = root.page
         // A new tab shows Kea's start screen on the window, so its empty page stays out of sight.
         container.isHidden = tab?.isStartPage ?? true
@@ -726,6 +737,25 @@ struct WebContainer: NSViewRepresentable {
         root.show(wanted)
         root.inset(top: topInset)
     }
+}
+
+/// The agents' stage while Mail is open, out of sight behind it: no page is on screen then to hold one.
+struct MailStage: NSViewRepresentable {
+    let browser: BrowserModel
+
+    func makeNSView(context: Context) -> NSView {
+        let stage = WebContainer.StageView()
+        stage.alphaValue = 0
+        // Told a moment later: a view must not change what is shown while it is being shown.
+        DispatchQueue.main.async { [weak browser] in
+            guard let browser, browser.inMail else { return }
+            browser.stageHost = stage
+            AppModel.shared.agents.moved(in: browser)
+        }
+        return stage
+    }
+
+    func updateNSView(_ view: NSView, context: Context) {}
 }
 
 /// Over the top of a full-window page: the page blurs and fades into the window's colour as it
@@ -850,13 +880,7 @@ struct PageArea: View {
                     .id(file)
             }
 
-            if let cursor = agents.cursor, agents.session != nil, !agents.inBackground {
-                AgentCursor(clicks: agents.clickCount)
-                    .position(x: cursor.x, y: cursor.y)
-                    .animation(.spring(response: 0.26, dampingFraction: 0.9), value: cursor)
-                    .allowsHitTesting(false)
-                    .transition(.opacity)
-            }
+            AgentLayer()
 
             // Cards a script plugin put over the page sit in the bottom corner.
             VStack(alignment: .trailing, spacing: 8) {
@@ -902,6 +926,7 @@ struct PageArea: View {
             }
 
         }
+        .background { OverlayMark.Holder() }
         .overlay(alignment: .top) { if browser.currentSplit == nil { LoadingLine(tab: tab).padding(.top, topInset) } }
         // After you sign in: save the password?
         .overlay(alignment: .topTrailing) {
@@ -966,74 +991,5 @@ struct LoadErrorPage: View {
         // The fill stays inside the page. Left to itself it also spreads up under the title bar, where
         // nothing shows it (the page is clipped) but it still takes every click meant for the top bar.
         .background(theme.ground, ignoresSafeAreaEdges: [])
-    }
-}
-
-/// The arrow's outline, tip at the top left, in a 26 × 34 box.
-struct ArrowShape: Shape {
-    func path(in rect: CGRect) -> Path {
-        let sx = rect.width / 26, sy = rect.height / 34
-        var path = Path()
-        for (i, p) in [(3, 2), (3, 27.6), (9, 21.8), (13.2, 31.4), (17.3, 29.7), (13.2, 20.3), (21.3, 20.3)].enumerated() {
-            let point = CGPoint(x: rect.minX + p.0 * sx, y: rect.minY + p.1 * sy)
-            if i == 0 { path.move(to: point) } else { path.addLine(to: point) }
-        }
-        path.closeSubpath()
-        return path
-    }
-}
-
-/// The agent's own pointer, so the user can see where it is about to click: the usual arrow, in
-/// frosted glass tinted with the accent. It presses down on each click and a gradient ring spreads.
-struct AgentCursor: View {
-    let clicks: Int
-    @Environment(\.chrome) private var chrome
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @State private var ring = false
-    @State private var pressed = false
-
-    private let size = CGSize(width: 20, height: 26.2)
-
-    var body: some View {
-        let shape = ArrowShape()
-        let stops = chrome.accentStops
-        ZStack(alignment: .topLeading) {
-            // The tap ring, centred on the tip.
-            Circle()
-                .strokeBorder(chrome.accentGradient, lineWidth: 2.5)
-                .frame(width: 30, height: 30)
-                .scaleEffect(ring ? 1.15 : 0.5)
-                .opacity(ring ? 0 : 1)
-                .offset(x: -15, y: -15)
-            ZStack(alignment: .topLeading) {
-                shape.fill(.black.opacity(0.3)).blur(radius: 1.4).offset(x: 0.8, y: 2)
-                // Glass: what is under it, blurred, then a tint from white to the accent.
-                Rectangle().fill(.ultraThinMaterial).clipShape(shape)
-                shape.fill(LinearGradient(stops: [.init(color: .white.opacity(0.92), location: 0),
-                                                  .init(color: (stops.first ?? .white).opacity(0.8), location: 0.4),
-                                                  .init(color: (stops.dropFirst().first ?? .blue).opacity(0.76), location: 0.7),
-                                                  .init(color: (stops.last ?? .indigo).opacity(0.84), location: 1)],
-                                          startPoint: UnitPoint(x: 0.1, y: 0), endPoint: UnitPoint(x: 0.7, y: 1)))
-                // A dark edge so it shows on light pages, and a bright rim inside it.
-                shape.stroke(LinearGradient(colors: [.white.opacity(0.95), .white.opacity(0.25)], startPoint: .top, endPoint: .bottom), lineWidth: 3)
-                    .clipShape(shape)
-                shape.stroke(Color(.sRGB, red: 16 / 255, green: 26 / 255, blue: 60 / 255).opacity(0.6), style: StrokeStyle(lineWidth: 1.3, lineJoin: .round))
-            }
-            .frame(width: size.width, height: size.height)
-            .offset(x: -size.width * 3 / 26, y: -size.height * 2 / 34)
-            .scaleEffect(pressed ? 0.84 : 1, anchor: UnitPoint(x: 3 / 26, y: 2 / 34))
-        }
-        .frame(width: 1, height: 1, alignment: .topLeading)
-        .onChange(of: clicks) { _, _ in
-            guard !reduceMotion else { return }
-            ring = false
-            withAnimation(.easeOut(duration: 0.5)) { ring = true }
-            withAnimation(.spring(response: 0.12, dampingFraction: 0.7)) { pressed = true }
-            Task { @MainActor in
-                try? await Task.sleep(nanoseconds: 130_000_000)
-                withAnimation(.spring(response: 0.25, dampingFraction: 0.6)) { pressed = false }
-            }
-        }
-        .onAppear { ring = true }
     }
 }

@@ -187,7 +187,10 @@ final class BrowserModel {
     @ObservationIgnored weak var stageHost: NSView?
 
     func stage(_ tab: WebTab) {
-        guard tab.id != self.tab?.id, let host = stageHost else { return }
+        // On screen already, as the other half of a split or in another window: it stays there.
+        // Over Mail no page is on screen.
+        guard inMail || (tab.id != self.tab?.id && currentSplit?.tabs.contains(tab.id) != true),
+              tab.shownBy == nil || tab.shownBy == ObjectIdentifier(self), let host = stageHost else { return }
         tab.wake()
         for view in host.subviews where view !== tab.host { view.removeFromSuperview() }
         if tab.host.superview !== host {
@@ -217,6 +220,7 @@ final class BrowserModel {
         tab.wake()
         findOpen = false
         updateHandoff()
+        app.agents.moved(in: self)
         if !owner.isGhost { app.host.events.emit("tab.changed", ["tab": .string(tab.id), "url": .string(tab.url?.absoluteString ?? ""), "title": .string(tab.title)]) }
         app.save()
     }
@@ -246,6 +250,7 @@ final class BrowserModel {
         app.trails.remove(tab.trailKey)
         removeFromSplit(tab)
         owner.tabs.remove(at: index)
+        app.agents.closed(tab)
         WebInspector.close(tab)
         Casting.shared.left(tab)
         MailSignIns.closed(tab)
@@ -297,6 +302,7 @@ final class BrowserModel {
             if desk.selectedID == pin.id { desk.selectedID = other?.id }
         }
         tab?.wake()
+        app.agents.moved(in: self)
         app.save()
     }
 
@@ -311,6 +317,7 @@ final class BrowserModel {
         guard !ghost else { showToast("Mail is not shown in Ghost Mode."); return }
         TabPeek.shared.hide(now: true)
         inMail = true
+        app.agents.moved(in: self)
         MailModel.shared.start()
         MailNotices.lookedIfWatching()
     }
@@ -436,17 +443,16 @@ final class BrowserModel {
 
     // MARK: From the page
 
-    /// The user clicked, scrolled or typed in the page.
     /// The user clicked, scrolled or typed in a page. It counts as taking over only in the page an agent works in.
     func userInputInPage(_ tab: WebTab) {
-        if let working = app.agents.workingTabID, working != tab.id { return }
+        guard app.agents.workingTabID == tab.id else { return }
         app.agents.userActed()
     }
 
     func pageDialogOpened(_ message: String) { app.agents.userNeeded("The page opened a message box.") }
 
     func botCheckAppeared(_ tab: WebTab, _ check: BotCheck) {
-        guard tab.id == (app.agents.workingTabID ?? self.tab?.id) else { return }
+        guard tab.id == app.agents.workingTabID else { return }
         app.agents.humanCheckAppeared(check)
     }
 

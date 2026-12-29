@@ -23,7 +23,7 @@ final class VideoNotesPlugin: NativePlugin {
         description: "Reads the words spoken in the video on the page the agent works in (YouTube, or any video with captions), with times, and the user's notes on it.",
         inputSchema: ToolSpec.schema([:])
     ) { _, caller in
-        guard let tab = BrowserTools.openTab(caller) else { return .error("No page is open.") }
+        guard let tab = BrowserTools.openPage(caller) else { return .error("No page is open.") }
         let notes = VideoNotes.shared
         await notes.load(tab)
         guard !notes.lines.isEmpty else { return .error(notes.problem ?? "This video has no captions Kea can read.") }

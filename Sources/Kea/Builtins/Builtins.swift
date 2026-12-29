@@ -317,6 +317,7 @@ final class AssistantPlugin: NativePlugin {
         }))
         ctx.onUnload {
             AppModel.shared.assistant.run.stop()
+            AppModel.shared.agents.assistantDropped()
             browser.hidePanel(panel)
         }
     }

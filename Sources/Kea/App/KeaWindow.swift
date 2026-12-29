@@ -10,7 +10,7 @@ import SwiftUI
 
     init(browser: BrowserModel, autosaveName: String?, cascadeFrom other: NSWindow? = nil) {
         self.browser = browser
-        window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 1280, height: 820),
+        window = PageWindow(contentRect: NSRect(x: 0, y: 0, width: 1280, height: 820),
                           styleMask: [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView],
                           backing: .buffered, defer: false)
         super.init()
@@ -109,5 +109,19 @@ import SwiftUI
     private func leaveFullScreen() {
         window.toolbar?.isVisible = true
         browser.isFullScreen = false
+    }
+}
+
+/// Notes where you were typing when the keyboard goes to the page an agent works in. The agent's click does that, and
+/// so does the page itself a moment later: this is the one place that sees both.
+final class PageWindow: NSWindow {
+    override func makeFirstResponder(_ responder: NSResponder?) -> Bool {
+        let page = responder as? KeaWebView, agents = AppModel.shared.agents
+        // You went there yourself with the Tab key.
+        let own = NSApp.currentEvent.map { $0.type == .keyDown && $0.keyCode == 48 && ProcessInfo.processInfo.systemUptime - $0.timestamp < 0.2 } ?? false
+        let place = own ? nil : page.flatMap { agents.session != nil && agents.workingTab?.webView === $0 ? KeyboardPlace(in: self, besides: $0) : nil }
+        let done = super.makeFirstResponder(responder)
+        if done, let place { page?.borrowed = place }
+        return done
     }
 }

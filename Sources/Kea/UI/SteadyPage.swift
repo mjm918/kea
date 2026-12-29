@@ -119,6 +119,18 @@ final class PageStand: NSView {
     /// Told when a page came in that was last shown at another size.
     var cameIn: (() -> Void)?
 
+    /// Every page on screen, for the agents' glass to find the one it works in.
+    static let all = NSHashTable<PageStand>.weakObjects()
+    /// No other page beside it.
+    var standsAlone = true
+    /// The agents' glass over the page. Made the first time an agent works here.
+    private(set) lazy var lens: GlassLens = {
+        let lens = GlassLens(frame: bounds)
+        lens.autoresizingMask = [.width, .height]
+        addSubview(lens, positioned: .above, relativeTo: page)
+        return lens
+    }()
+
     init(stage: NSView) {
         self.stage = stage
         super.init(frame: .zero)
@@ -131,6 +143,37 @@ final class PageStand: NSView {
         page.clipsToBounds = true
         addSubview(stage)
         addSubview(page)
+        Self.all.add(self)
+    }
+
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        if window == nil { AppModel.shared.agents.glass.placeWent(self) }
+    }
+
+    /// Holds the page away from its usual place, as a layer: the views stay where they were, so an agent's clicks land
+    /// as before. Nil: back in its place. `round`: how round its corners are, 0…1.
+    func hold(_ way: CATransform3D?, round: Double = 0) {
+        guard let layer else { return }
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        if let way {
+            // A layer turns its parts round its anchor. The way was worked out from the corner.
+            let x = layer.anchorPoint.x * layer.bounds.width, y = layer.anchorPoint.y * layer.bounds.height
+            layer.sublayerTransform = CATransform3DConcat(CATransform3DConcat(CATransform3DMakeTranslation(x, y, 0), way), CATransform3DMakeTranslation(-x, -y, 0))
+        } else {
+            layer.sublayerTransform = CATransform3DIdentity
+        }
+        page.layer?.cornerCurve = .continuous
+        page.layer?.cornerRadius = way == nil ? 0 : 14 * round
+        CATransaction.commit()
+    }
+
+    /// Where this page starts in the area Kea draws over (a split view has several in it).
+    var placeInArea: CGPoint {
+        guard !standsAlone, let mark = OverlayMark.all.allObjects.first(where: { $0.window === window }) else { return .zero }
+        let corner = mark.convert(CGPoint(x: 0, y: isFlipped ? 0 : bounds.height), from: self)
+        return corner
     }
 
     required init?(coder: NSCoder) { fatalError("not used") }
@@ -227,6 +270,21 @@ final class PageStand: NSView {
     private func applyInset() {
         guard let web, web.obscuredContentInsets.top != topInset else { return }
         web.obscuredContentInsets = NSEdgeInsets(top: topInset, left: 0, bottom: 0, right: 0)
+    }
+}
+
+/// Lies behind everything drawn over the page, to tell where that area is.
+final class OverlayMark: NSView {
+    static let all = NSHashTable<OverlayMark>.weakObjects()
+
+    override init(frame: NSRect) { super.init(frame: frame); Self.all.add(self) }
+    required init?(coder: NSCoder) { fatalError("not used") }
+    override var isFlipped: Bool { true }
+    override func hitTest(_ point: NSPoint) -> NSView? { nil }
+
+    struct Holder: NSViewRepresentable {
+        func makeNSView(context: Context) -> OverlayMark { OverlayMark(frame: .zero) }
+        func updateNSView(_ view: OverlayMark, context: Context) {}
     }
 }
 

@@ -1,7 +1,7 @@
 import Foundation
 
 /// Who is asking for a tool to run. Shown to the user in approvals and in the Agents list.
-public enum ToolCaller: Equatable, Sendable {
+public enum ToolCaller: Hashable, Sendable {
     /// The built-in Assistant.
     case assistant
     /// An agent connected from outside over MCP, or a plugin. The name is its own word for itself. Where it comes

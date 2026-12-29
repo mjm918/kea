@@ -204,6 +204,7 @@ enum PageScripts {
       const said = getComputedStyle(root).accentColor;
       return {
         bar: bar || page,
+        scrolled: scrollY > 8,
         page: page,
         accent: said && said !== 'auto' ? (solid(said) || '') : '',
         buttons: gather('button, [role="button"], input[type="submit"], a[class*="btn" i], a[class*="button" i]', 'backgroundColor'),
@@ -621,6 +622,57 @@ enum PageScripts {
         return facts;
       }
 
+      function frameOf(el) { const r = el.getBoundingClientRect(); return [r.left, r.top]; }
+      /// Waits until a gliding page has come to rest: at most two and a half seconds, for a long way on a busy Mac.
+      async function stillness(el, from) {
+        let last = from, same = 0, moved = false;
+        const end = performance.now() + 2500;
+        for (let i = 0; performance.now() < end && same < 3; i++) {
+          await new Promise(function (r) { setTimeout(r, 40); });
+          const now = frameOf(el), still = Math.abs(now[0] - last[0]) < 0.6 && Math.abs(now[1] - last[1]) < 0.6;
+          if (!still) moved = true;
+          same = still && (moved || i > 4) ? same + 1 : 0;
+          last = now;
+        }
+      }
+      function spotOf(el) {
+        const lines = el.getClientRects();
+        const all = el.getBoundingClientRect();
+        const r = lines.length ? lines[0] : all;
+        if (r.width < 1 || r.height < 1) return { error: 'hidden' };
+        // The part of it that is on screen.
+        const left = Math.max(r.left, 0), top = Math.max(r.top, 0), right = Math.min(r.right, innerWidth), bottom = Math.min(r.bottom, innerHeight);
+        const w = Math.max(right - left, 1), h = Math.max(bottom - top, 1);
+        // Its real middle, and the nearest place on screen to that. A click only counts where the thing itself is.
+        const mx = r.left + r.width / 2, my = r.top + r.height / 2;
+        const cx = Math.min(Math.max(mx, 1), innerWidth - 2), cy = Math.min(Math.max(my, 1), innerHeight - 2);
+        const onIt = cx >= r.left && cx <= r.right && cy >= r.top && cy <= r.bottom;
+        function hitAt(x, y) { return document.elementFromPoint(x, y); }
+        // A little right of the middle and lower down, so the arrow leaves the words free. Only when that is surely
+        // the same thing: not a button that sits inside it.
+        const sx = Math.min(Math.max(left + w / 2 + Math.min(w * 0.22, 60), 1), innerWidth - 2), sy = Math.min(Math.max(top + h * 0.62, 1), innerHeight - 2);
+        const side = hitAt(sx, sy);
+        const own = side && (side === el || el.contains(side)) ? side.closest('a, button, input, select, textarea, [role="button"], [role="link"], [role="checkbox"], [role="menuitem"]') : null;
+        let x = cx, y = cy, ok = false, sure = false, hit = null;
+        // The same part of it as in the middle: a small cross at the end of it is not what was meant.
+        if (side && (side === el || el.contains(side) && side === hitAt(cx, cy)) && (!own || own === el || own.contains(el))) { x = sx; y = sy; ok = sure = true; hit = side; }
+        else {
+          hit = hitAt(cx, cy);
+          ok = onIt && !!hit && (hit === el || el.contains(hit) || hit.contains(el));
+          if (!ok && onIt && hit) {
+            const label = hit.closest('label');
+            ok = !!label && (label.control === el || label.contains(el));
+          }
+          // Hitting only what it lies in can also mean it is scrolled out of sight in there: not sure before it was brought into view.
+          sure = ok && (hit === el || el.contains(hit));
+        }
+        const round = parseFloat(getComputedStyle(el).borderTopLeftRadius) || 0;
+        const edge = Math.min(24, innerHeight / 10);
+        return { x: x, y: y, left: left, top: top, w: w, h: h, round: Math.min(round, h / 2), ok: ok, sure: sure,
+                 inside: (r.top >= edge && r.bottom <= innerHeight - edge || r.height > innerHeight - 2 * edge && r.top < innerHeight / 2 && r.bottom > innerHeight / 2) && mx >= 1 && mx <= innerWidth - 2,
+                 off: !onIt, covered: ok || !hit ? '' : clean(hit.tagName.toLowerCase() + ' ' + (hit.innerText || ''), 80) };
+      }
+
       globalThis.__keaPage = {
         outline: function (limit) {
           return { url: location.href, title: document.title, outline: outline(limit || 24000),
@@ -634,24 +686,54 @@ enum PageScripts {
             autocomplete: el.getAttribute('autocomplete') || '', href: el.getAttribute('href') || '',
             disabled: !!el.disabled, editable: tag === 'input' || tag === 'textarea' || el.isContentEditable }, formFacts(el));
         },
-        /// Scrolls the element into view and says where to click it.
-        locate: function (ref) {
+        /// The last look right before the act: what it is now, where it is, and what lies over it. Nothing moves.
+        look: function (ref) {
+          const el = byRef(ref);
+          return el ? { facts: this.facts(ref), spot: spotOf(el) } : null;
+        },
+        /// What has the keyboard, if anything.
+        keyboard: function () {
+          const ref = this.focused();
+          return ref ? { ref: ref, facts: this.facts(ref) } : null;
+        },
+        /// Brings the element into view when it is not, and says where it is and where to click it.
+        /// `glide`: the page moves there in steps you can follow.
+        locate: async function (ref, glide) {
           const el = byRef(ref);
           if (!el) return { error: 'gone' };
-          el.scrollIntoView({ block: 'center', inline: 'center', behavior: 'instant' });
-          const rects = el.getClientRects();
-          const r = rects.length ? rects[0] : el.getBoundingClientRect();
-          if (r.width < 1 || r.height < 1) return { error: 'hidden' };
-          const x = Math.min(Math.max(r.left + r.width / 2, 1), innerWidth - 2);
-          const y = Math.min(Math.max(r.top + r.height / 2, 1), innerHeight - 2);
-          const hit = document.elementFromPoint(x, y);
-          let ok = !!hit && (hit === el || el.contains(hit) || hit.contains(el));
-          if (!ok && hit) {
-            const label = hit.closest('label');
-            ok = !!label && (label.control === el || label.contains(el));
+          let spot = spotOf(el);
+          if (spot.error || !spot.sure || !spot.inside) {
+            const from = frameOf(el);
+            el.scrollIntoView({ block: 'center', inline: 'center', behavior: glide ? 'smooth' : 'instant' });
+            if (glide) await stillness(el, from);
+            if (!el.isConnected) return { error: 'gone' };
+            spot = spotOf(el);
+            // A page that takes its time, or does its own scrolling: go there at once.
+            if (glide && (spot.error || !spot.ok || !spot.inside)) {
+              el.scrollIntoView({ block: 'center', inline: 'center', behavior: 'instant' });
+              spot = spotOf(el);
+            }
           }
-          return { x: x, y: y, w: r.width, h: r.height, ok: ok, covered: ok || !hit ? '' : clean(hit.tagName.toLowerCase() + ' ' + (hit.innerText || ''), 80),
-                   zoomW: innerWidth, zoomH: innerHeight };
+          return spot;
+        },
+        /// Up to `most` parts of the page that are on screen now, from the top down: what a reader's eye would stop at.
+        rows: function (most) {
+          const wide = innerWidth, tall = innerHeight, found = [];
+          const parts = document.querySelectorAll('h1, h2, h3, h4, li, tr, article, p, [role="listitem"], [role="row"], label, figure, form');
+          for (let i = 0; i < parts.length && i < 3000 && found.length < 160; i++) {
+            const r = parts[i].getBoundingClientRect();
+            if (r.width < Math.min(160, wide * 0.3) || r.height < 14 || r.height > tall * 0.34) continue;
+            if (r.top < 4 || r.bottom > tall - 4 || r.left < -4 || r.right > wide + 4) continue;
+            if (!shown(parts[i]) || !(parts[i].innerText || '').trim()) continue;
+            found.push({ x: r.left, y: r.top, w: r.width, h: r.height });
+          }
+          found.sort(function (a, b) { return a.y - b.y || b.w - a.w; });
+          const rows = [];
+          for (const r of found) { const last = rows[rows.length - 1]; if (!last || r.y >= last.y + last.h - 2) rows.push(r); }
+          if (rows.length <= most) return rows;
+          const out = [];
+          for (let i = 0; i < most; i++) out.push(rows[Math.round(i * (rows.length - 1) / (most - 1))]);
+          return out;
         },
         /// Puts the caret in a field and selects what is there, ready to be typed over.
         focusForTyping: function (ref, clear) {
@@ -692,11 +774,14 @@ enum PageScripts {
           el.dispatchEvent(new Event('change', { bubbles: true }));
           return 'ok:' + match.text.trim();
         },
-        scrollBy: function (direction) {
+        scrollBy: async function (direction, glide) {
           const step = Math.round(innerHeight * 0.8);
           if (direction === 'top') scrollTo(0, 0);
           else if (direction === 'bottom') scrollTo(0, document.documentElement.scrollHeight);
-          else scrollBy(0, direction === 'up' ? -step : step);
+          else {
+            scrollBy({ top: direction === 'up' ? -step : step, behavior: glide ? 'smooth' : 'instant' });
+            if (glide) await stillness(document.documentElement, frameOf(document.documentElement));
+          }
           return Math.round(scrollY) + ' of ' + Math.max(0, Math.round(document.documentElement.scrollHeight - innerHeight));
         },
         find: function (text) {

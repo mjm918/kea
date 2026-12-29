@@ -46,12 +46,7 @@ struct AssistantPanel: View {
                                 EntryView(entry: entry, quote: quotes[entry.id], isLast: entry.id == lastAnswer, busy: run.state.isActive)
                                     .id(entry.id)
                             }
-                            if run.state == .running, !run.currentActivity.isEmpty {
-                                HStack(spacing: 7) {
-                                    ProgressView().controlSize(.small)
-                                    Text(run.currentActivity).font(theme.font(-1)).foregroundStyle(theme.ink2)
-                                }
-                            }
+                            RunLine(run: run)
                             if case .failed(let message) = run.state {
                                 Label(message, systemImage: "exclamationmark.triangle")
                                     .font(theme.font(-1)).foregroundStyle(theme.ink2)
@@ -419,25 +414,8 @@ private struct EntryView: View {
         case .ui(let id, let block):
             ChatPartsView(entry: id, block: block)
         case .steps(_, let steps):
-            VStack(alignment: .leading, spacing: 5) {
-                ForEach(steps) { step in
-                    HStack(alignment: .firstTextBaseline, spacing: 7) {
-                        Group {
-                            switch step.status {
-                            case .running: ProgressView().controlSize(.mini)
-                            case .done: Image(systemName: "checkmark")
-                            case .failed: Image(systemName: "xmark")
-                            }
-                        }
-                        .font(.system(size: 9, weight: .bold)).foregroundStyle(theme.ink2).frame(width: 12)
-                        VStack(alignment: .leading, spacing: 1) {
-                            Text(step.title).font(theme.font(-1)).foregroundStyle(theme.ink2).lineLimit(1)
-                            if let note = step.note, step.status == .failed {
-                                Text(note).font(theme.font(-2)).foregroundStyle(theme.ink2.opacity(0.8)).lineLimit(2)
-                            }
-                        }
-                    }
-                }
+            VStack(alignment: .leading, spacing: 6) {
+                ForEach(steps) { StepRow(step: $0) }
             }
         case .notice(_, let text):
             Text(text).font(theme.font(-1)).foregroundStyle(theme.ink2)

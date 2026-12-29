@@ -275,12 +275,13 @@ The Mail button sits in the top bar. Add Gmail, Outlook, iCloud or any other acc
 
 ### For your agents
 
-Kea is an **MCP server**. Claude Code and other agents on your Mac can open tabs, read pages and click through
-Kea, in a desk of their own if you like. Connect Claude Code in one line:
+Kea works with the agents on your Mac: Claude Code, Claude, Codex, Cursor, VS Code, Gemini CLI, Zed, opencode, Crush,
+Kiro, Warp and more. Open **Settings › Agents** and press **Set Up**: Kea finds them, adds itself to the ones you
+tick and gives each a short guide on how to use it. They can then open tabs, read pages and click through Kea, in a
+desk of their own if you like.
 
-```sh
-/Applications/Kea.app/Contents/Helpers/kea connect claude-code
-```
+From a terminal: `/Applications/Kea.app/Contents/Helpers/kea connect --all`. Any other agent: add an MCP server that
+runs `/Applications/Kea.app/Contents/Helpers/kea mcp`.
 
 Kea asks the first time an agent connects. Choose **Always Allow** and it won't ask again. Risky steps still ask
 every time.

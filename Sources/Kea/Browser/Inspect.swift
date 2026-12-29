@@ -27,7 +27,7 @@ final class InspectPlugin: NativePlugin {
             "selector": ["type": "string", "description": "A CSS selector. The first match is measured."],
         ], required: ["selector"])
     ) { input, caller in
-        guard let tab = BrowserTools.openTab(caller) else { return .error("No page is open. Use navigate with a url first.") }
+        guard let tab = BrowserTools.openPage(caller) else { return .error("No page is open. Use navigate with a url first.") }
         let selector = input["selector"]?.stringValue ?? ""
         let found = await tab.webView.run(InspectBox.script, ["x": -1, "y": -1, "selector": selector, "pin": 0])
         guard let box = found.objectValue?["hover"].flatMap(InspectBox.init) else { return .error("Nothing on the page matches \(selector).") }

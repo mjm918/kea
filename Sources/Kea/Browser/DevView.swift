@@ -58,7 +58,7 @@ final class DevViewPlugin: NativePlugin {
             "record": ["type": "boolean", "description": "Turn on recording for this tab, so console messages and request details are kept on any site."],
         ])
     ) { input, caller in
-        guard let tab = BrowserTools.openTab(caller) else { return .error("No page is open. Use navigate with a url first.") }
+        guard let tab = BrowserTools.openPage(caller) else { return .error("No page is open. Use navigate with a url first.") }
         if input["record"]?.boolValue == true, !tab.devRecording { await tab.setDevRecording(true) }
         let snapshot = await tab.devSnapshot()
         let all = input["level"]?.stringValue == "all"
@@ -86,7 +86,7 @@ final class DevViewPlugin: NativePlugin {
             "limit": ["type": "integer", "description": "The most requests to return, newest last. Default 50."],
         ])
     ) { input, caller in
-        guard let tab = BrowserTools.openTab(caller) else { return .error("No page is open. Use navigate with a url first.") }
+        guard let tab = BrowserTools.openPage(caller) else { return .error("No page is open. Use navigate with a url first.") }
         let snapshot = await tab.devSnapshot()
         if let id = input["id"]?.stringValue {
             guard let request = snapshot.requests.first(where: { $0.id == id }) else { return .error("No request has the id \(id) now. List the requests again.") }

@@ -551,12 +551,14 @@ final class WebTab: NSObject, Identifiable {
 
     // MARK: Page facts
 
-    func refreshSiteColor() {
+    /// `late`: the second look, after the page has loaded. Scrolled by then, its top is out of sight: the first look stands.
+    func refreshSiteColor(late: Bool = false) {
         let stated = RGB(webView.themeColor)
         if let stated, site?.bar != stated { site = SitePalette(bar: stated, page: site?.page ?? stated, accent: nil) }
         Task { [weak self] in
             guard let self else { return }
             let report = await self.webView.run("return " + PageScripts.siteColor)
+            if late, report["scrolled"]?.boolValue == true { return }
             guard let palette = SitePalette(report: report, stated: RGB(self.webView.themeColor)) else { return }
             if self.site != palette { self.site = palette }
         }
@@ -743,6 +745,38 @@ extension CharacterSet {
     }()
 }
 
+/// What had the keyboard, and where the caret was in it, so that it can have it back as it was.
+@MainActor
+struct KeyboardPlace {
+    private weak var responder: NSResponder?
+    /// The text field, when it was one: the thing that takes its keys is made anew each time.
+    private weak var field: NSView?
+    private var selection: NSRange?
+
+    /// Nil when nothing had it, or this page did.
+    init?(in window: NSWindow, besides page: NSView) {
+        guard let now = window.firstResponder, now !== window, !Self.has(page, in: window) else { return nil }
+        responder = now
+        guard let text = now as? NSTextView else { return }
+        selection = text.selectedRange()
+        if text.isFieldEditor { field = text.delegate as? NSView }
+    }
+
+    static func has(_ page: NSView, in window: NSWindow) -> Bool {
+        guard let now = window.firstResponder as? NSView else { return false }
+        return now === page || now.isDescendant(of: page)
+    }
+
+    @discardableResult
+    func giveBack(in window: NSWindow) -> Bool {
+        guard let target = field ?? responder, (target as? NSView).map({ $0.window === window }) ?? true, window.makeFirstResponder(target) else { return false }
+        if let selection, let text = window.firstResponder as? NSTextView, NSMaxRange(selection) <= (text.string as NSString).length {
+            text.setSelectedRange(selection)
+        }
+        return true
+    }
+}
+
 /// The web view. It tells the app when the user (not an agent) clicks, scrolls or types in the page.
 final class KeaWebView: WKWebView {
     var onUserInput: (() -> Void)?
@@ -755,9 +789,44 @@ final class KeaWebView: WKWebView {
         agentDepth -= 1
     }
 
+    /// The page an agent works in is held a little away from its usual place. What you point at is then not what lies
+    /// under the mouse for the page: that press only takes the page over, and the next one is yours.
+    private var heldAway: Bool {
+        agentDepth == 0 && AppModel.shared.agents.glass.away && AppModel.shared.agents.workingTab?.webView === self
+    }
+    private var swallowed = false
+
+    /// Where you were typing when an agent took the keyboard for this page. Your next key goes there, not in the page.
+    var borrowed: KeyboardPlace?
+
+    /// Gives it back. True when the keyboard is somewhere else now.
+    @discardableResult
+    func returnKeyboard() -> Bool {
+        guard let place = borrowed, let window else { return false }
+        borrowed = nil
+        return place.giveBack(in: window) && window.firstResponder !== self
+    }
+
+    override func resignFirstResponder() -> Bool {
+        let gone = super.resignFirstResponder()
+        if gone { borrowed = nil }
+        return gone
+    }
+
     override func mouseDown(with event: NSEvent) {
-        if agentDepth == 0 { onUserInput?() }
-        super.mouseDown(with: event)
+        swallowed = heldAway
+        if agentDepth == 0 { borrowed = nil; onUserInput?() }
+        if !swallowed { super.mouseDown(with: event) }
+    }
+
+    override func mouseDragged(with event: NSEvent) { if !swallowed || agentDepth > 0 { super.mouseDragged(with: event) } }
+
+    override func mouseUp(with event: NSEvent) {
+        if swallowed, agentDepth == 0 { swallowed = false } else { super.mouseUp(with: event) }
+    }
+
+    override func rightMouseDown(with event: NSEvent) {
+        if heldAway { onUserInput?() } else { super.rightMouseDown(with: event) }
     }
 
     override func scrollWheel(with event: NSEvent) {
@@ -767,7 +836,10 @@ final class KeaWebView: WKWebView {
     }
 
     override func keyDown(with event: NSEvent) {
-        if agentDepth == 0 { onUserInput?() }
+        if agentDepth == 0 {
+            if let window, returnKeyboard() { return window.sendEvent(event) }
+            onUserInput?()
+        }
         super.keyDown(with: event)
     }
 
@@ -915,7 +987,7 @@ extension WebTab: WKNavigationDelegate, WKUIDelegate, WKDownloadDelegate {
             _ = await self?.refreshBotCheck()
             // Colours often arrive with late styles: look once more.
             try? await Task.sleep(nanoseconds: 900_000_000)
-            self?.refreshSiteColor()
+            self?.refreshSiteColor(late: true)
         }
         AppModel.shared.remember(self)
         // Plugins can save what they hear, so they hear nothing of Ghost Mode.
@@ -938,7 +1010,14 @@ extension WebTab: WKNavigationDelegate, WKUIDelegate, WKDownloadDelegate {
     func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) { failed(error) }
     func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) { failed(error) }
 
+    /// Tells the page it is being left, or that it stays after all (see `SiteFixes`). Nobody waits for it:
+    /// WebKit runs it before it gets the answer that lets the new page load.
+    private func tellLeaving(_ on: Bool) {
+        webView.evaluateJavaScript(SiteFixes.leaving(on), in: nil, in: .page) { _ in }
+    }
+
     private func failed(_ error: Error) {
+        tellLeaving(false)
         comingBackAnswer = false
         refreshOnShow = false
         signInGiven = nil
@@ -1009,7 +1088,11 @@ extension WebTab: WKNavigationDelegate, WKUIDelegate, WKDownloadDelegate {
                 Downloads.shared.add(url, from: self)
                 return .cancel
             }
-            return action.shouldPerformDownload ? .download : .allow
+            if action.shouldPerformDownload { return .download }
+            if action.targetFrame?.isMainFrame == true, SiteFixes.leaves(from: webView.url, to: url, reload: action.navigationType == .reload) {
+                tellLeaving(true)
+            }
+            return .allow
         }
         // mailto:, tel: and app links go to the app that handles them, but only after a real click, and
         // most ask first. kea:// links run routines and switch desks: web pages may not use them.
@@ -1097,7 +1180,10 @@ extension WebTab: WKNavigationDelegate, WKUIDelegate, WKDownloadDelegate {
         }
         let tab = WebTab(desk: desk, configuration: configuration)
         tab.isStartPage = false
-        browser.add(tab, select: true)
+        // An agent's click opened it: the agent goes along. When it works out of sight, so does the new tab.
+        let agents = AppModel.shared.agents, byAgent = agents.isActing(in: self)
+        browser.add(tab, select: !byAgent || agents.shows(in: browser))
+        if byAgent { agents.goesOn(in: tab) }
         return tab.webView
     }
 

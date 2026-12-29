@@ -16,13 +16,16 @@ public struct ElementFacts: Equatable, Sendable {
     public var formIsSearch: Bool
     /// True when a click on this element sends its form.
     public var submitsForm: Bool
+    /// The page says text can be put in it.
+    public var editable: Bool
 
     public init(role: String = "", name: String = "", tag: String = "", type: String = "", autocomplete: String = "",
                 href: String = "", formSubmitName: String = "", formHasPassword: Bool = false,
-                formHasPayment: Bool = false, formIsSearch: Bool = false, submitsForm: Bool = false) {
+                formHasPayment: Bool = false, formIsSearch: Bool = false, submitsForm: Bool = false, editable: Bool = false) {
         self.role = role; self.name = name; self.tag = tag; self.type = type; self.autocomplete = autocomplete
         self.href = href; self.formSubmitName = formSubmitName; self.formHasPassword = formHasPassword
         self.formHasPayment = formHasPayment; self.formIsSearch = formIsSearch; self.submitsForm = submitsForm
+        self.editable = editable
     }
 
     public init(json: JSONValue) {
@@ -33,8 +36,24 @@ public struct ElementFacts: Equatable, Sendable {
                   formHasPassword: json["formHasPassword"]?.boolValue ?? false,
                   formHasPayment: json["formHasPayment"]?.boolValue ?? false,
                   formIsSearch: json["formIsSearch"]?.boolValue ?? false,
-                  submitsForm: json["submitsForm"]?.boolValue ?? false)
+                  submitsForm: json["submitsForm"]?.boolValue ?? false,
+                  editable: json["editable"]?.boolValue ?? false)
     }
+
+    /// Words can be typed into it. To type into a thing it is clicked first, so what is no field is never typed into:
+    /// that click would press it.
+    public var takesText: Bool {
+        switch tag {
+        case "input": !["button", "submit", "reset", "image", "checkbox", "radio", "file", "range", "color", "hidden"].contains(type.lowercased())
+        case "textarea": true
+        case "button", "select", "a": false
+        default: editable
+        }
+    }
+
+    /// Enter or space on it is a click on it.
+    /// Any part of a page can be made into a button, so everything that has the keyboard and is no text field counts.
+    var isPressedByKeys: Bool { !takesText && !["select", "iframe", "frame", "body", "html", ""].contains(tag) }
 
     /// Password, one-time code and card fields. Agents never type into these and never read them.
     public var isSecretField: Bool {
@@ -48,6 +67,7 @@ public enum AgentAction: Equatable, Sendable {
     case click
     case type(submit: Bool)
     case pressEnter
+    case pressSpace
     case select
 }
 
@@ -86,11 +106,17 @@ public enum RiskRules {
     public static func assess(_ action: AgentAction, on element: ElementFacts) -> Risk {
         if element.isSecretField {
             switch action {
-            case .type, .pressEnter: return .userOnly("Passwords, codes and card numbers are typed by you, not by an agent.")
+            case .type, .pressEnter, .pressSpace: return .userOnly("Passwords, codes and card numbers are typed by you, not by an agent.")
             case .click, .select: break
             }
         }
         let label = element.name
+        if action == .pressEnter || action == .pressSpace {
+            if element.isPressedByKeys { return assess(.click, on: element) }
+            if element.tag == "iframe" || element.tag == "frame" {
+                return .needsUser("This part of the page is from another site. Kea cannot see what the key does there.")
+            }
+        }
         switch action {
         case .click:
             if element.submitsForm {
@@ -113,7 +139,7 @@ public enum RiskRules {
             if !element.formSubmitName.isEmpty, let why = reason(for: element.formSubmitName) { return .needsUser(why) }
             return .none
 
-        case .type(submit: false), .select:
+        case .type(submit: false), .select, .pressSpace:
             return .none
         }
     }
