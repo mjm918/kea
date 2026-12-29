@@ -796,6 +796,7 @@ struct PageArea: View {
     @Environment(\.browser) private var browser
     var topInset: CGFloat = 0
     private let app = AppModel.shared
+    @Environment(\.chrome) private var chrome
     @Environment(\.theme) private var theme
     @Environment(\.baseScheme) private var baseScheme
 
@@ -836,6 +837,10 @@ struct PageArea: View {
                         .frame(maxWidth: .infinity, maxHeight: .infinity)
                         .padding(.top, topInset)
                         .contentShape(Rectangle())
+                        // There at once, as a web page is. When the window's colours changed with it (from a site's to
+                        // its own), it faded in with them, and its glass held up the sidebar's slide.
+                        .transition(.identity)
+                        .transaction(value: chrome) { $0.animation = nil }
                 }
             } else if let tab, let error = tab.loadError {
                 LoadErrorPage(tab: tab, message: error).padding(.top, topInset)

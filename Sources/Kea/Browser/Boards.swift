@@ -266,8 +266,8 @@ struct ClipsSection: View {
                         if !dragging { guard abs(dx) > abs(drag.translation.height) * 1.3 else { return }; dragging = true }
                         pull = eased(dx, index: index, count: boards.count)
                     }
-                    .onEnded { _ in
-                        if dragging { settle(desk: desk.id, index: index, count: boards.count) }
+                    .onEnded { drag in
+                        if dragging { settle(desk: desk.id, index: index, count: boards.count, speed: drag.velocity.width) }
                         dragging = false
                     }
             )
@@ -303,16 +303,15 @@ struct ClipsSection: View {
             let pastEnd = (index == 0 && pull + step > 0) || (index == count - 1 && pull + step < 0)
             pull = min(max(pull + (pastEnd ? step * 0.2 : step), -width), width)
         }
-        watcher.ended = { settle(desk: desk, index: index, count: count) }
+        watcher.ended = { speed in settle(desk: desk, index: index, count: count, speed: speed) }
         watcher.stepped = { by in withAnimation(theme.spring) { _ = app.clips.step(by, in: desk) } }
     }
 
-    private func settle(desk: String, index: Int, count: Int) {
-        let far = max(width * 0.22, 36)
-        let by = pull < -far ? 1 : (pull > far ? -1 : 0)
+    private func settle(desk: String, index: Int, count: Int, speed: CGFloat) {
+        let by = SwipeMath.target(pull: pull, speed: speed, index: index, count: count, width: width) - index
         withAnimation(reduceMotion ? .easeOut(duration: 0.15) : theme.spring) {
             pull = 0
-            if by != 0, (0..<count).contains(index + by) { app.clips.step(by, in: desk) }
+            if by != 0 { app.clips.step(by, in: desk) }
         }
     }
 }

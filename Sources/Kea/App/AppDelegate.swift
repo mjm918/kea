@@ -29,6 +29,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private var window: NSWindow { main.window }
     private var settingsWindow: NSWindow?
     private let commandsMenu = NSMenu(title: "Commands")
+    /// Hidden while the Ghost Mode plugin is off.
+    private lazy var ghostItem = BlockMenuItem("Ghost Mode (Incognito)", key: "n", flags: [.command, .shift]) { [weak self] in
+        self?.showWindow()
+        self?.browser.toggleGhost()
+    }
     private var keyMonitor: Any?
     private var pendingURLs: [URL] = []
     private var launched = false
@@ -213,6 +218,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
         let file = NSMenu(title: "File")
         file.addItem(BlockMenuItem("New Window", key: "n") { [weak self] in self?.newWindow() })
+        ghostItem.check = { [weak self] item in
+            item.title = self?.browser.ghost == true ? "Leave Ghost Mode" : "Ghost Mode (Incognito)"
+            return true
+        }
+        file.addItem(ghostItem)
         file.addItem(BlockMenuItem("New Tab", key: "t") { [weak self] in self?.showWindow(); self?.browser.newTab() })
         file.addItem(BlockMenuItem("Reopen Closed Tab", key: "t", flags: [.command, .shift]) { [weak self] in self?.browser.reopenClosedTab() })
         file.addItem(BlockMenuItem("Open Location…", key: "l") { [weak self] in self?.showWindow(); self?.browser.openLocation() })
@@ -351,7 +361,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         commandsMenu.removeAllItems()
         var taken = Set<String>()
         var lastPlugin = ""
-        for (item, command) in model.host.registry.commands() {
+        let commands = model.host.registry.commands()
+        ghostItem.isHidden = !commands.contains { $0.0.id == GhostPlugin.command }
+        if !ghostItem.isHidden { taken.insert("shift+cmd+n") }
+        for (item, command) in commands where item.id != GhostPlugin.command {
             if !lastPlugin.isEmpty, item.pluginID != lastPlugin { commandsMenu.addItem(.separator()) }
             lastPlugin = item.pluginID
             let menuItem = BlockMenuItem(command.title, key: "") { [weak self] in

@@ -232,10 +232,10 @@ final class ClipsPlugin: NativePlugin {
         app.clipsOn = true
         ctx.add(.sidebarSection, "section", order: 50, .panel(.init(title: "Board", symbol: "square.grid.2x2", content: .native("clips"))))
         ctx.add(.command, "board", order: 39, .command(.init(title: "Show the Board", subtitle: "Clips, pictures and notes for this desk", symbol: "square.grid.2x2", shortcut: "ctrl+cmd+b") {
-            app.browser.boardOpen.toggle()
+            if app.browser.boardOpen { app.browser.boardOpen = false } else if !app.ghostKeepsNothing() { app.browser.boardOpen = true }
         }))
         ctx.add(.command, "new-board", order: 39, .command(.init(title: "New Board", subtitle: "Another board for this desk", symbol: "plus.square.on.square", shortcut: "ctrl+shift+cmd+b") {
-            app.browser.newBoard(in: app.browser.deskID)
+            if !app.ghostKeepsNothing() { app.browser.newBoard(in: app.browser.deskID) }
         }))
         ctx.add(.command, "next-board", order: 39, .command(.init(title: "Next Board", symbol: "chevron.right", shortcut: "ctrl+cmd+right") {
             withAnimation(app.theme.spring) { _ = app.clips.step(1, in: app.browser.deskID) }
@@ -244,6 +244,7 @@ final class ClipsPlugin: NativePlugin {
             withAnimation(app.theme.spring) { _ = app.clips.step(-1, in: app.browser.deskID) }
         }))
         ctx.add(.command, "note", order: 41, .command(.init(title: "New Note on the Board", symbol: "note.text.badge.plus") {
+            guard !app.ghostKeepsNothing() else { return }
             app.clips.addNote(desk: app.browser.desk.id)
             app.browser.boardOpen = true
         }))

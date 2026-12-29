@@ -47,6 +47,7 @@ extension AppModel {
             return nil
         }
         let desk = tab.desk
+        guard !ghostKeepsNothing(desk.id) else { return nil }
         if let had = bookmark(of: url, in: desk) {
             if let folderID, folderID != had.folder.id, let to = desk.saved.first(where: { $0.id == folderID }) {
                 moveBookmark(had.link.id, in: desk, to: folderID)
@@ -329,6 +330,7 @@ final class ClipsModel {
     func clipSelection(in tab: WebTab?) async {
         let app = AppModel.shared
         guard let tab, let url = tab.url else { app.toast("Open a page and select some text first."); return }
+        guard !app.ghostKeepsNothing(tab.desk.id) else { return }
         let selected = await tab.webView.run("return String(window.getSelection ? window.getSelection() : '')").stringValue ?? ""
         let text = selected.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !text.isEmpty else { app.toast("Select some text on the page first."); return }

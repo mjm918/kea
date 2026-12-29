@@ -700,6 +700,7 @@ final class AppModel: BrowserServices {
     func pin(_ tab: WebTab) {
         guard let url = tab.url, ["http", "https"].contains(url.scheme ?? "") else { return }
         let desk = tab.desk
+        guard !ghostKeepsNothing(desk.id) else { return }
         guard !desk.pinned.contains(where: { URL(string: $0.url)?.host == url.host }) else { toast("Already pinned"); return }
         let link = SavedLink(title: tab.title.isEmpty ? (url.host ?? "") : tab.title, url: url.absoluteString)
         PinFlight.shared.start(tab, linkID: link.id, in: browser)

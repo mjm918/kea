@@ -112,7 +112,7 @@ extension PageScripts {
     /// Watches the part of the page that was just right-clicked.
     func watchClicked(in tab: WebTab?) async {
         let app = AppModel.shared
-        guard let tab, let url = tab.url else { return }
+        guard let tab, let url = tab.url, !app.ghostKeepsNothing(tab.desk.id) else { return }
         guard let found = await tab.webView.run(PageScripts.watchTarget).objectValue,
               let selector = found["selector"]?.stringValue, let value = found["value"]?.stringValue else {
             app.toast("Right-click the part you want to watch.")
@@ -124,6 +124,7 @@ extension PageScripts {
     func watchPage(_ tab: WebTab?) async {
         let app = AppModel.shared
         guard let tab, let url = tab.url, !tab.isStartPage else { app.toast("Open a page first"); return }
+        guard !app.ghostKeepsNothing(tab.desk.id) else { return }
         let value = await tab.webView.run(PageScripts.watchRead, ["selector": ""]).stringValue ?? ""
         add(Watcher(desk: tab.desk.id, url: url.absoluteString, selector: "", name: tab.title, value: value, every: 360))
     }

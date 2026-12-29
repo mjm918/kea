@@ -1830,6 +1830,16 @@ enum DebugTools {
             if let desk = app.desks.first(where: { $0.name == value }) { app.browser.switchDesk(desk) }
             else { app.browser.switchDesk(offset: Int(value) ?? 1) }
         case "new_tab": app.browser.newTab()
+        case "desk_fingers":  // "1,1 -3,0 -8,0*10": one swipe over the sidebar, move by move.
+            let moves = value.split(separator: " ").flatMap { word -> [(Int32, Int32)] in
+                let parts = word.split(separator: "*"), xy = (parts.first ?? "").split(separator: ",").compactMap { Int32($0) }
+                return xy.count == 2 ? Array(repeating: (xy[0], xy[1]), count: parts.count > 1 ? Int(parts[1]) ?? 1 : 1) : []
+            }
+            let from = app.browser.desk.name
+            let said = await SwipeWatcher.testFingers(level: 0, moves: moves)
+            return ToolOutput("\(from) -> \(app.browser.desk.name) \(said)")
+        case "desk_swipes":  // "8" (or "hold20": moves only): swipes the sidebar from desk to desk and back, and says how long each frame took.
+            return ToolOutput(await SwipeWatcher.testSwipes(level: 0, times: Int(value.filter(\.isNumber)) ?? 6, hold: value.hasPrefix("hold")) + "\ndesk=\(app.browser.desk.name)")
         case "toast": app.toast(value)
         case "resize":
             let parts = value.split(separator: "x").compactMap { Double($0) }

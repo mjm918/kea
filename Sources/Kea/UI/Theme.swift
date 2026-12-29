@@ -25,6 +25,8 @@ struct Theme: Equatable {
     var size: CGFloat { look.type.size }
 
     var spring: Animation { .spring(response: look.motion.response, dampingFraction: look.motion.damping) }
+    /// The same, for a slide that goes on at the speed the fingers had.
+    var bounce: Spring { Spring(response: look.motion.response, dampingRatio: look.motion.damping) }
 
     var scheme: ColorScheme? {
         switch look.scheme {

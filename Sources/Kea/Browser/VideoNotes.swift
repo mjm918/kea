@@ -447,6 +447,7 @@ struct VideoNotesPanel: View {
     }
 
     private func add() {
+        guard !AppModel.shared.ghostKeepsNothing() else { return }
         model.addNote(draft)
         draft = ""
     }

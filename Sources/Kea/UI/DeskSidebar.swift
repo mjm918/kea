@@ -30,36 +30,37 @@ struct DeskSidebar: View {
             // Mail is not a desk: it lies over the desk's tabs while it is open, and the Mail button in the top
             // bar opens and shuts it. The desks keep their place underneath, and no swipe moves them meanwhile.
             ZStack {
-                Pager(pages: app.desks, current: Binding(get: { browser.deskID }, set: { id in
+                let covered = browser.inMail || browser.ghost
+                Pager(pages: app.desks, current: Binding(get: { browser.ghost ? browser.deskBeforeGhost ?? browser.deskID : browser.deskID }, set: { id in
                     if let desk = app.desks.first(where: { $0.id == id }) { browser.switchDesk(desk) }
-                }), spring: theme.spring, awake: !browser.inMail) { desk in
+                }), spring: theme.bounce, awake: !covered) { desk in
                     DeskPage(desk: desk, rename: { newName = desk.name; renaming = desk }, delete: { deleting = desk })
                 }
-                .opacity(browser.inMail ? 0 : 1)
-                .allowsHitTesting(!browser.inMail)
-                .accessibilityHidden(browser.inMail)
+                .opacity(covered ? 0 : 1)
+                .allowsHitTesting(!covered)
+                .accessibilityHidden(covered)
+                // Ghost Mode's tabs are not a desk to swipe to: they lie over the desks, as Mail does.
+                if browser.ghost {
+                    DeskPage(desk: browser.desk, rename: {}, delete: {}).transition(.opacity)
+                }
                 if browser.inMail {
                     MailSidebarPage().transition(.opacity)
                 }
             }
             .animation(.easeOut(duration: 0.16), value: browser.inMail)
+            .animation(.easeOut(duration: 0.16), value: browser.ghost)
 
-            HStack(spacing: 4) {
-                // Many desks scroll sideways; Settings stays put on the right. A chevron shows there are more.
+            HStack(spacing: 2) {
+                // Many desks scroll sideways; New Desk stays put on the right. A chevron shows there are more.
+                // Settings has no button here, so the desks get the room: it is in the Kea menu, on ⌘, and in ⌘K.
                 DeskIconRow(rename: { desk in newName = desk.name; renaming = desk }, delete: { desk in deleting = desk })
-                Spacer(minLength: 0)
-                // New Desk and Settings sit close together, as one small group.
-                HStack(spacing: 0) {
-                    Button {
-                        let desk = app.addDesk(name: "Desk \(app.desks.count + 1)", symbol: DeskSidebar.symbols[app.desks.count % DeskSidebar.symbols.count])
-                        browser.switchDesk(desk)
-                        browser.newTab()
-                    } label: { Image(systemName: "plus") }
-                        .buttonStyle(IconButtonStyle(tint: theme.ink.opacity(0.7), size: 24, iconSize: 12)).help("New Desk. A desk has its own tabs and its own logins.")
-
-                    Button { (NSApp.delegate as? AppDelegate)?.showSettings() } label: { Image(systemName: "gearshape.fill") }
-                        .buttonStyle(IconButtonStyle(tint: theme.ink.opacity(0.86), size: 24, iconSize: 12)).help("Settings (⌘,)")
-                }
+                    .frame(maxWidth: .infinity)
+                Button {
+                    let desk = app.addDesk(name: "Desk \(app.desks.count + 1)", symbol: DeskSidebar.symbols[app.desks.count % DeskSidebar.symbols.count])
+                    browser.switchDesk(desk)
+                    browser.newTab()
+                } label: { Image(systemName: "plus") }
+                    .buttonStyle(IconButtonStyle(tint: theme.ink.opacity(0.7), size: 24, iconSize: 12)).help("New Desk. A desk has its own tabs and its own logins.")
             }
             // Kept clear of the window's rounded corner.
             .padding(.horizontal, 16)
@@ -107,20 +108,28 @@ private struct DeskPage: View {
                 }
                 Text(desk.name).font(theme.font(1, weight: .semibold, title: true)).foregroundStyle(theme.ink).lineLimit(1)
                 Spacer(minLength: 0)
-                // One dot per desk. It shows where this one sits when you swipe.
-                HStack(spacing: 0) {
-                    ForEach(app.desks) { other in
-                        DeskDot(desk: other, current: other.id == desk.id)
+                if desk.isGhost {
+                    Button { browser.toggleGhost() } label: { Image(systemName: "xmark") }
+                        .buttonStyle(IconButtonStyle(tint: theme.ink.opacity(0.86), size: 24, iconSize: 11))
+                        .help("Leave Ghost Mode and forget its tabs (⇧⌘N)")
+                        .accessibilityLabel("Leave Ghost Mode")
+                        .padding(.trailing, -6)
+                } else {
+                    // One dot per desk. It shows where this one sits when you swipe.
+                    HStack(spacing: 0) {
+                        ForEach(app.desks) { other in
+                            DeskDot(desk: other, current: other.id == desk.id)
+                        }
                     }
+                    .padding(.trailing, -4)
                 }
-                .padding(.trailing, -4)
             }
             .padding(.horizontal, 19)
             .frame(height: 30)
             .contentShape(Rectangle())
             .onTapGesture(count: 2, perform: rename)
-            .contextMenu { DeskMenu(desk: desk, rename: rename, delete: delete) }
-            .help("Swipe sideways to change desk. Double-click to rename.")
+            .contextMenu { if !desk.isGhost { DeskMenu(desk: desk, rename: rename, delete: delete) } }
+            .help(desk.isGhost ? "These tabs are forgotten when you leave." : "Swipe sideways to change desk. Double-click to rename.")
             .padding(.bottom, 6)
 
             if !desk.pinned.isEmpty {
@@ -142,7 +151,7 @@ private struct DeskPage: View {
             .padding(.horizontal, 10)
 
             ScrollView {
-                LazyVStack(alignment: .leading, spacing: 1) {
+                RowStack(ahead: desk.tabs.count <= 60) {
                     // Tabs you had open today, then the rest. Each group keeps your own order.
                     // Tabs from one site sit together, in a group that folds; it shows under Today if any of them does.
                     let current = browser.shown(in: desk)?.id
@@ -161,10 +170,28 @@ private struct DeskPage: View {
             }
             .scrollIndicators(.never)
 
-            SidebarDock(desk: desk, pageHeight: pageHeight)
-                .environment(\.deskPage, desk.id)
+            // Bookmarks and boards are kept, so Ghost Mode has none.
+            if !desk.isGhost {
+                SidebarDock(desk: desk, pageHeight: pageHeight)
+                    .environment(\.deskPage, desk.id)
+            }
         }
         .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { pageHeight = $0 }
+    }
+}
+
+/// The rows of a desk. `ahead`: made before the desk comes into view, so none has to be made while it slides in.
+/// With a great many tabs only the rows in view are made.
+private struct RowStack<Rows: View>: View {
+    let ahead: Bool
+    @ViewBuilder var rows: () -> Rows
+
+    var body: some View {
+        if ahead {
+            VStack(alignment: .leading, spacing: 1) { rows() }.frame(maxWidth: .infinity, alignment: .leading)
+        } else {
+            LazyVStack(alignment: .leading, spacing: 1) { rows() }
+        }
     }
 }
 
@@ -315,7 +342,7 @@ private struct DockTitle: View {
     @Environment(\.theme) private var theme
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var hovering = false
-    @State private var frame: CGRect = .zero
+    @State private var place = Place()
 
     static let height: CGFloat = 30
 
@@ -345,7 +372,7 @@ private struct DockTitle: View {
             .buttonStyle(.plain)
             .onHover { hovering = $0 }
             .animation(.snappy(duration: 0.15), value: hovering)
-            .onGeometryChange(for: CGRect.self) { $0.frame(in: .global) } action: { frame = $0 }
+            .onGeometryChange(for: CGRect.self) { $0.frame(in: .global) } action: { place.frame = $0 }
             .help(open ? "Choose what shows here" : "Show \(title), or choose another")
             .accessibilityLabel("\(title), \(open ? "shown" : "hidden")")
             .accessibilityHint("Chooses the section shown in the sidebar")
@@ -375,6 +402,7 @@ private struct DockTitle: View {
         // Test runs do not open it: a menu would wait for a click.
         guard ProcessInfo.processInfo.environment["KEA_UI_TEST"] != "1", let view = browser.window?.contentView else { return }
         let shown = menu.items.first { $0.state == .on }
+        let frame = place.frame
         let y = shown == nil ? frame.maxY + 2 : frame.minY + 4
         menu.popUp(positioning: shown, at: NSPoint(x: frame.minX - 12, y: view.isFlipped ? y : view.bounds.height - y), in: view)
     }
@@ -429,17 +457,17 @@ struct DeskMenu: View {
 struct PinnedGrid: View {
     let desk: Desk
     /// The grid's right edge: a pin's card shows past it, where tab cards show.
-    @State private var edge: CGFloat = 0
+    @State private var grid = Place()
 
     var body: some View {
         // At least 5 in a row; more when the sidebar is wider.
         LazyVGrid(columns: [GridItem(.adaptive(minimum: 34, maximum: 64), spacing: 6)], spacing: 6) {
             ForEach(desk.pinned) { link in
-                PinnedTile(desk: desk, link: link, edge: edge)
+                PinnedTile(desk: desk, link: link, grid: grid)
                     .transition(.scale(scale: 0.4).combined(with: .opacity))
             }
         }
-        .onGeometryChange(for: CGFloat.self) { $0.frame(in: .global).maxX } action: { edge = $0 }
+        .onGeometryChange(for: CGRect.self) { $0.frame(in: .global) } action: { grid.frame = $0 }
     }
 }
 
@@ -447,16 +475,19 @@ private struct PinnedTile: View {
     @Environment(\.browser) private var browser
     let desk: Desk
     let link: SavedLink
-    let edge: CGFloat
+    let grid: Place
     private let app = AppModel.shared
     @Environment(\.theme) private var theme
     @State private var icon: NSImage?
     @State private var hovering = false
     @State private var targeted = false
-    @State private var frame: CGRect = .zero
+    @State private var place = Place()
 
     /// The tile, stretched to the grid's edge, so its card sits beside the sidebar like a tab's.
-    private var row: CGRect { CGRect(x: frame.minX, y: frame.minY, width: max(frame.width, edge - frame.minX), height: frame.height) }
+    private var row: CGRect {
+        let frame = place.frame
+        return CGRect(x: frame.minX, y: frame.minY, width: max(frame.width, grid.frame.maxX - frame.minX), height: frame.height)
+    }
 
     private var url: URL? { URL(string: link.url) }
     /// The pin's own tab, while it is open.
@@ -516,11 +547,10 @@ private struct PinnedTile: View {
         .scaleEffect(PinFlight.shared.landed == link.id ? 1.12 : 1)
         .animation(.spring(response: 0.3, dampingFraction: 0.45), value: PinFlight.shared.landed == link.id)
         .onGeometryChange(for: CGRect.self) { $0.frame(in: .global) } action: { frame in
-            self.frame = frame
+            place.frame = frame
             TabPeek.shared.rows["pin:" + link.id] = row
             PinFlight.shared.tileMoved(ObjectIdentifier(browser), link: link.id, to: frame)
         }
-        .onChange(of: edge) { TabPeek.shared.rows["pin:" + link.id] = row }
         .accessibilityLabel(link.title)
         .task(id: link.url) { if let url { icon = await Favicons.icon(for: url) } }
         .draggable(link.id)
@@ -803,7 +833,7 @@ struct TabRow: View {
     private let app = AppModel.shared
     @Environment(\.theme) private var theme
     @State private var hovering = false
-    @State private var rowFrame: CGRect = .zero
+    @State private var place = Place()
     @State private var dropZone: TabDropZone?
 
     private var closeButton: some View {
@@ -867,46 +897,20 @@ struct TabRow: View {
         .animation(theme.spring, value: sound)
         // Double-click a tab to rename it.
         .simultaneousGesture(TapGesture(count: 2).onEnded { browser.renaming = TabRename(id: tab.id, vertical: true) })
-        .onGeometryChange(for: CGRect.self) { $0.frame(in: .global) } action: { rowFrame = $0; TabPeek.shared.rows[tab.id] = $0 }
+        .onGeometryChange(for: CGRect.self) { $0.frame(in: .global) } action: { place.frame = $0; TabPeek.shared.rows[tab.id] = $0 }
         .onHover { inside in
             self.hovering = inside
             // Point at a tab you are not on to see its page.
-            if inside, !selected { TabPeek.shared.point(at: tab, row: rowFrame, in: browser) } else { TabPeek.shared.leave(tab) }
+            if inside, !selected { TabPeek.shared.point(at: tab, row: place.frame, in: browser) } else { TabPeek.shared.leave(tab) }
         }
-        .contextMenu {
-            TabMenu(tab: tab, vertical: true)
-            Divider()
-            Button("Pin Site") { app.pin(tab) }
-                .disabled(tab.url == nil)
-            Menu("Bookmark in") {
-                ForEach(tab.desk.saved) { folder in
-                    Button(folder.name) { app.savePage(tab, to: folder.id) }
-                }
-                if !tab.desk.saved.isEmpty { Divider() }
-                Button("New Folder") {
-                    let folder = app.newFolder(in: tab.desk)
-                    app.savePage(tab, to: folder.id)
-                    browser.markEditing = MarkEdit(desk: tab.desk.id, folder: folder.id)
-                }
-            }
-            Divider()
-            if tab.id == browser.tab?.id {
-                Button("New Split View") { browser.newSplit() }
-                    .disabled((browser.currentSplit?.tabs.count ?? 1) >= BrowserModel.splitLimit)
-            } else {
-                Button("Open in Split View") { browser.addToSplit(tab) }
-                    .disabled(!browser.canSplit(with: tab))
-            }
-            Divider()
-            TabCloseMenu(tab: tab, vertical: true)
-        }
+        .contextMenu { TabRowMenu(tab: tab) }
         // Drag a tab up or down to move it; drop it on the middle of another tab to put the two side by side.
         .onDrag {
             TabPeek.shared.hide(now: true)
             return TabDrag.provider(tab)
         } preview: { TabDragPreview(tab: tab) }
         .overlay { TabDropMark(zone: dropZone) }
-        .onDrop(of: [.utf8PlainText, .fileURL], delegate: TabDropDelegate(browser: browser, first: tab, last: tab, height: rowFrame.height, zone: $dropZone))
+        .onDrop(of: [.utf8PlainText, .fileURL], delegate: TabDropDelegate(browser: browser, first: tab, last: tab, height: { [place] in place.frame.height }, zone: $dropZone))
         .transition(.opacity.combined(with: .move(edge: .leading)))
     }
 
@@ -915,6 +919,42 @@ struct TabRow: View {
         let hours = Int(Date().timeIntervalSince(date) / 3600)
         if hours < 1 { return nil }
         return hours < 24 ? "\(hours) h" : "\(hours / 24) d"
+    }
+}
+
+/// What right-clicking a tab in the sidebar offers. Apart from the row: it asks which tab and desk are on screen,
+/// and the rows must not all be drawn again when that changes.
+private struct TabRowMenu: View {
+    @Environment(\.browser) private var browser
+    let tab: WebTab
+    private let app = AppModel.shared
+
+    var body: some View {
+        TabMenu(tab: tab, vertical: true)
+        Divider()
+        Button("Pin Site") { app.pin(tab) }
+            .disabled(tab.url == nil)
+        Menu("Bookmark in") {
+            ForEach(tab.desk.saved) { folder in
+                Button(folder.name) { app.savePage(tab, to: folder.id) }
+            }
+            if !tab.desk.saved.isEmpty { Divider() }
+            Button("New Folder") {
+                let folder = app.newFolder(in: tab.desk)
+                app.savePage(tab, to: folder.id)
+                browser.markEditing = MarkEdit(desk: tab.desk.id, folder: folder.id)
+            }
+        }
+        Divider()
+        if tab.id == browser.tab?.id {
+            Button("New Split View") { browser.newSplit() }
+                .disabled((browser.currentSplit?.tabs.count ?? 1) >= BrowserModel.splitLimit)
+        } else {
+            Button("Open in Split View") { browser.addToSplit(tab) }
+                .disabled(!browser.canSplit(with: tab))
+        }
+        Divider()
+        TabCloseMenu(tab: tab, vertical: true)
     }
 }
 
@@ -1275,7 +1315,8 @@ private struct StartAction: View {
 }
 
 /// The desk icons at the foot of the sidebar. When there are more than fit, the edge fades and a
-/// chevron shows which way the rest are.
+/// chevron shows which way the rest are. The chevrons lie over the row: beside it they took room from it, and
+/// icons that fit without them did not fit with them.
 private struct DeskIconRow: View {
     let rename: (Desk) -> Void
     let delete: (Desk) -> Void
@@ -1286,49 +1327,80 @@ private struct DeskIconRow: View {
     @State private var position = ScrollPosition(edge: .leading)
     @State private var hiddenLeft: CGFloat = 0
     @State private var hiddenRight: CGFloat = 0
+    private static let side: CGFloat = 26, gap: CGFloat = 2
+
+    /// The desk you are on, how wide the row is and how much of it shows.
+    private struct Aim: Equatable { var desk = ""; var row: CGFloat = 0; var shown: CGFloat = 0 }
+    @State private var row: CGFloat = 0
+    @State private var shown: CGFloat = 0
+    @State private var steadyRow: CGFloat = 0
 
     var body: some View {
-        HStack(spacing: 0) {
-            if hiddenLeft > 1 { chevron("chevron.left") { position.scrollTo(x: max(0, hiddenLeft - 96)) } }
-            ScrollView(.horizontal) {
-                HStack(spacing: 2) {
-                    ForEach(app.desks) { desk in icon(desk) }
-                }
-                .scrollTargetLayout()
+        ScrollView(.horizontal) {
+            HStack(spacing: Self.gap) {
+                ForEach(app.desks) { desk in icon(desk) }
             }
-            .scrollIndicators(.never)
-            .scrollBounceBehavior(.basedOnSize, axes: .horizontal)
-            .scrollPosition($position)
-            .onScrollGeometryChange(for: [CGFloat].self) { geo in
-                [max(0, geo.contentOffset.x), max(0, geo.contentSize.width - geo.containerSize.width - geo.contentOffset.x)]
-            } action: { _, hidden in
-                hiddenLeft = hidden[0]
-                hiddenRight = hidden[1]
-            }
-            .mask { fade }
-            if hiddenRight > 1 { chevron("chevron.right") { position.scrollTo(x: hiddenLeft + min(hiddenRight, 96)) } }
+        }
+        .scrollIndicators(.never)
+        .scrollBounceBehavior(.basedOnSize, axes: .horizontal)
+        .scrollPosition($position)
+        .onScrollGeometryChange(for: [CGFloat].self) { geo in
+            [max(0, geo.contentOffset.x), max(0, geo.contentSize.width - geo.containerSize.width - geo.contentOffset.x)]
+        } action: { _, hidden in
+            hiddenLeft = hidden[0]
+            hiddenRight = hidden[1]
+        }
+        .onScrollGeometryChange(for: CGSize.self) { CGSize(width: $0.contentSize.width, height: $0.containerSize.width) } action: { _, now in
+            row = now.width
+            shown = now.height
+        }
+        .mask { fade }
+        .overlay(alignment: .leading) {
+            if hiddenLeft > 1 { chevron("chevron.left") { position.scrollTo(x: max(0, hiddenLeft - 84)) } }
+        }
+        .overlay(alignment: .trailing) {
+            if hiddenRight > 1 { chevron("chevron.right") { position.scrollTo(x: hiddenLeft + min(hiddenRight, 84)) } }
         }
         .animation(.easeOut(duration: 0.18), value: hiddenLeft > 1)
         .animation(.easeOut(duration: 0.18), value: hiddenRight > 1)
-        .onChange(of: browser.deskID) { _, id in
-            // The desk you switch to scrolls into view.
-            withAnimation(theme.spring) { position.scrollTo(id: id) }
+        // With a new desk the row first grows to its new width, softly; a scroll asked for meanwhile stops short of
+        // the new icon. So it waits for that.
+        .task(id: Aim(desk: browser.deskID, row: row, shown: shown)) {
+            try? await Task.sleep(for: .milliseconds(row == steadyRow ? 20 : 400))
+            guard !Task.isCancelled else { return }
+            steadyRow = row
+            withAnimation(theme.spring) { reveal() }
         }
-        .onAppear { position.scrollTo(id: browser.deskID) }
+    }
+
+    /// Brings the icon of the desk you are on to the middle, or as near as the ends of the row allow.
+    private func reveal() {
+        guard let index = app.desks.firstIndex(where: { $0.id == browser.deskID }), shown > 0 else { return }
+        // Not measured with its newest icon yet: this runs again once it is.
+        guard row > CGFloat(app.desks.count) * (Self.side + Self.gap) - Self.gap - 1 else { return }
+        let middle = CGFloat(index) * (Self.side + Self.gap) + Self.side / 2
+        position.scrollTo(x: min(max(0, middle - shown / 2), max(0, row - shown)))
     }
 
     private var fade: some View {
         HStack(spacing: 0) {
-            LinearGradient(colors: [.clear, .black], startPoint: .leading, endPoint: .trailing).frame(width: hiddenLeft > 1 ? 22 : 0)
+            edge(.leading, on: hiddenLeft > 1)
             Rectangle()
-            LinearGradient(colors: [.black, .clear], startPoint: .leading, endPoint: .trailing).frame(width: hiddenRight > 1 ? 22 : 0)
+            edge(.trailing, on: hiddenRight > 1)
         }
+    }
+
+    /// Nothing under the chevron, then the icons fade in.
+    private func edge(_ side: UnitPoint, on: Bool) -> some View {
+        LinearGradient(stops: [.init(color: .clear, location: 0.5), .init(color: .black, location: 1)],
+                       startPoint: side, endPoint: side == .leading ? .trailing : .leading)
+            .frame(width: on ? 28 : 0)
     }
 
     private func chevron(_ symbol: String, _ go: @escaping () -> Void) -> some View {
         Button { withAnimation(theme.spring) { go() } } label: { Image(systemName: symbol) }
             .buttonStyle(IconButtonStyle(tint: theme.ink.opacity(0.6), size: 14, iconSize: 10))
-            .frame(height: 28)
+            .frame(height: Self.side)
             .help("More desks")
             .transition(.opacity)
     }
@@ -1337,7 +1409,7 @@ private struct DeskIconRow: View {
         Button { browser.switchDesk(desk) } label: {
             Image(systemName: Symbol.filled(desk.symbol))
                 .symbolEffect(.pulse, options: .repeating, isActive: desk.id == app.agents.workDeskID && app.agents.session != nil)
-                .frame(width: 28, height: 28)
+                .frame(width: Self.side, height: Self.side)
                 .background {
                     // One highlight that slides to the desk you are on.
                     if desk.id == browser.deskID, !browser.inMail {
@@ -1346,7 +1418,7 @@ private struct DeskIconRow: View {
                     }
                 }
         }
-        .buttonStyle(IconButtonStyle(tint: theme.ink.opacity(0.86), size: 28, iconSize: 12)).help(desk.name)
+        .buttonStyle(IconButtonStyle(tint: theme.ink.opacity(0.86), size: Self.side, iconSize: 12)).help(desk.name)
         .contextMenu { DeskMenu(desk: desk, rename: { rename(desk) }, delete: { delete(desk) }) }
         .id(desk.id)
     }

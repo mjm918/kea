@@ -215,7 +215,7 @@ final class BrowserModel {
         tab.wake()
         findOpen = false
         updateHandoff()
-        app.host.events.emit("tab.changed", ["tab": .string(tab.id), "url": .string(tab.url?.absoluteString ?? ""), "title": .string(tab.title)])
+        if !owner.isGhost { app.host.events.emit("tab.changed", ["tab": .string(tab.id), "url": .string(tab.url?.absoluteString ?? ""), "title": .string(tab.title)]) }
         app.save()
     }
 

@@ -44,10 +44,23 @@ extension BrowserModel {
     }
 }
 
+extension AppModel {
+    /// True, and says so, when something is to be saved from Ghost Mode. What is saved there would stay on this Mac
+    /// and could sync to the others, or be gone with the tabs when you thought it was kept.
+    func ghostKeepsNothing(_ desk: String? = nil) -> Bool {
+        guard let ghostDesk, (desk ?? browser.deskID) == ghostDesk.id else { return false }
+        toast("Nothing is saved in Ghost Mode")
+        return true
+    }
+}
+
 final class GhostPlugin: NativePlugin {
+    /// Its command. The File menu shows it, under New Window, where other browsers have theirs.
+    static let command = "kea.ghost/toggle"
+
     func activate(_ ctx: PluginContext) {
         ctx.add(.toolbarItem, "button", order: 900, .toolbarItem(.init(title: "Ghost Mode", symbol: "eye.slash", help: "Ghost Mode (⇧⌘N)", placement: "trailing", native: "ghost")))
-        ctx.add(.command, "toggle", order: 38, .command(.init(title: "Ghost Mode", subtitle: "Browse without keeping history, cookies or session", symbol: "eye.slash.fill", shortcut: "shift+cmd+n") {
+        ctx.add(.command, "toggle", order: 38, .command(.init(title: "Ghost Mode (Incognito)", subtitle: "Browse without keeping history, cookies or session", symbol: "eye.slash.fill", shortcut: "shift+cmd+n") {
             let browser = AppModel.shared.browser
             browser.commandBarOpen = false
             browser.toggleGhost()
@@ -107,7 +120,7 @@ struct GhostButton: View {
                 .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
-        .help(on ? "Leave Ghost Mode and forget its tabs (⇧⌘N)" : "Ghost Mode: browse without keeping history, cookies or session (⇧⌘N)")
+        .help(on ? "Leave Ghost Mode and forget its tabs (⇧⌘N)" : "Ghost Mode (incognito): browse without keeping history, cookies or session (⇧⌘N)")
         .accessibilityLabel("Ghost Mode")
         .accessibilityValue(on ? "On" : "Off")
     }

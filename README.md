@@ -162,7 +162,7 @@ The Mail button sits in the top bar. Add Gmail, Outlook, iCloud or any other acc
   behind it, even after Kea restarts.
 - **⌘Z** brings back the tab you just closed (or the whole batch). **⇧Tab** flips between your recent tabs.
 - **Right-click a tab** to close the others, or every tab above or below it.
-- **Ghost Mode** (⇧⌘N): browse without keeping anything.
+- **Ghost Mode** (⇧⌘N): Kea’s incognito. Browse without keeping history, cookies or logins.
 
 <p align="center">
   <img src="docs/command-bar.webp" alt="The command bar finding a site and an open tab" width="900">
@@ -335,7 +335,7 @@ answers what it can, right on your Mac.
 | ⌘Z or ⇧⌘T | Reopen the last closed tab |
 | ⇧Tab | Switch to your last tab (hold Shift to keep going) |
 | ⌥⌘← / ⌥⌘→ | Previous or next desk |
-| ⇧⌘N | Ghost Mode |
+| ⇧⌘N | Ghost Mode (incognito) |
 | ⌘N / ⌘F in Mail | New message / search or ask your mail |
 | ⌘-click, ⇧-click, ⌘A in Mail | Pick one more mail, a run of them, or all |
 

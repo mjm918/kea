@@ -918,7 +918,8 @@ extension WebTab: WKNavigationDelegate, WKUIDelegate, WKDownloadDelegate {
             self?.refreshSiteColor()
         }
         AppModel.shared.remember(self)
-        AppModel.shared.host.events.emit("page.loaded", ["tab": .string(id), "url": .string(url?.absoluteString ?? ""), "title": .string(title)])
+        // Plugins can save what they hear, so they hear nothing of Ghost Mode.
+        if !desk.isGhost { AppModel.shared.host.events.emit("page.loaded", ["tab": .string(id), "url": .string(url?.absoluteString ?? ""), "title": .string(title)]) }
         browser?.tabChanged(self)
     }
 

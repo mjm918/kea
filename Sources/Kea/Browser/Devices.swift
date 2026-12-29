@@ -63,7 +63,8 @@ enum Devices {
 extension BrowserModel {
     /// Handoff: the page on screen shows on the user's iPhone and iPad, ready to open in Safari there.
     func updateHandoff() {
-        guard AppModel.shared.settings.handoff, let tab, let url = tab.url, ["http", "https"].contains(url.scheme ?? "") else {
+        // A page in Ghost Mode is not offered to your other devices.
+        guard AppModel.shared.settings.handoff, !ghost, let tab, let url = tab.url, ["http", "https"].contains(url.scheme ?? "") else {
             handoff?.invalidate()
             handoff = nil
             return

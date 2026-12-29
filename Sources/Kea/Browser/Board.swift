@@ -42,7 +42,7 @@ extension ClipsModel {
     /// a picture of it as it shows on the page.
     func clipPicture(in tab: WebTab?) async {
         let app = AppModel.shared
-        guard let tab, let page = tab.url else { return }
+        guard let tab, let page = tab.url, !app.ghostKeepsNothing(tab.desk.id) else { return }
         let found = await tab.webView.run(PageScripts.contextPicture).objectValue
         guard let found else { app.toast("Right-click a picture first."); return }
         // With more than one board, the board is chosen first; the picture is fetched after.
@@ -191,7 +191,7 @@ struct BoardSheet: View {
             // One page for each board. Swipe sideways, or press ← and →, to go from one to the next.
             Pager(pages: boards, current: Binding(get: { board.id }, set: { id in
                 if let next = boards.first(where: { $0.id == id }) { app.clips.show(next) }
-            }), spring: theme.spring, level: 2) { page in
+            }), spring: theme.bounce, level: 2) { page in
                 BoardPage(board: page, focused: $focused)
             }
         }

@@ -275,7 +275,7 @@ private struct BookmarkRow: View {
     private let app = AppModel.shared
     @Environment(\.theme) private var theme
     @State private var icon: NSImage?
-    @State private var frame: CGRect = .zero
+    @State private var place = Place()
 
     private var url: URL? { URL(string: link.url) }
     /// A tab of this desk that has the page open now: its picture is the freshest.
@@ -310,11 +310,11 @@ private struct BookmarkRow: View {
         .accessibilityHint(link.url)
         .task(id: link.url) { if let url { icon = await Favicons.icon(for: url) } }
         .onGeometryChange(for: CGRect.self) { $0.frame(in: .global) } action: {
-            frame = $0
+            place.frame = $0
             TabPeek.shared.rows["pin:" + link.id] = $0
         }
         .onHover { inside in
-            if inside { TabPeek.shared.point(at: link, tab: openTab, icon: icon, row: frame, in: browser) } else { TabPeek.shared.leave(link) }
+            if inside { TabPeek.shared.point(at: link, tab: openTab, icon: icon, row: place.frame, in: browser) } else { TabPeek.shared.leave(link) }
         }
         .onDisappear {
             TabPeek.shared.leave(link)

@@ -1,4 +1,5 @@
 import AppKit
+import KeaCore
 import SwiftUI
 
 /// Pages side by side with one in view. A two-finger swipe, or a sideways drag with the mouse,
@@ -7,16 +8,15 @@ import SwiftUI
 struct Pager<Page: Identifiable, Content: View>: View {
     let pages: [Page]
     @Binding var current: Page.ID
-    var spring: Animation = .spring(response: 0.32, dampingFraction: 0.86)
+    var spring = Spring(response: 0.32, dampingRatio: 0.86)
     /// A pager that lies over or inside another has the higher level: a swipe on it is its own.
     var level = 0
     /// Off while something else covers the pages: no swipe moves them then.
     var awake = true
     @ViewBuilder var content: (Page) -> Content
 
-    /// How far the fingers have pulled the pages sideways.
-    @State private var pull: CGFloat = 0
-    @State private var dragging = false
+    /// Kept apart from this view: while the fingers move only the slide is worked out again, not the pages.
+    @State private var slide = PagerSlide()
     @State private var watcher = SwipeWatcher()
 
     var body: some View {
@@ -33,21 +33,25 @@ struct Pager<Page: Identifiable, Content: View>: View {
                 }
             }
             .frame(width: width, alignment: .leading)
-            .offset(x: -CGFloat(index) * width + pull)
-            .animation(spring, value: index)
+            .modifier(Slid(slide: slide, index: index, width: width))
             .simultaneousGesture(
                 DragGesture(minimumDistance: 24, coordinateSpace: .global)
                     .onChanged { drag in
                         let dx = drag.translation.width, dy = drag.translation.height
                         // A drag that starts on a pager inside this one (the stack of boards) is that pager's.
-                        if !dragging { guard abs(dx) > abs(dy) * 1.5, watcher.owns(drag.startLocation) else { return }; dragging = true }
-                        pull = eased(dx, index: index)
+                        if !slide.dragging { guard abs(dx) > abs(dy) * 1.5, watcher.owns(drag.startLocation) else { return }; slide.dragging = true }
+                        slide.pull = SwipeMath.eased(dx, index: index, count: pages.count)
                     }
-                    .onEnded { _ in
-                        if dragging { settle(index: index, width: width) }
-                        dragging = false
+                    .onEnded { drag in
+                        if slide.dragging { settle(index: index, width: width, speed: drag.velocity.width) }
+                        slide.dragging = false
                     }
             )
+            .onAppear { slide.at = index }
+            // Another page was picked elsewhere (a dot, a key), or pages came and went.
+            .onChange(of: index) { _, index in
+                if slide.at != index { withAnimation(.spring(spring)) { slide.at = index } }
+            }
         }
         .clipped()
         .contentShape(Rectangle())
@@ -56,37 +60,66 @@ struct Pager<Page: Identifiable, Content: View>: View {
         .onDisappear { watcher.stop() }
     }
 
-    /// Pulling past the first or the last page gives way only a little.
-    private func eased(_ distance: CGFloat, index: Int) -> CGFloat {
-        let pastEnd = (index == 0 && distance > 0) || (index == pages.count - 1 && distance < 0)
-        return pastEnd ? distance * 0.25 : distance
-    }
-
     private func connect(index: Int, width: CGFloat) {
         watcher.level = level
         watcher.asleep = !awake
         watcher.moved = { step in
-            let pastEnd = (index == 0 && pull + step > 0) || (index == pages.count - 1 && pull + step < 0)
-            pull += pastEnd ? step * 0.25 : step
-            pull = min(max(pull, -width), width)
+            slide.pull = SwipeMath.pulled(slide.pull, by: step, index: index, count: pages.count, width: width)
         }
-        watcher.ended = { settle(index: index, width: width) }
+        watcher.ended = { speed in settle(index: index, width: width, speed: speed) }
         watcher.stepped = { by in go(to: index + by) }
     }
 
-    private func settle(index: Int, width: CGFloat) {
-        let far = max(width * 0.22, 40)
-        let target = pull < -far ? index + 1 : (pull > far ? index - 1 : index)
-        withAnimation(spring) {
-            pull = 0
-            if pages.indices.contains(target), target != index { current = pages[target].id }
+    /// The fingers let go: on to the next page or back to this one, at the speed they had.
+    private func settle(index: Int, width: CGFloat, speed: CGFloat) {
+        let target = SwipeMath.target(pull: slide.pull, speed: speed, index: index, count: pages.count, width: width)
+        let way = CGFloat(index - target) * width - slide.pull
+        withAnimation(.interpolatingSpring(spring, initialVelocity: SwipeMath.push(speed: speed, way: way))) {
+            slide.pull = 0
+            slide.at = target
         }
+        // Not part of the slide's animation: with it, all that changes in the window with the page moved along, and
+        // the slide lost a third of its frames.
+        if target != index { current = pages[target].id }
     }
 
     private func go(to index: Int) {
         guard pages.indices.contains(index) else { return }
-        withAnimation(spring) { current = pages[index].id }
+        withAnimation(.spring(spring)) { slide.at = index }
+        current = pages[index].id
     }
+}
+
+/// Where a part sits in the window, noted without drawing the part again. In the sidebar every row moves with
+/// every frame of a swipe; a row that kept its place in plain state was built anew each time.
+final class Place {
+    var frame = CGRect.zero
+}
+
+/// How far the fingers have pulled the pages sideways.
+@MainActor @Observable
+final class PagerSlide {
+    var pull: CGFloat = 0
+    /// The page the slide rests on, by place. It is the current one, or on its way there.
+    var at: Int?
+    @ObservationIgnored var dragging = false
+}
+
+private struct Slid: ViewModifier {
+    let slide: PagerSlide
+    let index: Int
+    let width: CGFloat
+
+    func body(content: Content) -> some View { content.modifier(Shifted(x: slide.pull - CGFloat(slide.at ?? index) * width)) }
+}
+
+/// Moves the pages as one drawn piece. A plain `offset` gives every word and icon a new place in every frame, and at
+/// parts of a point their pictures are made anew too; so this one also keeps to whole points.
+private struct Shifted: GeometryEffect {
+    var x: CGFloat
+    var animatableData: CGFloat { get { x } set { x = newValue } }
+
+    func effectValue(size: CGSize) -> ProjectionTransform { ProjectionTransform(CGAffineTransform(translationX: x.rounded(), y: 0)) }
 }
 
 /// Listens for two-finger sideways swipes over one part of the window.
@@ -96,7 +129,8 @@ final class SwipeWatcher {
     /// Where the pager is, in the window, measured from the top left.
     var frame = CGRect.zero
     var moved: (CGFloat) -> Void = { _ in }
-    var ended: () -> Void = {}
+    /// The fingers let go, at this speed (points a second; to the right is above zero).
+    var ended: (CGFloat) -> Void = { _ in }
     /// For a wheel with no touch surface: one page at a time.
     var stepped: (Int) -> Void = { _ in }
 
@@ -121,6 +155,9 @@ final class SwipeWatcher {
 
     private enum Mode { case idle, undecided, sideways, notOurs, gliding }
     private var mode = Mode.idle
+    private var track = SwipeTrack()
+    /// A list under the pager heard this swipe begin, before it was clear which way it goes. It must hear the end too.
+    private var listHeard = false
     private var monitor: Any?
     private var wheel: CGFloat = 0
     private var lastStep = Date.distantPast
@@ -145,11 +182,74 @@ final class SwipeWatcher {
     }
 
     #if DEBUG
+    /// For test runs: swipes there and back so many times, 120 steps a second as a trackpad does, and says how many
+    /// frames it got while the fingers moved, and after they let go. `hold`: only moves to and fro.
+    static func testSwipes(level: Int, times: Int, hold: Bool) async -> String {
+        guard let watcher = live.last(where: { $0.level == level }), let view = NSApp.windows.first(where: { $0.isVisible && $0.frame.width > 700 })?.contentView
+        else { return "no watcher at level \(level)" }
+        let beat = 1000 / Double(max(view.window?.screen?.maximumFramesPerSecond ?? 60, 60))
+        var pulling: [Double] = [], after: [Double] = []
+        for n in 0..<times {
+            let way: CGFloat = n % 2 == 0 ? -1 : 1
+            let meter = FrameMeter()
+            meter.start(in: view)
+            let began = CACurrentMediaTime()
+            // By the clock, as fingers go: a busy main thread does not slow them down.
+            var done: CGFloat = 0
+            while CACurrentMediaTime() - began < 0.15 {
+                let at = CGFloat((CACurrentMediaTime() - began) / 0.15) * 108.3
+                watcher.moved(way * (at - done))
+                done = at
+                try? await Task.sleep(for: .microseconds(6000))
+            }
+            pulling += meter.stop()
+            if hold { continue }
+            meter.start(in: view)
+            watcher.ended(way * 720)
+            try? await Task.sleep(for: .milliseconds(450))
+            after += meter.stop()
+            try? await Task.sleep(for: .milliseconds(350))
+        }
+        if hold { watcher.ended(0) }
+        return FrameMeter.words("pulling", pulling, beat: beat) + "\n" + (hold ? "" : FrameMeter.words("let go", after, beat: beat))
+    }
+
+    /// Made-up events name no window; while set they count as over the pager.
+    private var testFingers = false
+
+    /// For test runs: one swipe as the trackpad sends it, event by event, with the glide after it. Each move is
+    /// "across,down". Says for each event whether the pager took it (1) or left it to what lies under it (0).
+    static func testFingers(level: Int, moves: [(Int32, Int32)]) async -> String {
+        guard let watcher = live.last(where: { $0.level == level }) else { return "no watcher at level \(level)" }
+        watcher.testFingers = true
+        defer { watcher.testFingers = false }
+        var took = ""
+        func send(_ dx: Int32, _ dy: Int32, phase: Int64 = 0, glide: Int64 = 0) {
+            guard let event = CGEvent(scrollWheelEvent2Source: nil, units: .pixel, wheelCount: 2, wheel1: dy, wheel2: dx, wheel3: 0) else { return }
+            event.setIntegerValueField(.scrollWheelEventIsContinuous, value: 1)
+            event.setIntegerValueField(.scrollWheelEventScrollPhase, value: phase)
+            event.setIntegerValueField(.scrollWheelEventMomentumPhase, value: glide)
+            event.timestamp = CGEventTimestamp(ProcessInfo.processInfo.systemUptime * 1_000_000_000)
+            guard let made = NSEvent(cgEvent: event) else { return }
+            took += watcher.take(made) ? "1" : "0"
+        }
+        send(0, 0, phase: 128)
+        for (n, move) in moves.enumerated() {
+            send(move.0, move.1, phase: n == 0 ? 1 : 2)
+            try? await Task.sleep(for: .milliseconds(8))
+        }
+        let pulled = watcher.track
+        send(0, 0, phase: 4)
+        for n in 0..<3 { send(moves.last?.0 ?? 0, moves.last?.1 ?? 0, glide: Int64(n + 1)) }
+        try? await Task.sleep(for: .milliseconds(500))
+        return "took=\(took) way=\(pulled.way) speed=\(Int(pulled.speed(at: ProcessInfo.processInfo.systemUptime - 0.5)))"
+    }
+
     /// For test runs: moves the listening watcher of one level as fingers would, and lets go when asked.
     static func testPull(level: Int, by distance: CGFloat, letGo: Bool) -> String {
         guard let watcher = live.last(where: { $0.level == level }) else { return "no watcher at level \(level)" }
         if distance != 0 { for _ in 0..<8 { watcher.moved(distance / 8) } }
-        if letGo { watcher.ended() }
+        if letGo { watcher.ended(0) }
         return "live=\(live.map { "\($0.level)@\(Int($0.area.minX)),\(Int($0.area.minY)) \(Int($0.area.width))x\(Int($0.area.height))" }.joined(separator: " "))"
     }
     #endif
@@ -160,6 +260,9 @@ final class SwipeWatcher {
     }
 
     private func inside(_ event: NSEvent) -> Bool {
+        #if DEBUG
+        if testFingers { return !asleep }
+        #endif
         guard let view = event.window?.contentView else { return false }
         let p = event.locationInWindow
         return owns(CGPoint(x: p.x, y: view.bounds.height - p.y))
@@ -170,19 +273,23 @@ final class SwipeWatcher {
         let phase = event.phase
         if phase.contains(.began) || phase.contains(.mayBegin) {
             mode = inside(event) ? .undecided : .notOurs
+            track = SwipeTrack()
+            listHeard = false
         }
         if phase.contains(.began) || phase.contains(.changed) {
-            let dx = event.scrollingDeltaX, dy = event.scrollingDeltaY
-            if mode == .undecided, dx != 0 || dy != 0 { mode = abs(dx) > abs(dy) * 1.2 ? .sideways : .notOurs }
-            guard mode == .sideways else { return false }
-            moved(dx)
-            return true
+            guard mode == .undecided || mode == .sideways else { return false }
+            let step = track.add(dx: event.scrollingDeltaX, dy: event.scrollingDeltaY, at: event.timestamp)
+            switch track.way {
+            case .unclear: listHeard = true; return false
+            case .upDown: mode = .notOurs; return false
+            case .sideways: mode = .sideways; moved(step); return true
+            }
         }
         if phase.contains(.ended) || phase.contains(.cancelled) {
             let ours = mode == .sideways
             mode = ours ? .gliding : .idle
-            if ours { ended() }
-            return ours
+            if ours { ended(phase.contains(.cancelled) ? 0 : track.speed(at: event.timestamp)) }
+            return ours && !listHeard
         }
         if !event.momentumPhase.isEmpty {
             // The glide after the fingers lift. The pager has already settled.

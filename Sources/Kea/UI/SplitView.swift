@@ -249,7 +249,7 @@ struct SplitRow: View {
         .onHover { hovering = $0 }
         .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { height = $0 }
         .overlay { TabDropMark(zone: zone) }
-        .onDrop(of: [.utf8PlainText, .fileURL], delegate: TabDropDelegate(browser: browser, first: tabs[0], last: tabs[tabs.count - 1], height: height, zone: $zone))
+        .onDrop(of: [.utf8PlainText, .fileURL], delegate: TabDropDelegate(browser: browser, first: tabs[0], last: tabs[tabs.count - 1], height: { height }, zone: $zone))
         .contextMenu {
             Button("Separate Tabs") { browser.separate(split) }
             Divider()
@@ -339,7 +339,7 @@ struct TabDropDelegate: DropDelegate {
     let browser: BrowserModel
     let first: WebTab
     let last: WebTab
-    let height: CGFloat
+    let height: () -> CGFloat
     @Binding var zone: TabDropZone?
 
     func validateDrop(info: DropInfo) -> Bool { info.hasItemsConforming(to: [.utf8PlainText, .fileURL]) }
@@ -347,11 +347,11 @@ struct TabDropDelegate: DropDelegate {
     /// A file from Finder, not a tab: it opens in a tab of its own.
     private func files(_ info: DropInfo) -> Bool { info.hasItemsConforming(to: [.fileURL]) }
 
-    func dropEntered(info: DropInfo) { zone = files(info) ? nil : TabDropZone.at(info.location.y, height: height) }
+    func dropEntered(info: DropInfo) { zone = files(info) ? nil : TabDropZone.at(info.location.y, height: height()) }
 
     func dropUpdated(info: DropInfo) -> DropProposal? {
         if files(info) { return DropProposal(operation: .copy) }
-        let next = TabDropZone.at(info.location.y, height: height)
+        let next = TabDropZone.at(info.location.y, height: height())
         if next != zone { withAnimation(.easeOut(duration: 0.1)) { zone = next } }
         return DropProposal(operation: .move)
     }
@@ -359,7 +359,7 @@ struct TabDropDelegate: DropDelegate {
     func dropExited(info: DropInfo) { zone = nil }
 
     func performDrop(info: DropInfo) -> Bool {
-        let landed = TabDropZone.at(info.location.y, height: height)
+        let landed = TabDropZone.at(info.location.y, height: height())
         zone = nil
         if files(info) { return FileDrop.take(info.itemProviders(for: [.fileURL]), in: browser) }
         guard let provider = info.itemProviders(for: [.utf8PlainText]).first else { return false }
