@@ -109,6 +109,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     }
 
     func applicationWillTerminate(_ notification: Notification) {
+        // What follows can take a moment, and nothing should play on meanwhile.
+        for desk in model.desks + [model.ghostDesk].compactMap({ $0 }) { for tab in desk.tabs where tab.playingSound { tab.webView.setAllMediaPlaybackSuspended(true) } }
         Casting.shared.quit()
         Updater.shared.installOnQuit()
         Downloads.shared.stopAll()

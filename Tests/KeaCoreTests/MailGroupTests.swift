@@ -72,6 +72,35 @@ final class MailGroupTests: XCTestCase {
         XCTAssertEqual(MailGroupReader.prompt(said: "from youtrack", changing: nil), "The wish: from youtrack")
     }
 
+    func testAWordInTwoPlacesMeansEitherOne() throws {
+        // What Apple's model really made of this wish: the sender and a mailing list, so no payslip ever fitted.
+        let said = "Put all payslip payroll emails here"
+        let slip = row("Acme HR", "hr@acme.example", "Your payslip for May"), sender = row("Payroll", "payroll@acme.example", "May")
+        let listed = try XCTUnwrap(MailGroupReader.rule(from: #"{"any":[{"from":["payroll"],"list":["payroll"]}],"judge":""}"#, said: said))
+        XCTAssertEqual(listed.any, [MailGroupClause(from: ["payroll"]), MailGroupClause(list: ["payroll"])])
+        XCTAssertTrue(listed.matches(sender))
+        let both = try XCTUnwrap(MailGroupReader.rule(from: #"{"any":[{"from":["payslip","payroll"],"words":["payroll","payslip"]}],"judge":""}"#, said: said))
+        XCTAssertEqual(both.any, [MailGroupClause(from: ["payslip", "payroll"]), MailGroupClause(words: ["payroll", "payslip"])])
+        XCTAssertTrue(both.matches(slip))
+        XCTAssertTrue(both.matches(sender))
+        XCTAssertFalse(both.matches(row("Jon Park", "jon@harbor.example", "Lunch?")))
+        // A made-up spelling of the list counts as the same word.
+        XCTAssertEqual(MailGroupReader.rule(from: #"{"any":[{"from":["payslip","payroll"],"list":["payrol"]}]}"#, said: said)?.any.first, MailGroupClause(from: ["payslip", "payroll"]))
+        // A rule saved by an older Kea is known by its shape, and one that is fine is left alone.
+        XCTAssertTrue(MailGroupReader.isTangled(MailGroupRule(any: [MailGroupClause(from: ["payroll"], list: ["payroll"])])))
+        XCTAssertFalse(MailGroupReader.isTangled(listed))
+        XCTAssertFalse(MailGroupReader.isTangled(youtrack))
+    }
+
+    func testDifferentWordsInOneEntryStayTogether() {
+        for clause in [MailGroupClause(from: ["jon park"], words: ["invoice"]), MailGroupClause(from: ["bo"], list: ["dev-team"]),
+                       MailGroupClause(subject: ["invoice"], words: ["invoice"]), MailGroupClause(from: ["billing"], subject: ["paid"])] {
+            XCTAssertEqual(MailGroupReader.untangled(MailGroupRule(any: [clause])).any, [clause])
+        }
+        XCTAssertEqual(MailGroupReader.untangled(MailGroupRule(any: [MailGroupClause(from: ["acme"], subject: ["acme"], words: ["acme"])])).any,
+                       [MailGroupClause(from: ["acme"]), MailGroupClause(words: ["acme"])])
+    }
+
     func testEmptyRulesTakeNoMail() {
         XCTAssertFalse(MailGroupRule().matches(row("A", "a@b.example", "x")), "a rule with nothing in it takes no mail")
         XCTAssertFalse(MailGroupRule(any: [MailGroupClause()]).matches(row("A", "a@b.example", "x")))

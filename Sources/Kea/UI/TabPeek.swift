@@ -73,6 +73,18 @@ import SwiftUI
         }
     }
 
+    /// The tab is gone, and often its row with it from under the pointer: then nothing tells that the pointer left.
+    func closed(_ tab: WebTab) {
+        guard !TestOff.has("page-end") else { return }
+        waiting?.cancel()
+        waiting = nil
+        switch subject {
+        case .tab(let shown) where shown === tab: hide(now: true)
+        case .pin(_, let shown, _) where shown === tab: hide(now: true)
+        default: break
+        }
+    }
+
     func hide(now: Bool) {
         waiting?.cancel()
         waiting = nil

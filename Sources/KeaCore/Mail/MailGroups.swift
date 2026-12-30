@@ -200,9 +200,10 @@ public enum MailGroupReader {
     public static let instructions = """
     You turn one wish about which mails belong in a group into a filter. Answer with JSON only, no other words, in this shape:
     {"any":[{"from":[],"words":[],"subject":[],"list":[]}],"judge":""}
-    "from": names, mail addresses or domains of senders. "words": words that must be in the subject or the text. "subject": words that must be in the subject line. "list": mailing list names.
+    "from": names, mail addresses or domains of senders. "words": words that must be in the subject or the text. "subject": words that must be in the subject line. "list": the name of a mailing list, only when the wish itself says it is a mailing list. Otherwise "list" stays [].
     A mail fits when one entry of "any" fits. An entry fits when every list in it that is not empty has one match. So put senders that are alternatives into separate entries only when they need different words; otherwise list them together in "from".
     Copy names and words from the wish. Do not invent domains or addresses. Leave out the words that only ask or point, like "put", "all", "the", "mail", "into", "this", "group".
+    A wish that names a kind of mail, like payslips, invoices or tickets, says what the mail is about and not who sends it. Give two entries: one with every such word in "words", and one with the same words in "from". Never leave one of the words out.
     For "about X" or "mentioning X" use "words". Use "subject" only when the wish itself says subject or title.
     A wish that is one bare name, like "YouTrack", can mean who sends it or what it says: give two entries, one with it in "from" and one with it in "words".
     When the wish names a sender or an exact word, "judge" stays "".
@@ -212,6 +213,10 @@ public enum MailGroupReader {
     {"any":[{"from":["youtrack"],"words":[],"subject":[],"list":[]}],"judge":""}
     Wish: anything from Jon Park about the invoice
     {"any":[{"from":["jon park"],"words":["invoice"],"subject":[],"list":[]}],"judge":""}
+    Wish: all invoice and billing emails go here
+    {"any":[{"from":[],"words":["invoice","billing"],"subject":[],"list":[]},{"from":["invoice","billing"],"words":[],"subject":[],"list":[]}],"judge":""}
+    Wish: everything from the book-club mailing list
+    {"any":[{"from":[],"words":[],"subject":[],"list":["book-club"]}],"judge":""}
     Wish: mails that ask me for money
     {"any":[],"judge":"Does this mail ask the reader for money?"}
     """
@@ -240,7 +245,34 @@ public enum MailGroupReader {
         if let old { known += " " + old.any.flatMap { $0.from + $0.subject + $0.words + $0.list }.map(letters).joined(separator: " ") }
         func keep(_ all: [String]) -> [String] { all.filter { let l = letters($0); return !l.isEmpty && known.contains(l) } }
         let clauses = rule.any.map { MailGroupClause(from: keep($0.from), subject: keep($0.subject), words: keep($0.words), list: keep($0.list)) }
-        return MailGroupRule(any: clauses, judge: rule.judge).cleaned()
+        return untangled(MailGroupRule(any: clauses, judge: rule.judge).cleaned())
+    }
+
+    /// A small model is often not sure where a word goes and writes it in two places of one entry: "payroll" as the
+    /// sender and as a mailing list. An entry fits only when all its lists do, so hardly any mail ever would. The
+    /// same words twice mean "here or there": each place gets an entry of its own.
+    public static func untangled(_ rule: MailGroupRule) -> MailGroupRule {
+        MailGroupRule(any: rule.any.flatMap(apart), judge: rule.judge).cleaned()
+    }
+
+    /// A rule that `untangled` would change. Kea made such rules up to 0.6.4, and their groups stay empty.
+    public static func isTangled(_ rule: MailGroupRule) -> Bool { untangled(rule).any != rule.cleaned().any }
+
+    private static func apart(_ clause: MailGroupClause) -> [MailGroupClause] {
+        let from = Set(clause.from)
+        guard !from.isEmpty else { return [clause] }
+        var out = [clause]
+        if from == Set(clause.words) || from == Set(clause.subject) {
+            // The words may be in the subject or the text. Only the subject counts when nothing else was written.
+            out = [MailGroupClause(from: clause.from),
+                   clause.words.isEmpty ? MailGroupClause(subject: clause.subject) : MailGroupClause(subject: from == Set(clause.subject) ? [] : clause.subject, words: clause.words)]
+            if !clause.list.isEmpty { out.append(MailGroupClause(list: clause.list)) }
+        } else if clause.list.contains(where: { name in from.contains { $0.contains(name) || name.contains($0) } }) {
+            // "From Bo on the dev-team list" keeps both: those are two different names.
+            out = [MailGroupClause(from: clause.from, subject: clause.subject, words: clause.words),
+                   MailGroupClause(subject: clause.subject, words: clause.words, list: clause.list)]
+        }
+        return out
     }
 
     /// Turns a model's answer into the rule to use. Nil when the model gave nothing usable: no answer, no JSON,

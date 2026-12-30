@@ -5,13 +5,16 @@ import SwiftUI
 /// Settings › Passwords: the vault. Set a master password, unlock it, and keep logins, cards and notes.
 struct PasswordsPane: View {
     private let vault = Vault.shared
+    /// The vault was open while this page was here, so a locked one now means it locked itself again.
+    /// This page lives on after Settings is closed: it must not ask for Touch ID each time that happens.
+    @State private var wasOpen = false
 
     var body: some View {
         Group {
             switch vault.state {
             case .none: VaultSetupView()
-            case .locked: VaultLockedView()
-            case .unlocked: VaultBrowser()
+            case .locked: VaultLockedView(asks: !wasOpen)
+            case .unlocked: VaultBrowser().onAppear { wasOpen = true }
             }
         }
         .onAppear { vault.start() }
@@ -93,6 +96,8 @@ struct StrengthLine: View {
 // MARK: Locked
 
 private struct VaultLockedView: View {
+    /// Asks for Touch ID by itself, once: only when the person has just come to this page.
+    let asks: Bool
     private let vault = Vault.shared
     @State private var password = ""
     @State private var wrong = false
@@ -114,7 +119,7 @@ private struct VaultLockedView: View {
         .padding(30)
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .task {
-            guard !asked, vault.touchIDReady else { return }
+            guard asks, !asked, vault.touchIDReady else { return }
             asked = true
             _ = await vault.unlockWithTouchID()
         }

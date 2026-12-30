@@ -634,6 +634,13 @@ enum DebugTools {
             case "mute": tab.setMuted(true)
             case "unmute": tab.setMuted(false)
             case "toggle": tab.toggleMuted()
+            // "play" starts the page's sound, "busy" keeps the page at work for six seconds, "gpu" tells which process
+            // plays, "watch" remembers the tab and "gone" tells whether anything still holds it.
+            case "play": return ToolOutput("\(await tab.webView.run("await document.querySelector('audio,video').play(); return 'plays'", world: .page) ?? "no answer")")
+            case "busy": tab.webView.evaluateJavaScript("{ const t = Date.now(); while (Date.now() - t < 6000) {} }", completionHandler: nil); return ToolOutput("busy")
+            case "gpu": return ToolOutput("\(tab.webView.value(forKey: "_gpuProcessIdentifier") ?? 0)")
+            case "watch": DebugState.watched = tab; return ToolOutput("watching \(tab.id)")
+            case "gone": return ToolOutput(DebugState.watched == nil ? "gone" : "held")
             case "all":
                 return ToolOutput(app.browser.desk.tabs.map { "\($0.displayHost):playing=\($0.playingSound),muted=\($0.muted)" }.joined(separator: " "))
             default: break
@@ -2779,6 +2786,8 @@ final class CannedModel: LineTransport, @unchecked Sendable {
 #endif
 
 @MainActor enum DebugState {
+    /// A tab a test closes, to see whether anything still holds it.
+    static weak var watched: WebTab?
     /// What WebKit said about a page swipe, in order.
     static var swipeNotes: [String] = []
     /// Where a test drag is held, button still down.

@@ -255,8 +255,8 @@ final class BrowserModel {
         Casting.shared.left(tab)
         MailSignIns.closed(tab)
         MailTies.shared.links[tab.id] = nil
-        tab.webView.stopLoading()
-        tab.host.removeFromSuperview()
+        TabPeek.shared.closed(tab)
+        tab.endPage()
         // The tab next to it in the list takes over. A pinned site's tab never does: with no tab left in the list,
         // the window shows the start page.
         let next = owner.tabs[index...].first { $0.pinID == nil } ?? owner.tabs[..<index].last { $0.pinID == nil }

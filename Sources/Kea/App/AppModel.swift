@@ -672,7 +672,7 @@ final class AppModel: BrowserServices {
     /// - Parameter keepLogins: what sites keep in the main store stays, also when no desk uses it now.
     func deleteDesk(_ desk: Desk, keepLogins: Bool = false) {
         guard desks.count > 1, let index = desks.firstIndex(where: { $0.id == desk.id }) else { return }
-        for tab in desk.tabs { WebInspector.close(tab); tab.webView.stopLoading(); tab.host.removeFromSuperview() }
+        for tab in desk.tabs { WebInspector.close(tab); TabPeek.shared.closed(tab); tab.endPage() }
         desk.tabs.removeAll()
         desks.remove(at: index)
         for window in browsers where window.deskID == desk.id { window.switchDesk(desks[max(0, index - 1)]) }

@@ -30,7 +30,29 @@ extension MailModel {
         Task.detached(priority: .utility) {
             let all = store.inboxMail()
             for group in groups { store.addGroupMail(group.id, ids: all.filter { group.rule.matches($0) }.map(\.id)) }
-            await MainActor.run { MailModel.shared.reloadSoon() }
+            let stuck = groups.filter { MailGroupReader.isTangled($0.rule) && store.count(.group($0.id)) == 0 }
+            await MainActor.run {
+                MailModel.shared.reloadSoon()
+                MailModel.shared.readAgain(stuck)
+            }
+        }
+    }
+
+    /// Groups that are empty because of how their words were read (see `MailGroupReader.untangled`): the words are
+    /// read once more. With no model ready it waits for the next start.
+    private func readAgain(_ groups: [MailGroup]) {
+        guard !groups.isEmpty, MailGroupDraft.canRead else { return }
+        let store = store
+        Task { [weak self] in
+            for group in groups {
+                let (answer, _) = await MailGroupDraft.ask(MailGroupReader.prompt(said: group.said, changing: nil))
+                let rule = MailGroupReader.rule(from: answer, said: group.said) ?? MailGroupReader.untangled(group.rule)
+                let ids = await Task.detached(priority: .utility) { store.inboxMail().filter { rule.matches($0) }.map(\.id) }.value
+                // Changed or removed by hand meanwhile: that counts.
+                guard let self, var now = self.group(group.id), now.rule == group.rule else { continue }
+                now.rule = rule
+                self.saveGroup(now, holding: ids)
+            }
         }
     }
 
@@ -320,8 +342,10 @@ final class MailGroupDraft {
         // "(none)" stands for a Mac with no model at all.
         if let canned = DebugState.mailGroupAnswer { return canned == "(none)" }
         #endif
-        return Self.reader(for: 400) == nil
+        return !Self.canRead
     }
+
+    static var canRead: Bool { reader(for: 400) != nil }
 
     /// The model for sorting reads the wish. One outside this Mac only where an account lets such a model help with mail.
     private static func reader(for length: Int) -> AIPick? {
@@ -358,7 +382,7 @@ final class MailGroupDraft {
 
     /// A model reads the wish. Only the wish is sent, never a mail.
     /// - Returns: the answer, and who gave it. No name: there is no model to ask.
-    private static func ask(_ prompt: String) async -> (String?, String) {
+    static func ask(_ prompt: String) async -> (String?, String) {
         #if DEBUG
         if let canned = DebugState.mailGroupAnswer { return (canned.isEmpty ? nil : canned, "mac") }
         #endif
@@ -558,7 +582,7 @@ struct MailGroupCard: View {
     private func fits(_ count: Int) -> String {
         var words: String
         if count == 0 {
-            words = "No mail in your inboxes fits yet. New mail that fits will go in."
+            words = "No mail in your inboxes fits this yet. If you expected some, say what is missing below."
         } else {
             words = count == 1 ? "1 mail fits." : "\(count) mails fit."
             if !model.newest.isEmpty { words += " The newest:" }
