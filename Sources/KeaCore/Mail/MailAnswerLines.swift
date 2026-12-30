@@ -8,7 +8,7 @@ public struct MailAnswerLines: Equatable, Sendable {
     public var notes: [(number: Int, text: String)]
     /// The lines that name no mail, with their line breaks.
     public var rest: String
-    /// The whole answer with the numbers taken out.
+    /// The whole answer with the numbers taken out. Its lists stay lists.
     public var plain: String
 
     public static func == (a: MailAnswerLines, b: MailAnswerLines) -> Bool {
@@ -23,13 +23,13 @@ public struct MailAnswerLines: Equatable, Sendable {
         var rest: [String] = []
         var plain: [String] = []
         for line in text.components(separatedBy: .newlines) {
-            let (numbers, cleaned) = strip(line)
+            let (numbers, mark, cleaned) = strip(line)
             let named = numbers.filter { $0 >= 1 && $0 <= count }
             if cleaned.isEmpty {
                 if named.isEmpty, !rest.isEmpty, rest.last != "" { rest.append("") }
                 continue
             }
-            plain.append(cleaned)
+            plain.append(mark + cleaned)
             guard let number = named.first else {
                 rest.append(cleaned)
                 continue
@@ -41,8 +41,8 @@ public struct MailAnswerLines: Equatable, Sendable {
         return MailAnswerLines(notes: notes, rest: rest.joined(separator: "\n"), plain: plain.joined(separator: "\n"))
     }
 
-    /// A line without its [numbers], its list mark and the gaps they leave.
-    private static func strip(_ line: String) -> ([Int], String) {
+    /// A line without its [numbers], its list mark and the gaps they leave. The mark comes apart, with how far in it stood.
+    private static func strip(_ line: String) -> (numbers: [Int], mark: String, cleaned: String) {
         var numbers: [Int] = []
         var out = ""
         var rest = Substring(line)
@@ -59,12 +59,16 @@ public struct MailAnswerLines: Equatable, Sendable {
         }
         out += rest
         // "1." or "-" or "•" at the start of a line is a list mark, not part of what is said.
-        var cleaned = out.trimmingCharacters(in: .whitespaces)
-        if let mark = cleaned.range(of: #"^(\d{1,2}[.)]|[-•*–])\s+"#, options: .regularExpression) { cleaned.removeSubrange(mark) }
+        var cleaned = out.trimmingCharacters(in: .whitespaces), mark = ""
+        if let found = cleaned.range(of: #"^(\d{1,2}[.)]|[-•*–])(\s+|$)"#, options: .regularExpression) {
+            let sign = cleaned[found].trimmingCharacters(in: .whitespaces)
+            mark = line.prefix { $0 == " " || $0 == "\t" } + (sign.first?.isNumber == true ? sign : "•") + " "
+            cleaned.removeSubrange(found)
+        }
         cleaned = cleaned.replacingOccurrences(of: #"\s{2,}"#, with: " ", options: .regularExpression)
         cleaned = cleaned.replacingOccurrences(of: #"\s+([.,;:!?])"#, with: "$1", options: .regularExpression)
         cleaned = cleaned.trimmingCharacters(in: CharacterSet(charactersIn: " :-–—"))
-        return (numbers, cleaned)
+        return (numbers, mark, cleaned)
     }
 
     /// "Priya Raman: please sign by Thursday." → "Please sign by Thursday." when the row already shows who it is from.

@@ -12,6 +12,14 @@ final class MailAnswerLinesTests: XCTestCase {
         XCTAssertEqual(lines.rest, "")
     }
 
+    func testAListStaysAListInTheWholeAnswer() {
+        let lines = MailAnswerLines.parse("## To do\n- Pay by **Friday** [1]\n  – second reminder [2].\n1. [2] Call Bo\n* [1]\n[1] Said yes.", count: 2)
+        XCTAssertEqual(lines.plain, "## To do\n• Pay by **Friday**\n  • second reminder.\n1. Call Bo\nSaid yes.")
+        // What stands beside a mail's row is said without the mark.
+        XCTAssertEqual(lines.notes.map(\.text), ["Pay by **Friday**", "second reminder."])
+        XCTAssertEqual(ModelText.plain(lines.plain), "To do\n• Pay by Friday\n• second reminder.\n1. Call Bo\nSaid yes.")
+    }
+
     func testANumberAtTheEndAndLinesThatNameNoMail() {
         let made = "Fernhill Bank: Please verify your account within 24 hours [5].\nPriya Raman: Please sign the attached copy by Thursday [3].\n\nYou have two invitations and one newsletter."
         let lines = MailAnswerLines.parse(made, count: 8)
