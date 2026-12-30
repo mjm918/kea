@@ -48,9 +48,9 @@ public struct MailAnswerLines: Equatable, Sendable {
         var rest = Substring(line)
         while let open = rest.firstIndex(of: "[") {
             let after = rest[rest.index(after: open)...]
-            if let close = after.firstIndex(of: "]"), let number = Int(after[..<close].trimmingCharacters(in: .whitespaces)), after[..<close].count <= 3 {
+            if let close = after.firstIndex(of: "]"), let named = mailNumbers(after[..<close]) {
                 out += rest[..<open]
-                numbers.append(number)
+                numbers += named
                 rest = after[after.index(after: close)...]
             } else {
                 out += rest[...open]
@@ -69,6 +69,13 @@ public struct MailAnswerLines: Equatable, Sendable {
         cleaned = cleaned.replacingOccurrences(of: #"\s+([.,;:!?])"#, with: "$1", options: .regularExpression)
         cleaned = cleaned.trimmingCharacters(in: CharacterSet(charactersIn: " :-–—"))
         return (numbers, mark, cleaned)
+    }
+
+    /// "2" is one mail and "1, 2" is two. Anything else in brackets is somebody's words, and stays.
+    private static func mailNumbers(_ inside: Substring) -> [Int]? {
+        let parts = inside.split(separator: ",", omittingEmptySubsequences: false).map { $0.trimmingCharacters(in: .whitespaces) }
+        let numbers = parts.compactMap { $0.count <= 3 ? Int($0) : nil }
+        return numbers.count == parts.count ? numbers : nil
     }
 
     /// "Priya Raman: please sign by Thursday." → "Please sign by Thursday." when the row already shows who it is from.

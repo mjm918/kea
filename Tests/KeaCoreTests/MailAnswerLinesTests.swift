@@ -20,6 +20,12 @@ final class MailAnswerLinesTests: XCTestCase {
         XCTAssertEqual(ModelText.plain(lines.plain), "To do\n• Pay by Friday\n• second reminder.\n1. Call Bo\nSaid yes.")
     }
 
+    func testSeveralMailsInOneBracket() {
+        let lines = MailAnswerLines.parse("- Pay by **Friday** [1, 2].\n- Bring [a pen, 2] and [2027] forms [2,3]", count: 3)
+        XCTAssertEqual(lines.plain, "• Pay by **Friday**.\n• Bring [a pen, 2] and [2027] forms")
+        XCTAssertEqual(lines.notes.map(\.number), [1, 2])
+    }
+
     func testANumberAtTheEndAndLinesThatNameNoMail() {
         let made = "Fernhill Bank: Please verify your account within 24 hours [5].\nPriya Raman: Please sign the attached copy by Thursday [3].\n\nYou have two invitations and one newsletter."
         let lines = MailAnswerLines.parse(made, count: 8)
