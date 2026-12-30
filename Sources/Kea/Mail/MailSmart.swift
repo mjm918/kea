@@ -643,7 +643,7 @@ struct MailSummaryBox: View {
                         if entry?.busy == true || entry?.asking == true { ProgressView().controlSize(.small) }
                     }
                     if let text = entry?.text, !text.isEmpty {
-                        Text(text).font(.system(size: 13)).lineSpacing(2).textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
+                        ModelWords(text: text)
                     } else if let problem = entry?.problem {
                         Text(problem).font(.system(size: 12)).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
                     } else if entry?.busy != true {
@@ -651,7 +651,7 @@ struct MailSummaryBox: View {
                     }
                     if let answer = entry?.answer, !answer.isEmpty {
                         Text(entry?.question ?? "").padding(.top, 6).font(.system(size: 12, weight: .medium)).foregroundStyle(.secondary)
-                        Text(answer).font(.system(size: 13)).lineSpacing(2).textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
+                        ModelWords(text: answer)
                     }
                     if open {
                         TextField("Ask about this conversation", text: $question)
@@ -757,7 +757,7 @@ struct MailAnswerPane: View {
                 ForEach(Array(answer.earlier.enumerated()), id: \.offset) { _, turn in
                     VStack(alignment: .leading, spacing: 4) {
                         Text(turn.question).font(.system(size: 13)).foregroundStyle(.secondary)
-                        Text(turn.answer).font(.system(size: 13)).foregroundStyle(.secondary).lineLimit(3)
+                        Text(ModelText.plain(turn.answer)).font(.system(size: 13)).foregroundStyle(.secondary).lineLimit(3)
                     }
                     .padding(.horizontal, 14).padding(.vertical, 10)
                     .frame(maxWidth: .infinity, alignment: .leading)
@@ -773,7 +773,7 @@ struct MailAnswerPane: View {
                     } else if let problem = answer.problem {
                         Text(problem).font(.system(size: 13)).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
                     } else {
-                        Text(answer.text).font(.system(size: 13)).lineSpacing(3).textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
+                        ModelWords(text: answer.text, lineSpacing: 3)
                         if !answer.by.isEmpty { Text(answer.by + ". Check the mails below before you act on it.").font(.system(size: 12)).foregroundStyle(.secondary) }
                     }
                 }
