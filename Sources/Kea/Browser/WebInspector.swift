@@ -240,6 +240,13 @@ enum UserAgents {
 
     struct Agent { let name: String; let text: String }
 
+    /// What Kea's own pages add to WebKit's name: Safari's tokens and nothing else, as it is the same WebKit.
+    /// With "Kea/…" after them, WhatsApp Web took Kea for an old browser and asked for Safari 15.
+    static var ownTokens: String {
+        let os = ProcessInfo.processInfo.operatingSystemVersion
+        return "Version/\(os.majorVersion).\(os.minorVersion) Safari/605.1.15"
+    }
+
     static var all: [Agent] {
         let os = ProcessInfo.processInfo.operatingSystemVersion
         let safari = "\(os.majorVersion).\(os.minorVersion)"

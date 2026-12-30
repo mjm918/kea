@@ -266,9 +266,7 @@ final class WebTab: NSObject, Identifiable {
     static func makeConfiguration(desk: Desk) -> WKWebViewConfiguration {
         let config = WKWebViewConfiguration()
         config.websiteDataStore = desk.dataStore
-        // Safari's own tokens, so sites send the normal WebKit page, plus Kea's own name.
-        let os = ProcessInfo.processInfo.operatingSystemVersion
-        config.applicationNameForUserAgent = "Version/\(os.majorVersion).\(os.minorVersion) Safari/605.1.15" + (TestOff.has("ua") ? "" : " Kea/\(AppInfo.version)")
+        config.applicationNameForUserAgent = UserAgents.ownTokens
         config.preferences.isElementFullscreenEnabled = true
         // A page's video can go to an Apple TV or AirPlay TV.
         config.allowsAirPlayForMediaPlayback = true
@@ -1400,7 +1398,7 @@ extension BrandColor {
     }
 }
 
-/// Test runs switch one part of Kea off (KEA_TEST_OFF=passkeys,blocker,ua,scripts), to find which part a site objects to.
+/// Test runs switch one part of Kea off (KEA_TEST_OFF=passkeys,blocker,scripts), to find which part a site objects to.
 enum TestOff {
     static func has(_ part: String) -> Bool {
         #if DEBUG

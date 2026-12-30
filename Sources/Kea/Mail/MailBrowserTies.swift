@@ -300,12 +300,19 @@ struct MailSitePanel: View {
             return mail.store.threads(.site(site), limit: 40)
         }()
         VStack(alignment: .leading, spacing: 0) {
-            VStack(alignment: .leading, spacing: 2) {
-                Text("Mail from This Site").font(theme.font(1, weight: .semibold)).foregroundStyle(theme.ink)
-                Text(site ?? "Open a web page to see its mail").font(theme.font(-1)).foregroundStyle(theme.ink.opacity(0.6)).lineLimit(1)
+            HStack(alignment: .top, spacing: 4) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("Mail from This Site").font(theme.font(1, weight: .semibold)).foregroundStyle(theme.ink)
+                    Text(site ?? "Open a web page to see its mail").font(theme.font(-1)).foregroundStyle(theme.ink.opacity(0.6)).lineLimit(1)
+                }
+                .padding(.top, 4)
+                Spacer(minLength: 0)
+                Button { browser.hidePanel(MailPlugin.sitePanel) } label: { Image(systemName: "xmark") }
+                    .buttonStyle(IconButtonStyle(tint: theme.ink)).help("Close").accessibilityLabel("Close Mail from This Site")
             }
-            .padding(.horizontal, 14)
-            .padding(.top, 14)
+            .padding(.leading, 14)
+            .padding(.trailing, 8)
+            .padding(.top, 10)
             .padding(.bottom, 10)
             if rows.isEmpty {
                 Text(site == nil ? "" : "No mail from \(site ?? "") in your accounts.")
@@ -323,6 +330,10 @@ struct MailSitePanel: View {
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+        // The envelope that opened this is gone on a site with no mail, so the panel goes with it.
+        .onChange(of: site) { _, site in
+            if site.map({ MailTies.shared.count(from: $0) }) ?? 0 == 0 { browser.hidePanel(MailPlugin.sitePanel) }
+        }
     }
 }
 

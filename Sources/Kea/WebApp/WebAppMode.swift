@@ -162,8 +162,7 @@ enum WebAppInfo {
 
     override init() {
         let config = WKWebViewConfiguration()
-        let os = ProcessInfo.processInfo.operatingSystemVersion
-        config.applicationNameForUserAgent = "Version/\(os.majorVersion).\(os.minorVersion) Safari/605.1.15 Kea/\(AppInfo.version)"
+        config.applicationNameForUserAgent = UserAgents.ownTokens
         config.preferences.isElementFullscreenEnabled = true
         config.userContentController.addUserScript(WKUserScript(source: FullScreenRepair.watchScript, injectionTime: .atDocumentStart,
                                                                 forMainFrameOnly: false, in: PageWorld.kea))
