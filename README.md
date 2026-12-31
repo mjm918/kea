@@ -207,6 +207,8 @@ The Mail button sits in the top bar. Add Gmail, Outlook, iCloud or any other acc
   another file. Fill forms, search, print, and save. Export a flattened, a smaller or a password-locked copy.
   Redact removes what is under the mark from the file for good. A signature you choose to keep goes into the vault,
   sealed with your passwords.
+- **Nest** (⌥⌘N): write in Markdown, and lay out pictures, tabs, live pages, sheets, drawings and stickers around your
+  words. Share it with a link: anyone can look at it in any browser, and people with Kea can edit after you say yes.
 - **Boards**: clip text and pictures from pages, add notes, and float any picture above every app. A desk can have
   several boards. They sit in the sidebar as a stack of cards: swipe sideways to go through them. With more than one
   board, Kea asks which one a new clip goes on.
