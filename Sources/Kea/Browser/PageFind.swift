@@ -215,12 +215,17 @@ import WebKit
 
       const FIELD = /^(text|search|email|url|tel|number)$/;
       const field = n => n.nodeType === 1;
+      // A box with many lines. Only the words themselves are marked in it: a site can keep a whole file in one.
+      const long = n => n.nodeName === 'TEXTAREA';
+      const unseen = colour => /^transparent$|^rgba\(.*, 0\)$|\/ 0\)$/.test(colour);
 
       // `nodes` are the texts of the page, and the boxes with words typed in them.
       let nodes = [], starts = [], text = '', from = [], to = [], at = -1, roots = [], words = '';
       // The match you are at, by its text, to find it again after the page changed; every place that got a style sheet.
       let spot = null, dressed = new Set();
-      let tints = [], stale = false, cost = 0, watcher = null, timer = 0, scrolling = 0, bodySize = '', left = null;
+      // Matches in a text box that the page draws itself, over or under the box: where the drawn words are in the line.
+      let drawnBy = new Map(), veiled = false;
+      let tints = [], fieldTints = [], stale = false, cost = 0, watcher = null, timer = 0, scrolling = 0, bodySize = '', left = null;
 
       const pattern = w => new RegExp([...w.trim().replace(/\s+/g, ' ')].map(ch => {
         if (ch === ' ') return '\\s+';
@@ -275,29 +280,105 @@ import WebKit
       };
       const said = n => field(n) ? n.value : n.data;
       const owner = n => field(n) ? n : n.parentElement || n.getRootNode().host;
-      const ends = i => {
-        const a = nodeAt(from[i]), b = nodeAt(to[i] - 1);
-        return {startContainer: nodes[a], startOffset: Math.min(from[i] - starts[a], said(nodes[a]).length), endContainer: nodes[b], endOffset: Math.min(to[i] - starts[b], said(nodes[b]).length)};
+      const ends = (f, t) => {
+        const a = nodeAt(f), b = nodeAt(t - 1);
+        return {startContainer: nodes[a], startOffset: Math.min(f - starts[a], said(nodes[a]).length), endContainer: nodes[b], endOffset: Math.min(t - starts[b], said(nodes[b]).length)};
       };
-      // This match is still on the page as it was read, whatever changed elsewhere.
-      const stands = i => {
-        for (let n = nodeAt(from[i]), last = nodeAt(to[i] - 1); n <= last; n++) {
+      // These words are still on the page as they were read, whatever changed elsewhere.
+      const stands = (f, t) => {
+        for (let n = nodeAt(f), last = nodeAt(t - 1); n <= last; n++) {
           const now = said(nodes[n]);
-          if (!nodes[n].isConnected || !text.startsWith(now, starts[n]) || (n === last && to[i] - starts[n] > now.length)) return false;
+          if (!nodes[n].isConnected || !text.startsWith(now, starts[n]) || (n === last && t - starts[n] > now.length)) return false;
         }
         return true;
       };
-      const range = i => {
-        const e = ends(i), r = e.startContainer.ownerDocument.createRange();
+      const range = (f, t) => {
+        const e = ends(f, t), r = e.startContainer.ownerDocument.createRange();
         r.setStart(e.startContainer, e.startOffset); r.setEnd(e.endContainer, e.endOffset);
         return r;
       };
       const box = i => {
-        const e = ends(i);
-        if (field(e.startContainer)) return e.startContainer.getBoundingClientRect();
-        const r = range(i);
+        const n = nodes[nodeAt(from[i])];
+        if (field(n)) return (long(n) && inField(n, from[i], to[i])[0]) || n.getBoundingClientRect();
+        const r = range(from[i], to[i]);
         return r.getClientRects()[0] || r.getBoundingClientRect();
       };
+
+      // A page is not told where the words in a text box are. A copy of the box tells: the same letters on lines as
+      // wide, out of sight and gone again before anything is drawn.
+      const LETTERS = ['fontFamily', 'fontSize', 'fontWeight', 'fontStyle', 'fontStretch', 'fontKerning', 'fontFeatureSettings', 'fontVariationSettings', 'fontVariantLigatures', 'fontVariantCaps', 'fontVariantNumeric',
+        'fontVariantEastAsian', 'letterSpacing', 'wordSpacing', 'lineHeight', 'textTransform', 'textIndent', 'textAlign', 'textRendering', 'tabSize', 'direction', 'whiteSpace', 'overflowWrap', 'wordBreak', 'lineBreak',
+        'hyphens', 'webkitTextSizeAdjust', 'paddingTop', 'paddingRight', 'paddingBottom', 'paddingLeft'];
+      const bench = document.createElement('div'), copies = new Map();
+      const room = bench.attachShadow({mode: 'open'});
+      let places = new Map();
+      const copyOf = el => {
+        if (copies.has(el)) return copies.get(el);
+        if (!bench.isConnected) {
+          bench.style.cssText = 'all:initial;position:fixed;left:0;top:0;width:1px;height:1px;overflow:hidden;visibility:hidden;pointer-events:none';
+          document.documentElement.append(bench);
+          queueMicrotask(() => { bench.remove(); room.replaceChildren(); copies.clear(); });
+        }
+        const copy = document.createElement('div'), style = getComputedStyle(el);
+        for (const name of LETTERS) copy.style[name] = style[name];
+        copy.style.position = 'absolute'; copy.style.left = '0'; copy.style.top = '0'; copy.style.boxSizing = 'border-box';
+        const sides = parseFloat(style.borderLeftWidth) + parseFloat(style.borderRightWidth), whole = el.getBoundingClientRect().width;
+        // As exact as it can be told: half a point less room can put a word on the next line.
+        copy.style.width = (Math.abs(whole - el.offsetWidth) < 1 ? whole - sides - Math.max(0, Math.round(el.offsetWidth - el.clientWidth - sides)) : el.clientWidth) + 'px';
+        copy.textContent = el.value;
+        room.append(copy);
+        copies.set(el, copy);
+        return copy;
+      };
+      const inField = (el, f, t) => {
+        let spots = places.get(f);
+        if (!spots) {
+          const copy = copyOf(el), zero = copy.getBoundingClientRect(), r = document.createRange(), words = copy.firstChild, start = starts[nodeAt(f)];
+          if (!words) return [];
+          r.setStart(words, Math.min(f - start, words.length)); r.setEnd(words, Math.min(t - start, words.length));
+          spots = [...r.getClientRects()].map(q => [q.left - zero.left, q.top - zero.top, q.width, q.height]);
+          places.set(f, spots);
+        }
+        const area = el.getBoundingClientRect(), x = area.left + el.clientLeft - el.scrollLeft, y = area.top + el.clientTop - el.scrollTop;
+        return spots.map(q => new DOMRect(x + q[0], y + q[1], q[2], q[3]));
+      };
+      // The box shows no words of its own: the page draws them itself, in colour, right over or under it.
+      const seeThrough = el => { const style = getComputedStyle(el); return unseen(style.webkitTextFillColor || style.color) || style.opacity === '0'; };
+      // The same word in the box and drawn by the page is one match. The box knows them all, also the lines a page only
+      // draws when you come near, so its matches stay, and know which drawn words are theirs.
+      const pair = () => {
+        drawnBy = new Map(); veiled = false;
+        const boxes = new Map();
+        for (let i = 0; i < from.length; i++) {
+          const n = nodes[nodeAt(from[i])];
+          if (!long(n)) continue;
+          if (!boxes.has(n)) boxes.set(n, seeThrough(n) ? [] : null);
+          boxes.get(n)?.push(i);
+        }
+        const veils = [...boxes].filter(([, list]) => list).map(([el, list]) => ({list, area: el.getBoundingClientRect()}));
+        if (!veils.length) return;
+        veiled = true;
+        const gone = new Set();
+        for (let i = 0, looked = 0; i < from.length && looked < 4000; i++) {
+          if (field(nodes[nodeAt(from[i])])) continue;
+          looked++;
+          const r = box(i), y = r.top + r.height / 2;
+          for (const {list, area} of veils) {
+            if (r.right < area.left || r.left > area.right || y < area.top || y > area.bottom) continue;
+            let low = 0, high = list.length;
+            while (low < high) { const mid = (low + high) >> 1; if (box(list[mid]).bottom < y) low = mid + 1; else high = mid; }
+            for (; low < list.length; low++) {
+              const q = box(list[low]);
+              if (q.top > y) break;
+              if (!drawnBy.has(from[list[low]]) && Math.min(q.right, r.right) - Math.max(q.left, r.left) > r.width * 0.4) { drawnBy.set(from[list[low]], [from[i], to[i]]); gone.add(i); break; }
+            }
+            if (gone.has(i)) break;
+          }
+        }
+        if (gone.size) { from = from.filter((_, i) => !gone.has(i)); to = to.filter((_, i) => !gone.has(i)); }
+      };
+      // The words to mark for a match: the drawn ones, where the page draws them.
+      const drawn = i => { const own = drawnBy.get(from[i]); return own && stands(own[0], own[1]) ? own : [from[i], to[i]]; };
       // Text in a folded or hidden part is not counted: you could not see it.
       const seen = () => {
         const known = new Map();
@@ -314,6 +395,8 @@ import WebKit
           const i = nodeAt(start), n = nodes[i];
           if (drawn.has(i)) return drawn.get(i);
           let yes = check(owner(n));
+          // A speck that only takes the typing, as code editors have, shows nobody its words.
+          if (yes && long(n)) { const style = getComputedStyle(n); yes = n.clientWidth - parseFloat(style.paddingLeft) - parseFloat(style.paddingRight) > 8; }
           if (yes && !field(n)) {
             // Text the page does not draw at all, such as loose words in a folded <details>.
             const r = n.ownerDocument.createRange();
@@ -348,16 +431,17 @@ import WebKit
         return !!c && 0.299 * c[1] + 0.587 * c[2] + 0.114 * c[3] > 150;
       };
       const layers = list => { const out = ['']; let deep = 0; for (const ch of list) { if (ch === '(') deep++; if (ch === ')') deep--; if (ch === ',' && !deep) out.push(''); else out[out.length - 1] += ch; } return out.map(x => x.trim()); };
-      const backing = (el, spots) => {
+      const backing = (el, spots, veil) => {
         const now = getComputedStyle(el), root = document.documentElement, page = getComputedStyle(root);
         // The background of the body is the background of the whole page, when the page has none.
-        const whole = el === document.body && page.backgroundImage === 'none' && /, 0\)$|transparent/.test(page.backgroundColor);
+        const whole = el === document.body && page.backgroundImage === 'none' && unseen(page.backgroundColor);
         const area = (whole ? root : el).getBoundingClientRect(), pale = light(el);
         const across = area.left + (whole ? root : el).clientLeft - (whole ? 0 : el.scrollLeft), top = area.top + (whole ? root : el).clientTop - (whole ? 0 : el.scrollTop);
         const image = [], position = [], size = [];
         spots.sort((a, b) => b.here - a.here);
         for (const spot of spots) for (const r of spot.rects) {
-          const colour = spot.here ? (pale ? 'rgb(190,84,0)' : 'rgb(245,154,66)') : (pale ? 'rgb(122,100,0)' : 'rgb(255,255,84)');
+          // The page's own words can be over this box or under it: they are read through the colour.
+          const colour = veil ? (spot.here ? 'rgba(245,140,40,0.6)' : 'rgba(255,225,0,0.45)') : spot.here ? (pale ? 'rgb(190,84,0)' : 'rgb(245,154,66)') : (pale ? 'rgb(122,100,0)' : 'rgb(255,255,84)');
           image.push('linear-gradient(' + colour + ',' + colour + ')');
           position.push((r.left - across) + 'px ' + (r.top - top) + 'px'); size.push(r.width + 'px ' + r.height + 'px');
         }
@@ -397,26 +481,28 @@ import WebKit
         tints = [];
         const boxes = new Map(), spots = new Map(), blocks = new Map(), next = new Map();
         for (let i = a, n = Math.min(from.length, a + PAINTED); i < n; i++) {
-          const node = nodes[nodeAt(from[i])], el = owner(node);
-          // A mark needs a text with a style of its own. The words of a plain button and of a field have none:
+          const [f, t] = drawn(i), node = nodes[nodeAt(f)], el = owner(node);
+          // The words in a text box have their own turn.
+          if (long(node)) continue;
+          // A mark needs a text with a style of its own. The words of a plain button and of a one-line field have none:
           // the whole button or field is coloured, by an animation that stands still, so its style stays as it was.
           if (field(node) || el.nodeName === 'BUTTON') { if (i === at || !boxes.has(el)) boxes.set(el, i === at); }
           else {
             const around = boxOf(el);
             if (around && loose(around)) {
               if (!spots.has(around)) spots.set(around, []);
-              spots.get(around).push({here: i === at, rects: [...range(i).getClientRects()]});
+              spots.get(around).push({here: i === at, rects: [...range(f, t).getClientRects()]});
             } else {
-              (i === at ? here : marks).add(new StaticRange(ends(i)));
+              (i === at ? here : marks).add(new StaticRange(ends(f, t)));
               if (!blocks.has(el)) blocks.set(el, blockOf(el));
               const block = blocks.get(el), had = next.get(block) || {marks: '', here: false};
-              next.set(block, {marks: had.marks + from[i] + '-' + to[i] + (i === at ? '!' : ' '), here: had.here || i === at});
+              next.set(block, {marks: had.marks + f + '-' + t + (i === at ? '!' : ' '), here: had.here || i === at});
             }
           }
         }
         redraw(next);
-        const drawn = [...spots].map(([el, list]) => backing(el, list));
-        for (const draw of drawn) tints.push(draw());
+        const ready = [...spots].map(([el, list]) => backing(el, list));
+        for (const put of ready) tints.push(put());
         for (const [el, now] of boxes) {
           const colour = now ? 'rgb(245,154,66)' : 'rgb(255,255,84)';
           tints.push(el.animate({backgroundColor: [colour, colour], color: ['#000', '#000'], outline: ['2px solid ' + colour, '2px solid ' + colour]}, {duration: 1, fill: 'both'}));
@@ -426,6 +512,34 @@ import WebKit
         CSS.highlights.delete('kea-find'); CSS.highlights.delete('kea-find-here');
         CSS.highlights.set('kea-find', marks);
         CSS.highlights.set('kea-find-here', here);
+        paintFields();
+      };
+      // The words in text boxes, as part of the box's own background. Only near what you see: the box can be a whole file tall.
+      let boxed = false;
+      const paintFields = () => {
+        for (const t of fieldTints) t.cancel();
+        fieldTints = [];
+        const spots = new Map(), near = innerHeight * 1.5;
+        boxed = false;
+        for (let k = 0; k < nodes.length; k++) {
+          const el = nodes[k];
+          if (!long(el) || !el.isConnected || el.value !== text.slice(starts[k], starts[k] + el.value.length)) continue;
+          const last = starts[k] + el.value.length;
+          let low = 0, high = from.length;
+          while (low < high) { const mid = (low + high) >> 1; if (from[mid] < starts[k]) low = mid + 1; else high = mid; }
+          if (low >= from.length || from[low] >= last) continue;
+          boxed = true;
+          resized.observe(el);
+          const area = el.getBoundingClientRect(), top = Math.max(-near, area.top - near), bottom = Math.min(innerHeight + near, area.bottom + near);
+          let end = from.length;
+          for (let a = low, b = from.length; a < b; ) { const mid = (a + b) >> 1; if (from[mid] >= last || box(mid).top > bottom) b = end = mid; else a = mid + 1; }
+          for (let a = low, b = end; a < b; ) { const mid = (a + b) >> 1; if (box(mid).bottom < top) a = low = mid + 1; else b = mid; }
+          const list = [];
+          for (let i = low; i < end && list.length < 400; i++) if (drawn(i)[0] === from[i]) list.push({here: i === at, rects: inField(el, from[i], to[i])});
+          if (list.length) spots.set(el, list);
+        }
+        const ready = [...spots].map(([el, list]) => backing(el, list, seeThrough(el)));
+        for (const put of ready) fieldTints.push(put());
       };
       // The first match that is not above what you see. They go down the page, near enough.
       const firstSeen = () => {
@@ -434,20 +548,33 @@ import WebKit
         return low < from.length ? low : 0;
       };
       const onScroll = () => {
-        if (from.length <= PAINTED || scrolling) return;
-        scrolling = setTimeout(() => { scrolling = 0; if (from.length) paint(firstSeen()); }, 120);
+        if ((from.length <= PAINTED && !boxed) || scrolling) return;
+        scrolling = setTimeout(() => { scrolling = 0; if (!from.length) return; if (from.length > PAINTED) paint(firstSeen()); else paintFields(); }, 120);
       };
-      const resized = new ResizeObserver(() => {
+      const widths = new WeakMap();
+      const resized = new ResizeObserver(seen => {
         const size = document.body.offsetWidth + ' ' + document.body.offsetHeight;
-        if (size === bodySize) return;
+        let other = false;
+        for (const {target} of seen) if (long(target)) { other ||= widths.has(target) && widths.get(target) !== target.clientWidth; widths.set(target, target.clientWidth); }
+        if (size === bodySize && !other) return;
         bodySize = size;
+        places = new Map();
         if (from.length) paint(at < 0 ? firstSeen() : at);
       });
-      const onChange = () => {
+      const onChange = seen => {
+        // Kea's own copy of a text box, there and gone again, is no change.
+        if (Array.isArray(seen) && seen.every(m => m.type === 'childList' && [...m.addedNodes, ...m.removedNodes].every(n => n === bench))) return;
         stale = true;
         // Slow pages are looked through again when you ask for the next match, not by themselves.
         if (cost > 120 || timer) return;
-        timer = setTimeout(() => { timer = 0; window.webkit.messageHandlers.kea.postMessage({type: 'find'}); }, Math.max(700, cost * 20));
+        timer = setTimeout(() => { timer = 0; window.webkit.messageHandlers.kea.postMessage({type: 'find'}); }, Math.max(veiled ? 250 : 700, cost * 20));
+      };
+      // Typing moves the words from under their marks.
+      const onTyped = e => {
+        if (!boxed || !long(e.target)) return;
+        for (const t of fieldTints) t.cancel();
+        fieldTints = [];
+        onChange();
       };
 
       // How far down the page: of what scrolls, the page itself or the one big part an app scrolls.
@@ -466,7 +593,7 @@ import WebKit
         setTimeout(() => { eye.disconnect(); done(false); }, 150);
       });
       const reveal = async i => {
-        const el = owner(ends(i).startContainer);
+        const el = owner(ends(from[i], to[i]).startContainer);
         if (window !== window.top && !(await inSight(el))) el.scrollIntoView({block: 'center', inline: 'nearest'});
         for (let p = el; p && p !== document.body && p !== document.documentElement; p = p.parentElement || p.getRootNode().host) {
           const down = p.scrollHeight > p.clientHeight + 1, across = p.scrollWidth > p.clientWidth + 1;
@@ -494,7 +621,7 @@ import WebKit
           if (wanted !== words || stale || !nodes.length) read();
           words = wanted; stale = false;
           clearTimeout(timer); timer = 0;
-          from = []; to = []; at = -1;
+          from = []; to = []; at = -1; drawnBy = new Map(); places = new Map();
           const visible = seen(), find = pattern(wanted);
           let more = false;
           for (let m; (m = find.exec(text)); ) {
@@ -503,11 +630,12 @@ import WebKit
             if (from.length === MOST) { more = true; break; }
             from.push(m.index); to.push(m.index + m[0].length);
           }
+          pair();
           for (const root of roots) wear(root, sheet, true);
           const asked = new Set();
           let locked = false;
           for (let i = 0; i < from.length && asked.size < 400 && !locked; i++) {
-            const node = nodes[nodeAt(from[i])], el = owner(node);
+            const node = nodes[nodeAt(drawn(i)[0])], el = owner(node);
             if (!field(node) && el.nodeName !== 'BUTTON' && !asked.has(el)) { asked.add(el); locked = getComputedStyle(el).webkitUserSelect === 'none'; }
           }
           if (locked) for (const root of roots) wear(root, selectable, true);
@@ -517,6 +645,7 @@ import WebKit
             bodySize = document.body ? document.body.offsetWidth + ' ' + document.body.offsetHeight : '';
             if (document.body) resized.observe(document.body);
             addEventListener('scroll', onScroll, {capture: true, passive: true});
+            addEventListener('input', onTyped, {capture: true, passive: true});
           }
           let first = 0, kept = false;
           if (from.length) {
@@ -536,31 +665,33 @@ import WebKit
           return {count: from.length, first, kept, more, marks: [...marks], cost};
         },
         async go(i, quiet) {
-          if (i >= from.length || !stands(i)) return {stale: true};
+          if (i >= from.length || !stands(from[i], to[i])) return {stale: true};
           at = i;
-          const e = ends(i);
+          const e = ends(from[i], to[i]);
           spot = {node: e.startContainer, offset: e.startOffset};
           paint(i);
           if (!quiet) await reveal(i);
           if (at !== i) return {mark: null};
+          // Far down a tall text box nothing was marked yet.
+          if (boxed) paintFields();
           return {mark: place(box(i)), again: stale && cost > 120};
         },
         leave() { spot = null; if (at < 0) return; const was = at; at = -1; if (from.length) paint(was); },
         clear() {
-          if (at >= 0 && at < from.length && stands(at)) {
-            const e = ends(at);
+          if (at >= 0 && at < from.length && stands(...drawn(at))) {
+            const e = ends(...drawn(at));
             if (!field(e.startContainer) && !field(e.endContainer)) {
               getSelection().setBaseAndExtent(e.startContainer, e.startOffset, e.endContainer, e.endOffset);
               left = [e.startContainer, e.startOffset];
             }
           }
-          for (const t of tints) t.cancel();
-          tints = [];
+          for (const t of [...tints, ...fieldTints]) t.cancel();
+          tints = []; fieldTints = []; boxed = false; drawnBy = new Map(); veiled = false; places = new Map();
           CSS.highlights.delete('kea-find'); CSS.highlights.delete('kea-find-here');
           redraw(new Map());
           for (const root of dressed) { wear(root, sheet, false); wear(root, selectable, false); }
           dressed = new Set(); spot = null;
-          if (watcher) { watcher.disconnect(); watcher = null; resized.disconnect(); removeEventListener('scroll', onScroll, {capture: true}); }
+          if (watcher) { watcher.disconnect(); watcher = null; resized.disconnect(); removeEventListener('scroll', onScroll, {capture: true}); removeEventListener('input', onTyped, {capture: true}); }
           clearTimeout(timer); timer = 0;
           nodes = []; starts = []; looseBoxes = new Map(); text = ''; from = []; to = []; at = -1; roots = []; words = ''; stale = false;
         },
