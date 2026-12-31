@@ -99,7 +99,7 @@ import Testing
     }
 
     @Test func addressesThatShouldStayHomeAreFound() {
-        for text in ["http://localhost:3000/a", "http://127.0.0.1", "http://192.168.1.4/", "http://10.0.0.2", "http://172.20.1.1", "http://printer.local", "http://nas/", "http://[::1]:80/", "http://[fd00::1]/", "http://2130706433/",
+        for text in ["http://192.168.1.1%2f.example.com/", "http://192.168.1.1%3f.example.com/", "http://a%40127.0.0.1/", "http://192.168.1.1%23.example.com/", "http://localhost:3000/a", "http://127.0.0.1", "http://192.168.1.4/", "http://10.0.0.2", "http://172.20.1.1", "http://printer.local", "http://nas/", "http://[::1]:80/", "http://[fd00::1]/", "http://2130706433/",
                      "http://localhost./", "http://router.local./", "http://127.1/", "http://0x7f.0.0.1/", "http://0177.0.0.1/", "http://[0:0:0:0:0:0:0:1]/", "http://[::ffff:192.168.1.4]/",
                      "http://[::127.0.0.1]/", "http://[fe80::1]/", "http://[64:ff9b::7f00:1]/", "http://0/", "http://169.254.169.254/latest"] {
             #expect(NestWeb.risk(text) == .near, "\(text)")

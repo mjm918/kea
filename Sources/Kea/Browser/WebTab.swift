@@ -791,7 +791,8 @@ enum Favicons {
         }
         let scheme = url.scheme ?? "https"
         for path in ["/apple-touch-icon.png", "/favicon.ico"] {
-            guard let iconURL = URL(string: "\(scheme)://\(host)\(path)") else { continue }
+            // The address that is asked must not lead home when the site's own does not.
+            guard let iconURL = URL(string: "\(scheme)://\(host)\(path)"), NestWeb.isNear(url) || !NestWeb.isNear(iconURL) else { continue }
             var request = URLRequest(url: iconURL)
             request.timeoutInterval = 8
             if let (data, response) = try? await (NestWeb.isNear(url) ? session : outside).data(for: request), (response as? HTTPURLResponse)?.statusCode == 200,

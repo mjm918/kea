@@ -251,6 +251,8 @@ public enum NestWeb {
     /// An address that means something only on this Mac or in this home.
     public static func isNear(_ url: URL) -> Bool {
         guard var host = url.host?.lowercased().trimmingCharacters(in: CharacterSet(charactersIn: "[]")), !host.isEmpty else { return true }
+        // "192.168.1.1%2f.example.com" reads as one long name here, and as an address at home once somebody puts it together again.
+        guard !host.contains(where: { "/?#@\\%".contains($0) || $0.isWhitespace }) || host.contains(":") else { return true }
         // A dot at the end changes nothing about where it leads.
         while host.hasSuffix(".") { host.removeLast() }
         if host == "localhost" || [".localhost", ".local", ".test", ".internal", ".lan", ".home", ".home.arpa"].contains(where: host.hasSuffix) { return true }
