@@ -177,7 +177,7 @@ struct BrowserRoot: View {
                             .transition(.move(edge: .bottom).combined(with: .opacity))
                     }
                 }
-                if floating, !(browser.tab?.isStartPage ?? true) { ScrollUnderBand(height: strip + 22) }
+                if floating, !(browser.tab?.isStartPage ?? true) { ScrollUnderBand(height: strip) }
                 // One toolbar, floating or not: with two, one faded out and the other in each time a panel opened.
                 // In front of the page, whatever that page draws: a page that reaches up under the title bar (a fill
                 // does, by itself) must never take the top bar's clicks.
@@ -761,21 +761,14 @@ struct MailStage: NSViewRepresentable {
     func updateNSView(_ view: NSView, context: Context) {}
 }
 
-/// Over the top of a full-window page: the page blurs and fades into the window's colour as it
-/// scrolls under the floating toolbar.
+/// Behind the floating toolbar of a full-window page: the website's own colour, so the bar and the top of the page look
+/// like one. Solid, and it ends where the toolbar ends: a fade that reaches further looks like a shadow on the website.
 struct ScrollUnderBand: View {
     let height: CGFloat
     @Environment(\.chrome) private var chrome
 
     var body: some View {
-        Rectangle()
-            .fill(.ultraThinMaterial)
-            .overlay(LinearGradient(stops: [.init(color: chrome.ground.opacity(0.62), location: 0),
-                                            .init(color: chrome.ground.opacity(0.45), location: 0.45),
-                                            .init(color: chrome.ground.opacity(0), location: 1)],
-                                    startPoint: .top, endPoint: .bottom))
-            .mask(LinearGradient(stops: [.init(color: .black, location: 0), .init(color: .black, location: 0.55),
-                                         .init(color: .clear, location: 1)], startPoint: .top, endPoint: .bottom))
+        chrome.ground
             .frame(height: height)
             .allowsHitTesting(false)
     }
