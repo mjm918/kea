@@ -252,7 +252,7 @@ public enum NestWeb {
     public static func isNear(_ url: URL) -> Bool {
         guard var host = url.host?.lowercased().trimmingCharacters(in: CharacterSet(charactersIn: "[]")), !host.isEmpty else { return true }
         // "192.168.1.1%2f.example.com" reads as one long name here, and as an address at home once somebody puts it together again.
-        guard !host.contains(where: { "/?#@\\%".contains($0) || $0.isWhitespace }) || host.contains(":") else { return true }
+        guard isPlainHost(host) else { return true }
         // A dot at the end changes nothing about where it leads.
         while host.hasSuffix(".") { host.removeLast() }
         if host == "localhost" || [".localhost", ".local", ".test", ".internal", ".lan", ".home", ".home.arpa"].contains(where: host.hasSuffix) { return true }
@@ -272,6 +272,22 @@ public enum NestWeb {
         }
         // A bare name: nothing out there has one.
         return !host.contains(".")
+    }
+
+    /// A site's name with nothing in it that would mean something else in an address.
+    public static func isPlainHost(_ host: String) -> Bool {
+        var six = in6_addr()
+        if host.contains(":") { return inet_pton(AF_INET6, String(host.trimmingCharacters(in: CharacterSet(charactersIn: "[]")).prefix { $0 != "%" }), &six) == 1 && !host.contains("/") }
+        return !host.isEmpty && !host.contains { "/?#@\\%".contains($0) || $0.isWhitespace }
+    }
+
+    /// A file at the top of the site an address is on: only its path is changed, so it is the same site in every case.
+    public static func file(_ path: String, onSiteOf url: URL) -> URL? {
+        guard let host = url.host, isPlainHost(host), ["http", "https"].contains(url.scheme?.lowercased() ?? ""),
+              var parts = URLComponents(url: url, resolvingAgainstBaseURL: true) else { return nil }
+        (parts.user, parts.password, parts.port, parts.query, parts.fragment) = (nil, nil, nil, nil, nil)
+        parts.path = path
+        return parts.url.flatMap { $0.host == host ? $0 : nil }
     }
 
     // MARK: Keeping an address back

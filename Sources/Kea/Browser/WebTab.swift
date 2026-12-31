@@ -783,19 +783,17 @@ enum Favicons {
     /// The best icon for a site: from memory, from disk, else its touch icon (large) or favicon. With `keeps` off it
     /// leaves nothing behind, as in Ghost Mode.
     @MainActor static func icon(for url: URL, keeps: Bool = true) async -> NSImage? {
-        guard let host = url.host?.lowercased() else { return nil }
+        guard let host = url.host?.lowercased(), NestWeb.isPlainHost(host) else { return nil }
         if let image = memory[host] { return image }
         if let data = try? Data(contentsOf: file(host)), let image = NSImage(data: data), image.isValid {
             memory[host] = image
             return image
         }
-        let scheme = url.scheme ?? "https"
         for path in ["/apple-touch-icon.png", "/favicon.ico"] {
-            // The address that is asked must not lead home when the site's own does not.
-            guard let iconURL = URL(string: "\(scheme)://\(host)\(path)"), NestWeb.isNear(url) || !NestWeb.isNear(iconURL) else { continue }
+            guard let iconURL = NestWeb.file(path, onSiteOf: url) else { continue }
             var request = URLRequest(url: iconURL)
             request.timeoutInterval = 8
-            if let (data, response) = try? await (NestWeb.isNear(url) ? session : outside).data(for: request), (response as? HTTPURLResponse)?.statusCode == 200,
+            if let (data, response) = try? await (NestWeb.isNear(iconURL) ? session : outside).data(for: request), (response as? HTTPURLResponse)?.statusCode == 200,
                let image = NSImage(data: data), image.isValid {
                 guard keeps else { return image }
                 store(data, for: host)

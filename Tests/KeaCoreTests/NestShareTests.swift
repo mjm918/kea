@@ -98,6 +98,17 @@ import Testing
         #expect(!NestWeb.refuses(options: nil, policy: nil))
     }
 
+    @Test func aSitesOwnFileStaysOnThatSite() {
+        func file(_ text: String) -> String? { NestWeb.file("/favicon.ico", onSiteOf: URL(string: text)!)?.absoluteString }
+        #expect(file("https://u:p@a.example:8080/x/y?q=1#z") == "https://a.example/favicon.ico")
+        #expect(file("http://localhost:3000/a") == "http://localhost/favicon.ico" && file("http://[::1]:80/a") == "http://[::1]/favicon.ico")
+        #expect(file("https://xn--bcher-kva.example/") == "https://xn--bcher-kva.example/favicon.ico")
+        for bad in ["http://192.168.1.1%2f.example.com/", "http://192.168.1.1%3f.example.com/", "http://192.168.1.1%23.example.com/", "http://a%40127.0.0.1/", "http://..%2f..%2fx/", "http://a%5cb.example/",
+                    "http://a%20b.example/", "file:///etc/hosts", "mailto:ana@a.example"] {
+            if let url = URL(string: bad) { #expect(NestWeb.file("/favicon.ico", onSiteOf: url) == nil, "\(bad)") }
+        }
+    }
+
     @Test func addressesThatShouldStayHomeAreFound() {
         for text in ["http://192.168.1.1%2f.example.com/", "http://192.168.1.1%3f.example.com/", "http://a%40127.0.0.1/", "http://192.168.1.1%23.example.com/", "http://localhost:3000/a", "http://127.0.0.1", "http://192.168.1.4/", "http://10.0.0.2", "http://172.20.1.1", "http://printer.local", "http://nas/", "http://[::1]:80/", "http://[fd00::1]/", "http://2130706433/",
                      "http://localhost./", "http://router.local./", "http://127.1/", "http://0x7f.0.0.1/", "http://0177.0.0.1/", "http://[0:0:0:0:0:0:0:1]/", "http://[::ffff:192.168.1.4]/",
