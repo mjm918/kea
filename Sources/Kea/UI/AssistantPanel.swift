@@ -47,6 +47,7 @@ struct AssistantPanel: View {
                                     .id(entry.id)
                             }
                             RunLine(run: run)
+                            NestJobLine(busy: run.state.isActive)
                             if case .failed(let message) = run.state {
                                 Label(message, systemImage: "exclamationmark.triangle")
                                     .font(theme.font(-1)).foregroundStyle(theme.ink2)

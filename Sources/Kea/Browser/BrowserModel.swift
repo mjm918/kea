@@ -55,6 +55,8 @@ final class BrowserModel {
     var historyOpen = false
     /// Circle to Ask is waiting for a loop to be drawn on the page.
     var circling = false
+    /// A part of a page is being marked for a Nest.
+    var nestMarking: NestPart.Job?
     /// Colours pulled from a page or picture, shown in a sheet.
     var palette: Palette?
     /// Inspect is on: what is under the pointer, and what was clicked to pin it.
@@ -68,6 +70,9 @@ final class BrowserModel {
     /// A board being renamed, or about to be deleted.
     var boardRenaming: ClipsModel.Board?
     var boardDeleting: ClipsModel.Board?
+    /// A Nest being renamed, or about to be deleted, by id.
+    var nestRenaming: String?
+    var nestDeleting: String?
     /// A folder of bookmarks or a bookmark being renamed.
     var markEditing: MarkEdit?
     /// The bookmark card under the address bar shows.
@@ -257,6 +262,7 @@ final class BrowserModel {
         MailTies.shared.links[tab.id] = nil
         TabPeek.shared.closed(tab)
         tab.endPage()
+        if tab.nest != nil { app.nests.settle() }
         // The tab next to it in the list takes over. A pinned site's tab never does: with no tab left in the list,
         // the window shows the start page.
         let next = owner.tabs[index...].first { $0.pinID == nil } ?? owner.tabs[..<index].last { $0.pinID == nil }
@@ -339,7 +345,8 @@ final class BrowserModel {
     func open(_ text: String, inNewTab: Bool = false) {
         guard let url = Navigation.url(from: text, search: app.settings.searchTemplate) else { return }
         let fallback = Navigation.plainFallback(typed: text, opened: url)
-        if inNewTab || tab == nil { newTab(url: url).plainFallback = fallback } else { tab?.load(url, plainFallback: fallback) }
+        // A Nest stays in its tab: what you look up beside it opens in one of its own.
+        if inNewTab || tab == nil || tab?.nest != nil { newTab(url: url).plainFallback = fallback } else { tab?.load(url, plainFallback: fallback) }
     }
 
     /// ⌘K also finds tabs on desks of other profiles, to go to them. The address field keeps to this one.

@@ -26,6 +26,7 @@ enum Builtins {
         PluginManifest(id: "kea.ad-blocker", name: "Ad Blocker", summary: "Blocks ads and trackers on every site.", native: "ad-blocker"),
         PluginManifest(id: "kea.screenshot", name: "Screenshot", summary: "Take a picture of the page or the whole site, mark it up, and ask the Assistant about it.", native: "screenshot"),
         PluginManifest(id: "kea.clips", name: "Board", summary: "Keep text and pictures from pages, with your own notes, for each desk. ⌃⌘C clips what you selected; ⌃⌘B opens the Board. A picture can float above every app.", native: "clips"),
+        PluginManifest(id: "kea.nest", name: "Nest", summary: "⌥⌘N: a page to write on, with room around it for websites, pictures, sheets and drawings.", native: "nest"),
         PluginManifest(id: "kea.mail", name: "Mail", summary: "⌃⌘M: every mail account in one place, beside your desks. Mail stays on this Mac; trackers are blocked; sign-in codes are ready in the tab that asked.", native: "mail"),
         PluginManifest(id: "kea.history", name: "History", summary: "⌘Y: every page you visited, kept on this Mac. Find one by the words that were on it.", native: "history"),
         PluginManifest(id: "kea.dev-view", name: "Dev View", summary: "⌥⌘I: Safari's Web Inspector under the page, and a Develop menu. Copy the page's errors in plain words for a coding agent; agents can read the console and requests too.", native: "dev-view"),
@@ -68,6 +69,7 @@ enum Builtins {
         host.registerNative("open-as-app") { OpenAsAppPlugin() }
         host.registerNative("video-notes") { VideoNotesPlugin() }
         host.registerNative("clips") { ClipsPlugin() }
+        host.registerNative("nest") { NestPlugin() }
         host.registerNative("mail") { MailPlugin() }
         host.registerNative("screenshot") { ScreenshotPlugin() }
         host.registerNative("browser-tools") { BrowserToolsPlugin() }

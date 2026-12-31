@@ -54,7 +54,7 @@ extension WebTab {
     }
 
     /// Also true when WebKit does not tell.
-    private static func sharesProcess(_ view: WKWebView) -> Bool {
+    static func sharesProcess(_ view: WKWebView) -> Bool {
         func process(_ view: WKWebView) -> Int? {
             view.responds(to: NSSelectorFromString("_webProcessIdentifier")) ? view.value(forKey: "_webProcessIdentifier") as? Int : nil
         }

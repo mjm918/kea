@@ -150,6 +150,9 @@ private struct SplitPane: View {
             }
             if let page = tab.pluginPage {
                 PluginPageView(id: page, tab: tab).id(page)
+            } else if let nest = tab.nest {
+                NestStage(id: nest, tab: tab, framed: false).id(nest)
+                    .simultaneousGesture(TapGesture().onEnded { if !focused { browser.select(tab) } })
             } else if tab.isStartPage {
                 if let (item, spec) = app.host.registry.panels(.startPage).last {
                     PanelContent(pluginID: item.pluginID, content: spec.content)
@@ -347,7 +350,10 @@ struct TabDropDelegate: DropDelegate {
     /// A file from Finder, not a tab: it opens in a tab of its own.
     private func files(_ info: DropInfo) -> Bool { info.hasItemsConforming(to: [.fileURL]) }
 
-    func dropEntered(info: DropInfo) { zone = files(info) ? nil : TabDropZone.at(info.location.y, height: height()) }
+    func dropEntered(info: DropInfo) {
+        zone = files(info) ? nil : TabDropZone.at(info.location.y, height: height())
+        NestSpring.hold(first.nest)
+    }
 
     func dropUpdated(info: DropInfo) -> DropProposal? {
         if files(info) { return DropProposal(operation: .copy) }
@@ -356,11 +362,12 @@ struct TabDropDelegate: DropDelegate {
         return DropProposal(operation: .move)
     }
 
-    func dropExited(info: DropInfo) { zone = nil }
+    func dropExited(info: DropInfo) { zone = nil; NestSpring.leave(first.nest) }
 
     func performDrop(info: DropInfo) -> Bool {
         let landed = TabDropZone.at(info.location.y, height: height())
         zone = nil
+        NestSpring.leave()
         if files(info) { return FileDrop.take(info.itemProviders(for: [.fileURL]), in: browser) }
         guard let provider = info.itemProviders(for: [.utf8PlainText]).first else { return false }
         let browser = browser

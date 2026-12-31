@@ -11,6 +11,16 @@ The server Kea's Macs sync through. It is small, written in Swift, and it cannot
 There are no accounts, names, mail addresses or passwords. A group is known by its public key, and every request is
 signed with it, so only the Macs of a group can read, change or erase its records.
 
+## Shared Nests
+
+A Nest shared from Kea by link is kept here too, locked with a key that is only in the link: the part after the `#`,
+which browsers never send. `/n/…` is the page that opens the lock and shows the Nest, in any browser. It loads nothing
+from anywhere else, except the live pages somebody put into that Nest.
+
+- Anyone with the link can read the Nest. Only its owner, and the people the owner said yes to in Kea, can write to it.
+- While a Nest is open, who is there and where they point is passed on, locked, and never kept.
+- When the owner stops sharing, the server erases it. Only its number stays, so the link cannot be used again.
+
 ## Run your own
 
 With Docker, on any machine:
@@ -43,6 +53,9 @@ Keep it at one machine: all data is in one SQLite file on its disk.
 | `KEA_SYNC_TOTAL_MB` | 800 | Room for all groups together |
 | `KEA_SYNC_NEW_PER_DAY` | 10 | New groups from one address in a day |
 | `KEA_SYNC_GROW_MB_PER_DAY` | 150 | How much the groups of one address may grow in a day |
+| `KEA_NEST_LIMIT_MB` | 25 | Room for one shared Nest, pictures and all |
+| `KEA_NEST_TOTAL_MB` | 120 | Room for all shared Nests together. With the total of the groups it has to fit on the disk |
+| `KEA_NEST_GROW_MB_PER_DAY` | 40 | How much shared Nests from one address may grow in a day |
 | `KEA_SYNC_PLACE` | the machine's id on Fly.io, else none | Any word. Change it when you put back an older copy of the data: the Macs then send what the copy does not have. |
 | `KEA_SYNC_ADDRESS_HEADER` | none | The header your proxy puts the caller's address in. Set it only behind a proxy that always writes it. |
 

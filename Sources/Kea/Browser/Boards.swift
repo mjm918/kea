@@ -453,6 +453,7 @@ private struct CoverTile: View {
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .clipShape(shape)
         .overlay(shape.strokeBorder(theme.ink.opacity(0.08), lineWidth: 0.5))
+        .onDrag { NestDrop.clipProvider(clip) }
     }
 }
 

@@ -616,6 +616,16 @@ struct ShotEditor: View {
             Button(action: save) { Label("Save…", systemImage: "square.and.arrow.down.fill") }
                 .buttonStyle(BarButtonStyle()).help("Save as a PNG file (⌘S)")
                 .keyboardShortcut("s", modifiers: .command)
+            if AppModel.shared.nests.on {
+                NestPickMenu(desk: browser.deskID) { session in
+                    let title = shot.url?.host() ?? shot.title, url = shot.url?.absoluteString ?? ""
+                    guard let data = shot.png() else { return }
+                    close()
+                    NestDrop.put(data, title: title.isEmpty ? "Screenshot" : "\(title), picture", url: url, session: session)
+                }
+                .menuStyle(.button).buttonStyle(BarButtonStyle()).menuIndicator(.hidden).fixedSize()
+                .help("Put the picture in a Nest")
+            }
             Button { close() } label: { Image(systemName: "xmark") }
                 .buttonStyle(IconButtonStyle(tint: theme.ink.opacity(0.8))).help("Close (Esc)")
         }

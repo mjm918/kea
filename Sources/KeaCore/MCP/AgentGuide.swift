@@ -20,6 +20,7 @@ public enum AgentGuide {
     3. click, type and select_option take that ref.
     4. Refs die when the page changes. The answer says so: use read_page again.
     Use screenshot only for how things look. For a page that misbehaves use console_read and network_read. local_servers finds the dev server of a project.
+    A Nest is a page of the user's own with room around it for notes, pictures, live pages, sheets and drawings. nest_read, nest_change and nest_picture work there: use them for notes, plans and diagrams the user wants to keep.
     """
 
     static let rules = """
@@ -41,7 +42,7 @@ public enum AgentGuide {
         return """
         ---
         name: \(skillName)
-        description: Control Kea, the user's own web browser on this Mac, with their logins. Use it to open, read, test or click through any website or local dev server, fill in forms, take screenshots, check console errors and network requests, or work with a page the user has open in Kea.
+        description: Control Kea, the user's own web browser on this Mac, with their logins. Use it to open, read, test or click through any website or local dev server, fill in forms, take screenshots, check console errors and network requests, work with a page the user has open in Kea, or write, draw and lay out notes, plans and diagrams in a Nest.
         ---
         \(mark)
 
@@ -58,6 +59,7 @@ public enum AgentGuide {
         - Pages: `find`, `scroll`, `press_key`, `navigate`, `wait`, `tab_close`
         - Building a site: `console_read`, `network_read`, `inspect_element`, `local_servers`
         - The user's things, when they ask for them: `history_search`, `mail_search`, `mail_read`, `mail_draft` (only the user sends), `shared_screenshot`, `video_transcript`
+        - Nests: `nest_list`, `nest_read`, `nest_change` (many changes in one call), `nest_picture` (look at how it came out), `nest_share` (opens the Share window, only the user can share), `nest_delete` (the user is asked)
         - Changing Kea itself: read `kea_plugin_guide` first, then `plugin_install` or `look_install`
 
         ## When the tools are missing

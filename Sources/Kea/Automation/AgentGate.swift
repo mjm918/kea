@@ -89,6 +89,7 @@ final class AgentGate {
 
     func working(in tab: WebTab, for caller: ToolCaller) {
         places[caller] = Place(tabID: tab.id, deskID: tab.desk.id, at: Date())
+        tab.quietSince = .now
         if self.caller == caller { workingTabID = tab.id }
     }
 

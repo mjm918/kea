@@ -263,6 +263,9 @@ extension AppModel {
         case .history(let text):
             browser.historyQuery = text
             browser.historyOpen = true
+        case .nest(let url):
+            // From the page behind the link, in another browser. Only links to Nests are taken this way.
+            if let link = nests.sharing.link(in: url) { nests.sharing.open(link) } else { toast("Kea can’t open that link.") }
         case .plugin(let page):
             guard host.registry.panels(.page).contains(where: { $0.0.id == page }) else { toast("That plugin page is not here."); return }
             openPluginPage(page)

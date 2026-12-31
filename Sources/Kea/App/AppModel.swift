@@ -66,6 +66,8 @@ struct AppSettings: Codable, Equatable {
     var searchSuggestions = true
     /// Two or more tabs from the same site sit together in the sidebar.
     var groupTabs = true
+    /// Tabs nobody looked at for an hour give their memory back.
+    var restTabs = true
     /// Cookies: "all", "crossSite" (cross-site cookies blocked) or "none".
     var cookies = "crossSite"
     /// Sites that may never keep cookies.
@@ -162,6 +164,7 @@ struct AppSettings: Codable, Equatable {
         assistantWith = try c.decodeIfPresent(String.self, forKey: .assistantWith) ?? ""
         searchSuggestions = try c.decodeIfPresent(Bool.self, forKey: .searchSuggestions) ?? true
         groupTabs = try c.decodeIfPresent(Bool.self, forKey: .groupTabs) ?? true
+        restTabs = try c.decodeIfPresent(Bool.self, forKey: .restTabs) ?? true
         cookies = try c.decodeIfPresent(String.self, forKey: .cookies) ?? d.cookies
         cookieBlockedSites = try c.decodeIfPresent([String].self, forKey: .cookieBlockedSites) ?? []
         handoff = try c.decodeIfPresent(Bool.self, forKey: .handoff) ?? true
@@ -348,6 +351,8 @@ final class AppModel: BrowserServices {
     let agents = AgentGate()
     /// What the Clips plugin keeps.
     let clips = ClipsModel()
+    /// Pages to write on, with room around them.
+    let nests = NestsModel()
     /// Saved jobs for the Assistant.
     let routines = RoutinesModel()
     /// The last screenshot the user shared with outside agents.
@@ -675,6 +680,8 @@ final class AppModel: BrowserServices {
         for tab in desk.tabs { WebInspector.close(tab); TabPeek.shared.closed(tab); tab.endPage() }
         desk.tabs.removeAll()
         desks.remove(at: index)
+        // What was written there is not thrown away with it.
+        nests.rehome(from: desk.id, to: desks[max(0, index - 1)].id)
         for window in browsers where window.deskID == desk.id { window.switchDesk(desks[max(0, index - 1)]) }
         if desk.usesDefaultStore {
             // Personal (or the first desk) kept the main logins: they go too, unless another desk shares them.

@@ -45,6 +45,8 @@ final class SyncThings: SyncSource {
         SyncKind("routine", rule: .fields([:]), known: ["id", "name", "prompt", "startURL", "created"], guarded: true),
         SyncKind("board", rule: .fields([:]), guarded: true),
         SyncKind("clip", rule: .fields([:]), guarded: true),
+        SyncKind("nest", rule: NestMerge.rule, guarded: true),
+        SyncKind("nestshare", guarded: true),
         SyncKind("tabs"),
         SyncKind("history", rule: .map(.newest), guarded: true, expires: { hour in
             (Int(hour) ?? .max) < Int(Date().timeIntervalSince1970 / 3600) - SyncThings.historyDays * 24
@@ -52,6 +54,7 @@ final class SyncThings: SyncSource {
         SyncKind("mailsort", rule: .map(.newest)),
         SyncKind("mailread", rule: .map(.newest)),
         SyncKind("picture", guarded: true, big: true),
+        SyncKind("nestpicture", guarded: true, big: true),
         SyncKind("mailsent", guarded: true, big: true),
     ]
 
@@ -172,6 +175,22 @@ final class SyncThings: SyncSource {
                 guard let name = clip.image, let size = (try? files.attributesOfItem(atPath: folder.appendingPathComponent(name).path))?[.size] as? Int else { return nil }
                 return (name, .number(Double(size)))
             }, uniquingKeysWith: { a, _ in a })
+        case "nest":
+            guard app.nests.files != nil, app.nests.readyForSync() else { return nil }
+            var all: [String: JSONValue] = [:]
+            for var nest in app.nests.nests {
+                nest.desk = outDesk(nest.desk)
+                // One that cannot be written down must not look deleted: then nothing is said about any of them.
+                guard let value = SyncJSON.value(nest) else { return nil }
+                all[nest.id] = value
+            }
+            return all
+        case "nestshare":
+            guard app.nests.files != nil else { return nil }
+            return app.nests.sharing.snapshot()
+        case "nestpicture":
+            guard app.nests.files != nil, app.nests.unread.isEmpty else { return nil }
+            return app.nests.pictureSizes().mapValues { .number(Double($0)) }
         case "tabs":
             guard on.tabs else { return [:] }
             return [on.device: .object(["desks": .array(openTabs())])]
@@ -187,6 +206,9 @@ final class SyncThings: SyncSource {
         switch kind {
         case "picture":
             guard Self.isPlain(id), let folder = app.clips.pictures, let data = try? Data(contentsOf: folder.appendingPathComponent(id)) else { return nil }
+            return .string(data.base64EncodedString())
+        case "nestpicture":
+            guard Self.isPlain(id), let file = app.nests.files?.picture(id), let data = try? Data(contentsOf: file) else { return nil }
             return .string(data.base64EncodedString())
         case "mailsent":
             guard let (account, messageID) = Self.sentName(id), let row = mail.store.syncFind(account: localAccount(account), messageID: messageID).first,
@@ -285,6 +307,16 @@ final class SyncThings: SyncSource {
             applyClips(changes)
             guard app.clips.wroteClips else { return SyncApplied([]) }
         case "picture": applyPictures(changes)
+        case "nest":
+            applyNests(changes)
+            guard app.nests.wrote else { return SyncApplied([]) }
+        case "nestshare": for change in changes where Self.isPlain(change.id) { app.nests.sharing.arrived(change.id, change.value) }
+        case "nestpicture":
+            for change in changes where Self.isPlain(change.id) {
+                // A picture nobody uses any more goes by itself, on each Mac: one just taken off can come back with Undo.
+                guard let text = change.value?.stringValue, let data = Data(base64Encoded: text) else { continue }
+                app.nests.takePicture(data, named: change.id)
+            }
         case "history":
             guard let history = app.history else { return SyncApplied([]) }
             var profiles: [String: String] = [:]
@@ -323,7 +355,10 @@ final class SyncThings: SyncSource {
                 blank = nil
                 let both = SyncMerge.merge(Self.deskRule, base: nil, mine: self.value(of: desk), theirs: value, mineNewer: false) ?? value
                 // A desk that was lost here had another id. What belonged to it belongs to this one now.
-                if id != desk.id { app.clips.rehome(from: id, to: desk.id) }
+                if id != desk.id {
+                    app.clips.rehome(from: id, to: desk.id)
+                    app.nests.rehome(from: id, to: desk.id)
+                }
                 sync.config.desks = sync.config.desks.filter { $0.value != change.id }
                 sync.config.desks[desk.id] = change.id
                 put(both, in: desk)
@@ -341,7 +376,7 @@ final class SyncThings: SyncSource {
         return SyncApplied(Set(changes.map(\.id)), joined: joined)
     }
 
-    private func isBlank(_ desk: Desk) -> Bool { desk.pinned.isEmpty && desk.saved.allSatisfy(\.links.isEmpty) && !app.clips.clips.contains { $0.desk == desk.id } }
+    private func isBlank(_ desk: Desk) -> Bool { desk.pinned.isEmpty && desk.saved.allSatisfy(\.links.isEmpty) && !app.clips.clips.contains { $0.desk == desk.id } && !app.nests.nests.contains { $0.desk == desk.id } }
 
     private func links(_ value: JSONValue?) -> [SavedLink] {
         (value?.arrayValue ?? []).compactMap { one in
@@ -538,6 +573,15 @@ final class SyncThings: SyncSource {
             for clip in app.clips.clips where clip.image == change.id { app.clips.thumbnails[clip.id] = nil }
         }
         app.clips.take(clips: app.clips.clips)
+    }
+
+    private func applyNests(_ changes: [SyncChange]) {
+        for change in changes where Self.isPlain(change.id) {
+            guard let value = change.value else { app.nests.delete(change.id); continue }
+            guard var nest = SyncJSON.decode(Nest.self, value), nest.id == change.id else { continue }
+            nest.desk = inDesk(nest.desk)
+            app.nests.arrived(nest)
+        }
     }
 
     // MARK: Mail

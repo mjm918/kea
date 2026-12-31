@@ -381,6 +381,11 @@ private struct BoardCard: View {
         .overlay(alignment: .topTrailing) { if hovering { actions.padding(6).transition(.opacity) } }
         .onHover { hovering = $0 }
         .animation(.easeOut(duration: 0.12), value: hovering)
+        .onDrag {
+            // The Board makes way for the Nest under it.
+            if browser.tab?.nest != nil { Task { try? await Task.sleep(for: .milliseconds(350)); browser.boardOpen = false } }
+            return NestDrop.clipProvider(clip)
+        }
         .contextMenu { menu }
     }
 
@@ -439,6 +444,12 @@ private struct BoardCard: View {
                         app.toast("Moved to “\(board.name)”")
                     }
                 }
+            }
+        }
+        if app.nests.on {
+            NestPickMenu(desk: clip.desk) { session in
+                browser.boardOpen = false
+                NestDrop.put(clip, session: session)
             }
         }
         Divider()

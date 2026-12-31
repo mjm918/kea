@@ -455,7 +455,7 @@ extension AppModel {
             browser.select(open)
             return
         }
-        if let tab = browser.tab, !browser.inMail, tab.isStartPage, tab.pluginPage == nil, !tab.isLoading, tab.pendingURL == nil,
+        if let tab = browser.tab, !browser.inMail, tab.isStartPage, tab.pluginPage == nil, tab.nest == nil, !tab.isLoading, tab.pendingURL == nil,
            tab.pinID == nil, browser.currentSplit == nil {
             tab.showPluginPage(id)
             browser.select(tab)

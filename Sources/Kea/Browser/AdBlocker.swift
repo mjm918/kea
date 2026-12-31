@@ -287,6 +287,9 @@ final class PageScriptInstaller {
         }
         controller.addUserScript(WKUserScript(source: FullScreenRepair.watchScript, injectionTime: .atDocumentStart,
                                               forMainFrameOnly: false, in: PageWorld.kea))
+        // Knows whether you typed something, so a tab with your words in it is not put to rest.
+        controller.addUserScript(WKUserScript(source: PageScripts.typedWatch, injectionTime: .atDocumentStart,
+                                              forMainFrameOnly: false, in: PageWorld.kea))
         controller.addUserScript(WKUserScript(source: PageScripts.blockCounter, injectionTime: .atDocumentStart,
                                               forMainFrameOnly: true, in: PageWorld.kea))
         controller.addUserScript(WKUserScript(source: PageScripts.contextTarget, injectionTime: .atDocumentStart,

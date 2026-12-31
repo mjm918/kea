@@ -109,7 +109,9 @@ struct ToolbarStrip: View {
     typealias Item = (Contribution, ToolbarItemSpec)
 
     var body: some View {
-        let items = app.host.registry.toolbarItems()
+        // A Nest has its name at the start of the bar, and no buttons that are for web pages.
+        let nest = browser.tab?.nest
+        let items = app.host.registry.toolbarItems().filter { nest == nil || !["shield", "vault", "screenshot"].contains($0.1.native ?? "") }
         // With the Desk sidebar open on the left, its button moves up beside the window buttons.
         let toggleInPanel = browser.leftPanel == Builtins.sidebarPanel
         // A plugin item with nothing to show yet (no icon, no words) takes no room.
@@ -121,16 +123,19 @@ struct ToolbarStrip: View {
             HStack(spacing: 8) {
                 HStack(spacing: 8) {
                     ForEach(Self.groups(leading, joining: false), id: \.first!.0.id) { group in IslandGroup(items: group) }
+                    if let nest { NestTitle(id: nest) }
                 }
                 .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { leadingWidth = $0 }
                 Spacer(minLength: 8)
                 HStack(spacing: 8) {
+                    if let nest { NestShareTools(id: nest) }
                     ForEach(Self.groups(trailing, joining: true), id: \.first!.0.id) { group in IslandGroup(items: group) }
                 }
                 .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { trailingWidth = $0 }
             }
             // The address stays in the middle, clear of the items at both ends.
             HStack(spacing: 8) {
+                if let nest { NestTools(id: nest) }
                 ForEach(center, id: \.0.id) { ToolbarItemView(item: $0.0, spec: $0.1) }
             }
             .padding(.horizontal, max(leadingWidth, trailingWidth) + 16)
@@ -487,6 +492,8 @@ struct Favicon: View {
         Group {
             if let icon = tab.favicon {
                 Image(nsImage: icon).resizable().interpolation(.high)
+            } else if tab.nest != nil {
+                NestIcon().opacity(0.8)
             } else if let page = tab.pluginPage {
                 let symbol = AppModel.shared.host.registry.panels(.page).first { $0.0.id == page }?.1.symbol
                     ?? AppModel.shared.host.record(String(page.split(separator: "/").first ?? ""))?.manifest.symbol

@@ -16,6 +16,11 @@ public struct Config: Sendable {
     public var newPerDay = 10
     /// Bytes the groups of one address may grow by in a day.
     public var growPerDay = 150_000_000
+    /// Bytes one shared Nest may be, and all of them together. With `total` it has to fit on the disk.
+    public var nestLimit = 25_000_000
+    public var nestTotal = 120_000_000
+    /// Bytes shared Nests may grow by from one address in a day.
+    public var nestGrowPerDay = 40_000_000
     /// A word for the machine the data is on (see Store).
     public var place: String?
     /// The header a proxy in front puts the caller's address in. Only name one that the proxy always overwrites.
@@ -31,6 +36,9 @@ public struct Config: Sendable {
         if let v = environment["KEA_SYNC_TOTAL_MB"].flatMap(Int.init) { total = v * 1_000_000 }
         if let v = environment["KEA_SYNC_NEW_PER_DAY"].flatMap(Int.init) { newPerDay = v }
         if let v = environment["KEA_SYNC_GROW_MB_PER_DAY"].flatMap(Int.init) { growPerDay = v * 1_000_000 }
+        if let v = environment["KEA_NEST_LIMIT_MB"].flatMap(Int.init) { nestLimit = v * 1_000_000 }
+        if let v = environment["KEA_NEST_TOTAL_MB"].flatMap(Int.init) { nestTotal = v * 1_000_000 }
+        if let v = environment["KEA_NEST_GROW_MB_PER_DAY"].flatMap(Int.init) { nestGrowPerDay = v * 1_000_000 }
         place = environment["KEA_SYNC_PLACE"] ?? environment["FLY_MACHINE_ID"]
         if let v = environment["KEA_SYNC_ADDRESS_HEADER"], !v.isEmpty { addressHeader = v }
     }
@@ -49,7 +57,7 @@ struct Context: RequestContext, RemoteAddressRequestContext {
 public struct Server: Sendable {
     let config: Config
     let store: Store
-    let limits = Limits(), bell = Bell(), rooms = Rooms(), gate = Gate(3), senders = Senders()
+    let limits = Limits(), bell = Bell(), rooms = Rooms(), gate = Gate(3), senders = Senders(), crowd = Crowd()
 
     static let maxBody = 5_500_000, maxRecord = 3_200_000, maxRows = 500
     /// Bytes one address may be sent, filling again in ten minutes.
@@ -66,6 +74,7 @@ public struct Server: Sendable {
         let sweeping = Task {
             while !Task.isCancelled {
                 _ = try? await store.sweep(now: Int(Date().timeIntervalSince1970))
+                _ = try? await store.sweepShared(now: Int(Date().timeIntervalSince1970))
                 try await Task.sleep(for: .seconds(86_400))
             }
         }
@@ -113,7 +122,7 @@ public struct Server: Sendable {
 
     // MARK: Who is asking
 
-    private func caller(_ request: Request, _ context: Context) -> String {
+    func caller(_ request: Request, _ context: Context) -> String {
         if let name = config.addressHeader.flatMap({ HTTPField.Name($0) }), let value = request.headers[name] { return Limits.who(value.trimmingCharacters(in: .whitespaces)) }
         return Limits.who(context.remoteAddress?.ipAddress ?? "?")
     }
@@ -150,7 +159,7 @@ public struct Server: Sendable {
         guard try await store.space(id) != nil else { throw Refusal.missing }
     }
 
-    private static func body(_ request: Request, upTo size: Int) async throws -> Data {
+    static func body(_ request: Request, upTo size: Int) async throws -> Data {
         try await withThrowingTaskGroup(of: Data.self) { group in
             group.addTask { Data(buffer: try await request.body.collect(upTo: size)) }
             group.addTask { try await Task.sleep(for: .seconds(60)); throw Refusal(status: 408, message: "That took too long.") }
@@ -167,6 +176,8 @@ public struct Server: Sendable {
 
         router.get("/healthz") { _, _ in "ok" }
         router.get("/") { _, _ in "Kea sync. Everything kept here is locked; this server cannot read it.\nhttps://github.com/mjm918/kea\n" }
+
+        nestRoutes(router)
 
         router.post("/v1/space") { request, context in
             await Self.answered {

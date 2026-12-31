@@ -18,7 +18,7 @@ enum BrowserTools {
 
     /// The desk an agent works in: the one its tab is on, or the one on screen when it begins. For an outside agent it
     /// can be a desk picked for it in Settings › Agents. It sees and touches only the tabs of that desk.
-    private static func workDesk(_ caller: ToolCaller) -> Desk {
+    static func workDesk(_ caller: ToolCaller) -> Desk {
         if case .agent(let name, _) = caller {
             app.noteAgent(name)
             if let given = app.fixedDesk(forAgent: name) { return given }
@@ -58,6 +58,7 @@ enum BrowserTools {
     private static func use(_ tab: WebTab, _ caller: ToolCaller) -> WebTab {
         app.agents.working(in: tab, for: caller)
         browser.stage(tab)
+        if tab.resting { tab.wake() }
         return tab
     }
 
@@ -69,6 +70,7 @@ enum BrowserTools {
     /// The page it works in, only to look at: nothing is moved, and another agent's page stays where it is.
     static func openPage(_ caller: ToolCaller) -> WebTab? {
         guard let tab = workTab(caller), tab.url != nil, tab.loadError == nil else { return nil }
+        if tab.resting { tab.wake() }
         return tab
     }
 
@@ -77,6 +79,7 @@ enum BrowserTools {
         if case .closed = app.agents.held(for: caller) {
             return .error("The tab you worked in was closed, so nothing was done. Open a new one with tab_open, or pick one with tabs_list and tab_select. Do not work in a tab the user has open unless they asked for it.")
         }
+        if workDesk(caller).id == browser.deskID, browser.tab?.nest != nil { return .error("The open tab is a Nest, not a web page. Use nest_read, nest_change and nest_picture for it.") }
         return .error("No page is open. Use navigate with a url first.")
     }
 
@@ -592,7 +595,7 @@ enum BrowserTools {
             // Which one the user looks at is said too, when that is another one than its own.
             let seen = desk.id == browser.deskID && !browser.inMail ? browser.tab?.id : nil
             let lines = desk.tabs.map { tab in
-                "\(tab.id)\(tab.id == open?.id ? " (open)" : tab.id == seen ? " (the user is looking at this one)" : "")  \(tab.title)  \(tab.url?.absoluteString ?? tab.pendingURL?.absoluteString ?? "new tab")"
+                "\(tab.id)\(tab.id == open?.id ? " (open)" : tab.id == seen ? " (the user is looking at this one)" : "")  \(tab.title)  \(tab.nest.map { "a Nest, id \($0): use nest_read" } ?? tab.url?.absoluteString ?? tab.pendingURL?.absoluteString ?? "new tab")"
             }
             return ToolOutput("Desk: \(desk.name)\n" + lines.joined(separator: "\n"))
         }

@@ -57,7 +57,7 @@ struct SyncPane: View {
         Section {
             VStack(alignment: .leading, spacing: 6) {
                 Text("Keep your Macs the same").font(.headline)
-                Text("Desks, pinned sites, bookmarks, boards, settings, plugins, history, passwords and mail accounts. No account to make, and it does not matter which Apple ID each Mac uses.")
+                Text("Desks, pinned sites, bookmarks, boards, Nests, settings, plugins, history, passwords and mail accounts. No account to make, and it does not matter which Apple ID each Mac uses.")
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
             }
@@ -175,7 +175,7 @@ struct SyncPane: View {
                 Text("As a list in their sidebar. Nothing opens or closes by itself.")
             }
         } header: { Text("What Syncs") } footer: {
-            Text("Desks, pins, bookmarks, boards, settings, looks, plugins and routines always do. Website sign-ins, Ghost Mode and downloads never leave a Mac.")
+            Text("Desks, pins, bookmarks, boards, Nests, settings, looks, plugins and routines always do. Website sign-ins, Ghost Mode and downloads never leave a Mac.")
         }
         .onChange(of: sync.config.passwords) { _, _ in sync.syncNow() }
         .onChange(of: sync.config.mail) { _, _ in sync.syncNow() }

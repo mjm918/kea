@@ -525,7 +525,7 @@ final class SyncModel {
 
     static func words(_ kind: String, _ count: Int) -> String {
         let names = ["desk": "desks", "password": "passwords", "mail": "mail accounts", "plugin": "plugins", "routine": "routines", "board": "boards",
-                     "clip": "clips", "picture": "pictures", "history": "hours of history", "mailsent": "sent mails",
+                     "clip": "clips", "picture": "pictures", "nest": "Nests", "nestpicture": "pictures in Nests", "history": "hours of history", "mailsent": "sent mails",
                      "plugindata": "sets of plugin data"]
         return "\(count) \(names[kind] ?? "things")"
     }

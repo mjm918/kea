@@ -89,6 +89,8 @@ enum TabKeys {
         // ⇧Tab
         if event.keyCode == 48, mods == .shift {
             if browser.switcher != nil { browser.stepSwitcher(); return nil }
+            // On the table of a Nest it picks the piece before.
+            if let nest = browser.tab?.nest, AppModel.shared.nests.session(nest)?.picked.isEmpty == false { return event }
             guard !typingTarget(event.window, browser: browser), browser.overlayOpen == false, browser.desk.tabs.count > 1 else { return event }
             browser.startSwitching()
             return nil
@@ -96,6 +98,8 @@ enum TabKeys {
         // ⌘Z
         if event.charactersIgnoringModifiers == "z", mods == .command {
             guard !closed.isEmpty, browser.overlayOpen == false, !typingTarget(event.window, browser: browser) else { return event }
+            // So does a Nest's.
+            if let nest = browser.tab?.nest, AppModel.shared.nests.session(nest)?.canUndo == true { return event }
             // The page's own undo comes first: a change made in it is undone, not a tab brought back.
             if let web = browser.tab?.webView, web.undoManager?.canUndo == true { return event }
             browser.reopenClosedTab()
@@ -118,7 +122,7 @@ extension BrowserModel {
 
     /// A sheet, editor or bar that wants keys of its own is open.
     var overlayOpen: Bool {
-        commandBarOpen || shot != nil || looksOpen || historyOpen || importOpen || clearDataOpen || circling || inspecting || boardOpen || boardPick != nil
+        commandBarOpen || shot != nil || looksOpen || historyOpen || importOpen || clearDataOpen || circling || inspecting || nestMarking != nil || boardOpen || boardPick != nil
             || !kea.host.registry.all(.sheet).isEmpty
     }
 

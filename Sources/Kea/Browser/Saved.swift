@@ -222,6 +222,8 @@ final class ClipsModel {
 
     func count(on board: Board) -> Int { clips(on: board).count }
 
+    func clip(_ id: String) -> Clip? { clips.first { $0.id == id } }
+
     func show(_ board: Board) {
         guard current[board.desk] != board.id else { return }
         current[board.desk] = board.id

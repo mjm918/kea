@@ -284,7 +284,7 @@ struct SidebarDock: View {
         for (item, spec) in sections {
             let id = item.id
             let entry = BlockMenuItem(spec.title) { show(id) }
-            entry.image = NSImage(systemSymbolName: Symbol.filled(spec.symbol ?? "puzzlepiece.extension"), accessibilityDescription: nil)
+            entry.image = spec.symbol == "nest" ? NestIcon.image : NSImage(systemSymbolName: Symbol.filled(spec.symbol ?? "puzzlepiece.extension"), accessibilityDescription: nil)
             entry.state = open && id == current?.0.id ? .on : .off
             menu.addItem(entry)
         }
@@ -322,6 +322,8 @@ struct SidebarDock: View {
                 let folder = app.newFolder(in: desk)
                 browser.markEditing = MarkEdit(desk: desk.id, folder: folder.id)
             }
+        case .native("nests"):
+            return .init(help: "New Nest (⌥⌘N)") { AppModel.shared.newNest() }
         case .native("clips"):
             return .init(help: "New Board (⌃⇧⌘B)") { browser.newBoard(in: desk.id) }
         default:
@@ -944,6 +946,9 @@ private struct TabRowMenu: View {
                 app.savePage(tab, to: folder.id)
                 browser.markEditing = MarkEdit(desk: tab.desk.id, folder: folder.id)
             }
+        }
+        if app.nests.on, tab.nest == nil, ["http", "https"].contains(tab.url?.scheme?.lowercased() ?? "") {
+            NestPickMenu(desk: tab.desk.id) { NestDrop.put(tab, as: .live, session: $0) }
         }
         Divider()
         if tab.id == browser.tab?.id {

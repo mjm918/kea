@@ -57,6 +57,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         makeWindow()
         launched = true
         Updater.shared.start()
+        TabRest.start()
         AgentSetupModel.shared.refreshGuides()
         // Addresses given on the command line open too: Kea https://example.com
         let typed = CommandLine.arguments.dropFirst().compactMap { arg in
@@ -79,6 +80,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             if let sheet = self.model.host.registry.all(.sheet).last { self.model.host.dismissSheet(sheet.id); return nil }
             if browser.findOpen { browser.findOpen = false; return nil }
             if browser.circling { browser.circling = false; return nil }
+            if let job = browser.nestMarking { browser.nestMarking = nil; self.model.openNest(job.nest); return nil }
             if browser.inspecting { browser.inspectEscape(); return nil }
             return self.model.agents.escapePressed() ? nil : event
         }
@@ -118,6 +120,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         MailActions.clearOpened()
         // Mail filed a moment ago is still only hidden, waiting for Undo. Quitting ends the wait: it moves now.
         MailModel.shared.settleDone()
+        model.nests.flush()
         model.saveNow(everyTrail: true)
         model.mcp.stop()
     }
@@ -325,7 +328,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         view.addItem(BlockMenuItem("Stop Loading", key: ".") { [weak self] in self?.browser.tab?.webView.stopLoading() })
         view.addItem(.separator())
         view.addItem(BlockMenuItem("Actual Size", key: "0") { [weak self] in
-            if let pdf = self?.browser.tab?.pdf { pdf.zoom(to: 1) } else { self?.browser.tab?.webView.pageZoom = 1 }
+            if let pdf = self?.browser.tab?.pdf { pdf.zoom(to: 1) } else if let nest = self?.browser.tab?.nest { self?.model.nests.session(nest)?.roomView().zoom(to: 1) } else { self?.browser.tab?.webView.pageZoom = 1 }
         })
         view.addItem(BlockMenuItem("Zoom In", key: "+") { [weak self] in self?.zoom(1.1) })
         view.addItem(BlockMenuItem("Zoom Out", key: "-") { [weak self] in self?.zoom(1 / 1.1) })
@@ -410,6 +413,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
     private func zoom(_ factor: Double) {
         if let pdf = browser.tab?.pdf { return pdf.zoom(by: factor) }
+        if let nest = browser.tab?.nest {
+            if let room = model.nests.session(nest)?.roomView() { room.zoom(to: room.scroll.magnification * factor) }
+            return
+        }
         guard let view = browser.tab?.webView else { return }
         view.pageZoom = min(max(view.pageZoom * factor, 0.5), 3)
     }

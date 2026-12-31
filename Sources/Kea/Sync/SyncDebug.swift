@@ -94,6 +94,10 @@ enum SyncDebug {
             let picture = clip.image.flatMap { name in app.clips.pictures.flatMap { try? Data(contentsOf: $0.appendingPathComponent(name)) } }
             out.append("clip \(clip.kind) \(clip.text ?? "") desk=\(app.desks.first { $0.id == clip.desk }?.name ?? "?") picture=\(picture.map { "\($0.count)" } ?? "-")")
         }
+        for nest in app.nests.nests.sorted(by: { $0.id < $1.id }) {
+            let pictures = nest.pieces.compactMap { $0.file.flatMap { app.nests.files?.picture($0) }.flatMap { try? Data(contentsOf: $0).count } }
+            out.append("nest \(nest.name) lines=\(nest.blocks.map(\.plain).joined(separator: "/")) pieces=\(nest.pieces.map(\.kind.rawValue)) desk=\(app.desks.first { $0.id == nest.desk }?.name ?? "?") pictures=\(pictures)")
+        }
         out.append("history \(app.history?.hours(since: .distantPast).values.reduce(0) { $0 + ($1.objectValue?.count ?? 0) } ?? 0)")
         for account in MailModel.shared.accounts {
             out.append("mail \(account.name) \(account.address) \(account.server) \(check(MailModel.secret(of: account.id).password)) desk=\(app.desks.first { $0.id == account.deskID }?.name ?? "-")")

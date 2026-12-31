@@ -160,6 +160,8 @@ The Mail button sits in the top bar. Add Gmail, Outlook, iCloud or any other acc
   File › AirPlay Video.
 - **Swipe to go back**: two fingers left or right on a page go back and forward. Each tab remembers the pages
   behind it, even after Kea restarts.
+- **Old tabs rest**: a tab you have not looked at for an hour gives its memory back, and opens its page again when
+  you click it. Tabs that play, are in a call or hold words you typed stay awake.
 - **⌘Z** brings back the tab you just closed (or the whole batch). **⇧Tab** flips between your recent tabs.
 - **Right-click a tab** to close the others, or every tab above or below it.
 - **Ghost Mode** (⇧⌘N): Kea’s incognito. Browse without keeping history, cookies or logins.

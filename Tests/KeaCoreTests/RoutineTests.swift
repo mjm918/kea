@@ -41,4 +41,15 @@ import Testing
         #expect(KeaLink(URL(string: "kea://routine/")!) == nil)
         #expect(KeaLink(URL(string: "https://kea.app/desk/Work")!) == nil)
     }
+
+    @Test func aPageCanAskKeaToOpenItsNest() throws {
+        let share = "https://kea.example/n/AAAAAAAAAAAAAAAAAAAAAA#BBBBBBBBBBBBBBBBBBBBBB"
+        let coded = try #require(share.addingPercentEncoding(withAllowedCharacters: .alphanumerics))
+        let url = try #require(URL(string: "kea:nest?link=" + coded))
+        guard case .nest(let link)? = KeaLink(url) else { Issue.record("not a Nest link"); return }
+        #expect(link.absoluteString == share)
+        for bad in ["kea:nest", "kea:nest?link=", "kea:nest?link=file%3A%2F%2F%2Fetc%2Fhosts", "kea:nest?link=javascript%3Aalert(1)"] {
+            if case .nest? = URL(string: bad).flatMap({ KeaLink($0) }) { Issue.record("\(bad) was taken") }
+        }
+    }
 }

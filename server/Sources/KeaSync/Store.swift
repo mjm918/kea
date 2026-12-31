@@ -74,6 +74,10 @@ public actor Store {
             """,
             "CREATE TABLE IF NOT EXISTS rows(space TEXT NOT NULL, name TEXT NOT NULL, rev INTEGER NOT NULL, blob BLOB NOT NULL, UNIQUE(space, name))",
             "CREATE INDEX IF NOT EXISTS rows_rev ON rows(space, rev)",
+            """
+            CREATE TABLE IF NOT EXISTS nests(id TEXT PRIMARY KEY, key BLOB NOT NULL, editors BLOB NOT NULL, out BLOB NOT NULL, epoch TEXT NOT NULL, head INTEGER NOT NULL DEFAULT 0,
+            bytes INTEGER NOT NULL DEFAULT 0, state INTEGER NOT NULL DEFAULT 0, seen INTEGER NOT NULL) WITHOUT ROWID
+            """,
             "CREATE TABLE IF NOT EXISTS about(key TEXT PRIMARY KEY, value TEXT NOT NULL) WITHOUT ROWID",
         ] { guard sqlite3_exec(db, sql, nil, nil, nil) == SQLITE_OK else { throw Refusal(status: 500, message: "The data file could not be set up.") } }
         // A file from before records counted for more than their bytes.
@@ -87,6 +91,7 @@ public actor Store {
         if let place, !place.isEmpty {
             let mark = Self.hex(place)
             for sql in ["UPDATE spaces SET epoch = lower(hex(randomblob(8))) WHERE EXISTS (SELECT 1 FROM about WHERE key = 'place' AND value <> '\(mark)')",
+                        "UPDATE nests SET epoch = lower(hex(randomblob(8))) WHERE EXISTS (SELECT 1 FROM about WHERE key = 'place' AND value <> '\(mark)')",
                         "INSERT OR REPLACE INTO about(key, value) VALUES('place', '\(mark)')"] {
                 guard sqlite3_exec(db, sql, nil, nil, nil) == SQLITE_OK else { throw Refusal(status: 500, message: "The data file could not be set up.") }
             }
@@ -132,15 +137,20 @@ public actor Store {
     /// Newer than `since`, oldest first, up to about `size` bytes.
     func pull(_ id: String, since: Int, size: Int = 2_000_000) throws -> (space: Space, rows: [Row], more: Bool) {
         guard let space = try space(id) else { throw Refusal.missing }
+        let (rows, more) = try newer(id, since: since, size: size)
+        return (space, rows, more)
+    }
+
+    func newer(_ shelf: String, since: Int, size: Int) throws -> (rows: [Row], more: Bool) {
         var rows: [Row] = [], bytes = 0, more = false
-        try each("SELECT name, rev, blob FROM rows WHERE space = ? AND rev > ? ORDER BY rev LIMIT 501", [id, since]) { s in
+        try each("SELECT name, rev, blob FROM rows WHERE space = ? AND rev > ? ORDER BY rev LIMIT 501", [shelf, since]) { s in
             let next = Int(sqlite3_column_bytes(s, 2))
             if rows.count == 500 || (!rows.isEmpty && bytes + next > size) { more = true; return false }
             rows.append(Row(name: Self.text(s, 0), rev: Self.int(s, 1), blob: Self.data(s, 2)))
             bytes += next
             return true
         }
-        return (space, rows, more)
+        return (rows, more)
     }
 
     /// Takes changes. One made from an older copy than the one here is not taken: the newer copy goes back instead.
@@ -227,9 +237,9 @@ public actor Store {
 
     // MARK: SQLite
 
-    private static func text(_ s: OpaquePointer, _ i: Int32) -> String { sqlite3_column_text(s, i).map { String(cString: $0) } ?? "" }
-    private static func int(_ s: OpaquePointer, _ i: Int32) -> Int { Int(sqlite3_column_int64(s, i)) }
-    private static func data(_ s: OpaquePointer, _ i: Int32) -> Data {
+    static func text(_ s: OpaquePointer, _ i: Int32) -> String { sqlite3_column_text(s, i).map { String(cString: $0) } ?? "" }
+    static func int(_ s: OpaquePointer, _ i: Int32) -> Int { Int(sqlite3_column_int64(s, i)) }
+    static func data(_ s: OpaquePointer, _ i: Int32) -> Data {
         let count = Int(sqlite3_column_bytes(s, i))
         return count > 0 ? sqlite3_column_blob(s, i).map { Data(bytes: $0, count: count) } ?? Data() : Data()
     }
@@ -239,14 +249,14 @@ public actor Store {
         sqlite3_errcode(db) == SQLITE_FULL ? .full : Refusal(status: 500, message: "The data file could not be used.")
     }
 
-    private func query<T>(_ sql: String, _ args: [Any], _ read: (OpaquePointer) -> T) throws -> [T] {
+    func query<T>(_ sql: String, _ args: [Any], _ read: (OpaquePointer) -> T) throws -> [T] {
         var out: [T] = []
         try each(sql, args) { out.append(read($0)); return true }
         return out
     }
 
-    private func run(_ sql: String, _ args: [Any]) throws { try each(sql, args) { _ in true } }
-    private func exec(_ sql: String) throws { guard sqlite3_exec(db, sql, nil, nil, nil) == SQLITE_OK else { throw fault() } }
+    func run(_ sql: String, _ args: [Any]) throws { try each(sql, args) { _ in true } }
+    func exec(_ sql: String) throws { guard sqlite3_exec(db, sql, nil, nil, nil) == SQLITE_OK else { throw fault() } }
 
     /// Steps through the answer until it ends or `row` says stop.
     private func each(_ sql: String, _ args: [Any], _ row: (OpaquePointer) -> Bool) throws {

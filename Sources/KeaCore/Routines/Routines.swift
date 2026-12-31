@@ -112,10 +112,17 @@ public enum KeaLink: Equatable, Sendable {
     case history(String)
     /// A page a plugin added, by its id: `kea://plugin/user.kanban/board`.
     case plugin(String)
+    /// The page behind a link to a shared Nest asks Kea to open it: `kea:nest?link=https://…`.
+    case nest(URL)
 
     public init?(_ url: URL) {
-        guard url.scheme?.lowercased() == "kea", let host = url.host?.lowercased() else { return nil }
         let parts = URLComponents(url: url, resolvingAgainstBaseURL: false)
+        if url.scheme?.lowercased() == "kea", url.host == nil, parts?.path == "nest" {
+            guard let text = parts?.queryItems?.first(where: { $0.name == "link" })?.value, let link = URL(string: text), ["http", "https"].contains(link.scheme?.lowercased() ?? "") else { return nil }
+            self = .nest(link)
+            return
+        }
+        guard url.scheme?.lowercased() == "kea", let host = url.host?.lowercased() else { return nil }
         let rest = url.path.hasPrefix("/") ? String(url.path.dropFirst()) : url.path
         func query(_ name: String) -> String? { parts?.queryItems?.first { $0.name == name }?.value }
         switch host {

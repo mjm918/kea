@@ -9,6 +9,8 @@ let package = Package(
     dependencies: [
         .package(url: "https://github.com/hummingbird-project/hummingbird.git", from: "2.29.0"),
         .package(url: "https://github.com/apple/swift-crypto.git", from: "3.0.0"),
+        // Hummingbird uses it too: it tells the open lines of shared Nests when the server goes down.
+        .package(url: "https://github.com/swift-server/swift-service-lifecycle.git", from: "2.6.0"),
     ],
     targets: [
         // On a Mac, SQLite comes with the system.
@@ -16,7 +18,11 @@ let package = Package(
         .target(name: "KeaSync", dependencies: [
             .product(name: "Hummingbird", package: "hummingbird"),
             .product(name: "Crypto", package: "swift-crypto"),
+            .product(name: "ServiceLifecycle", package: "swift-service-lifecycle"),
             .target(name: "CSQLite", condition: .when(platforms: [.linux])),
+        ], resources: [
+            // The page behind the link of a shared Nest. It is built into the program.
+            .embedInCode("Page/nest.html"), .embedInCode("Page/nest.js"), .embedInCode("Page/nest.css"), .embedInCode("Page/icon.png"),
         ]),
         .executableTarget(name: "kea-sync", dependencies: ["KeaSync"]),
         .testTarget(name: "KeaSyncTests", dependencies: ["KeaSync", .product(name: "HummingbirdTesting", package: "hummingbird")]),

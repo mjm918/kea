@@ -33,6 +33,7 @@ extension WebTab {
         // A tab that is not on screen opens again when you come back to it.
         guard webView.window != nil, !webView.isHiddenOrHasHiddenAncestor else {
             reloadWhenShown = true
+            url = was
             return
         }
         if again {

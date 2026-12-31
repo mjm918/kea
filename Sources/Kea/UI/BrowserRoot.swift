@@ -329,6 +329,7 @@ struct BrowserRoot: View {
             }
         }
         .modifier(SidebarAlerts())
+        .modifier(NestAlerts())
         // The Board of this desk.
         .overlay {
             if browser.boardOpen {
@@ -634,6 +635,7 @@ struct PanelContent: View {
         case .native("tab-strip"): TabStrip()
         case .native("start"): StartPage()
         case .native("clips"): ClipsSection()
+        case .native("nests"): NestsSection()
         case .native("bookmarks"): BookmarksSection()
         case .native("routines"): RoutinesSection()
         case .native("other-macs"): OtherMacsSection()
@@ -851,6 +853,8 @@ struct PageArea: View {
             } else if let page = tab?.pluginPage {
                 // A page a plugin drew: on the window itself, like a new tab.
                 PluginPageView(id: page, tab: tab, topInset: topInset).id(page)
+            } else if let nest = tab?.nest {
+                NestStage(id: nest, tab: tab, topInset: topInset).id(nest).transition(.identity)
             } else if tab?.isStartPage ?? true {
                 // A new tab, and a desk with no tab open: the start page. What you type there opens in a tab.
                 if let (item, spec) = app.host.registry.panels(.startPage).last {
@@ -911,6 +915,11 @@ struct PageArea: View {
                     .transition(.opacity)
             }
 
+            if let job = browser.nestMarking, let tab, tab.id == job.tab, tab.url != nil {
+                NestPartLayer(job: job, tab: tab, topInset: topInset)
+                    .transition(.opacity)
+            }
+
             if browser.findOpen, !browser.find.marks.isEmpty, browser.currentSplit == nil {
                 FindMarks()
                     .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topTrailing)
@@ -943,6 +952,7 @@ struct PageArea: View {
         .animation(.easeOut(duration: 0.2), value: agents.session)
         .onChange(of: browser.tab?.id) {
             browser.circling = false
+            if let job = browser.nestMarking, job.tab != browser.tab?.id { browser.nestMarking = nil }
             // Also when the tab closed or the desk changed: the bar was for the page before.
             browser.findOpen = false
             if browser.inspecting { browser.stopInspect() }

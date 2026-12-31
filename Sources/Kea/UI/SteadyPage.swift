@@ -290,7 +290,7 @@ final class OverlayMark: NSView {
 
 extension WebTab {
     /// A website is on screen: not a new tab, an error, a PDF, a file or a plugin's page.
-    var showsWebPage: Bool { !isStartPage && pluginPage == nil && loadError == nil && !stopped && pdf == nil && fileShown == nil }
+    var showsWebPage: Bool { !isStartPage && pluginPage == nil && nest == nil && loadError == nil && !stopped && pdf == nil && fileShown == nil }
 }
 
 extension WKWebView {

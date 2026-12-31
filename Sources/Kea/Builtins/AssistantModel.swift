@@ -217,6 +217,12 @@ final class AssistantModel {
         send Mac notifications, hold an agent of its own that answers with the model and key set in Kea, and use \
         the other plugins the user added: the guide says how.
 
+        The user also has Nests: pages to write on, with room around them for notes, pictures, live websites, sheets, \
+        drawings, shapes and arrows. You can do everything there that they can: nest_read, nest_change, nest_picture. \
+        When they ask for notes, a plan, a list, a diagram, a comparison or something to keep, put it in the open Nest, \
+        or make a new one when none is open and they want to keep it. Read a Nest before changing it, make many changes \
+        in one call, then look at the picture and put right what overlaps. Change only what they asked for.
+
         You can draw in the chat with show_ui: real buttons, forms, tables, charts, cards and a board. When the user \
         has to pick between options or give a few details, show parts they can press instead of asking in a list. \
         When the answer is numbers, a comparison or a set of items, show a chart, a table or cards and keep the \
@@ -235,7 +241,9 @@ final class AssistantModel {
 
     private func context() -> String {
         var lines = ["Today is \(Date().formatted(date: .complete, time: .shortened))."]
-        if let tab = app.browser.tab, let url = tab.url {
+        if let id = app.browser.tab?.nest, let nest = app.nests.nest(id) {
+            lines.append("The open tab is the user's Nest “\(nest.name)” (\(id)). “This” and “here” mean that Nest: use nest_read, nest_change and nest_picture.")
+        } else if let tab = app.browser.tab, let url = tab.url {
             lines.append("The open page is \"\(tab.title)\" at \(url.absoluteString).")
         } else {
             lines.append("The open tab is a new, empty tab.")
@@ -262,6 +270,12 @@ final class AssistantModel {
         case "tab_select": return "Switch tabs"
         case "tab_close": return "Close a tab"
         case "kea_plugin_guide": return "Read how plugins work"
+        case "nest_list": return "Look at the Nests"
+        case "nest_read": return "Read the Nest"
+        case "nest_change": return NestAgent.said(input["changes"]?.arrayValue ?? [], new: input["new"]?.stringValue)
+        case "nest_picture": return "Look at the Nest"
+        case "nest_share": return "Open the Share window"
+        case "nest_delete": return "Ask to delete a Nest"
         case "show_ui": return "Show it in the chat"
         case "plugin_list": return "Look at the plugins"
         case "plugin_state_get": return "Read what a plugin shows"

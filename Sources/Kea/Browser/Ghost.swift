@@ -40,6 +40,7 @@ extension BrowserModel {
         if !app.browsers.contains(where: { $0.deskID == ghostDesk.id }) {
             let count = ghostDesk.tabs.count
             for tab in ghostDesk.tabs { close(tab) }
+            app.nests.forgetGhost(ghostDesk.id)
             app.ghostDesk = nil
             app.toast(count == 1 ? "Left Ghost Mode. Its tab is forgotten" : "Left Ghost Mode. Its \(count) tabs are forgotten")
         }
@@ -49,6 +50,12 @@ extension BrowserModel {
 }
 
 extension AppModel {
+    /// The Ghost desk by its id. Without a word, unlike `ghostKeepsNothing`.
+    func isGhost(_ desk: String) -> Bool { ghostDesk?.id == desk }
+
+    /// All desks with tabs in them, the Ghost desk too.
+    var openDesks: [Desk] { desks + [ghostDesk].compactMap { $0 } }
+
     /// True, and says so, when something is to be saved from Ghost Mode. What is saved there would stay on this Mac
     /// and could sync to the others, or be gone with the tabs when you thought it was kept.
     func ghostKeepsNothing(_ desk: String? = nil) -> Bool {

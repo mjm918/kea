@@ -174,6 +174,10 @@ private struct GeneralPane: View {
                 Text("Group tabs from the same site")
                 Text("Two or more tabs from one site sit together in the sidebar, and can be closed together.")
             }
+            Toggle(isOn: $app.settings.restTabs) {
+                Text("Let old tabs rest")
+                Text("A tab you have not looked at for an hour gives its memory back, and opens its page again when you click it. It stays awake while it plays, is in a call, may send you notifications, or has words in it that you typed.")
+            }
             Toggle(isOn: $app.settings.handoff) {
                 Text("Hand off pages to iPhone and iPad")
                 Text("The page you are on shows on your other Apple devices, ready to open there. Handoff must be on in System Settings › General › AirDrop & Handoff.")
@@ -213,6 +217,7 @@ private struct GeneralPane: View {
         .onChange(of: app.settings.matchSite) { _, _ in app.save() }
         .onChange(of: app.settings.searchSuggestions) { _, _ in app.save() }
         .onChange(of: app.settings.groupTabs) { _, _ in app.save() }
+        .onChange(of: app.settings.restTabs) { _, _ in app.save() }
         .onChange(of: app.settings.handoff) { _, _ in app.save(); app.browser.updateHandoff() }
         .onChange(of: app.settings.spotlight) { _, _ in app.save(); Task { await SpotlightIndex.shared.indexNow() } }
         .onChange(of: app.settings.spotlightHistory) { _, _ in app.save(); Task { await SpotlightIndex.shared.indexNow() } }

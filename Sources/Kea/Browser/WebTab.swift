@@ -96,6 +96,10 @@ final class FlagWatch: NSObject {
 
 @MainActor @Observable
 final class WebTab: NSObject, Identifiable {
+    /// A live page on a Nest that is out there: nothing in it leads to an address in the user's home.
+    @ObservationIgnored var staysOutside = false
+    /// Another page is there now.
+    @ObservationIgnored var arrived: (() -> Void)?
     let id: String
     @ObservationIgnored let webView: WKWebView
     @ObservationIgnored unowned let desk: Desk
@@ -108,7 +112,12 @@ final class WebTab: NSObject, Identifiable {
     var pinID: String?
     /// The window whose page area holds this tab's view. A view can be in one window at a time.
     var shownBy: ObjectIdentifier? {
-        didSet { if shownBy != nil, waitingAppLink != nil { askWaitingAppLink() } }
+        didSet {
+            quietSince = .now
+            if shownBy != nil, waitingAppLink != nil { askWaitingAppLink() }
+            // However it came on screen. A moment later: a view must not change what is shown while it is being shown.
+            if shownBy != nil, resting { Task { @MainActor [weak self] in self?.wake() } }
+        }
     }
     var url: URL?
     var isLoading = false
@@ -166,6 +175,8 @@ final class WebTab: NSObject, Identifiable {
     /// A plugin's own page, shown in this tab in place of a web page (see `PluginPageView`). The web view
     /// stays empty under it, so to everything else the tab is one with no page open.
     private(set) var pluginPage: String?
+    /// The Nest this tab shows, by id. As with a plugin's page, the web view stays empty under it.
+    private(set) var nest: String?
     /// Something in the page has focus (a box, or a button tabbed to): ⌘Z and ⇧Tab are the page's then.
     @ObservationIgnored var pageFocused = false
     /// The page has a video Kea may be able to save.
@@ -173,7 +184,13 @@ final class WebTab: NSObject, Identifiable {
     /// The video this page plays is one a TV can take (see Casting).
     var castable = false
     /// The page is making sound. It stays true while you keep the tab muted, so the tab can still show it.
-    private(set) var playingSound = false
+    private(set) var playingSound = false { didSet { quietSince = .now } }
+    /// Since when nobody looked at this tab, heard it or worked in it. Time the Mac sleeps does not count.
+    @ObservationIgnored var quietSince = SuspendingClock.now
+    /// The page ended to give its memory back (see TabRest.swift). It opens again when you come back to the tab.
+    var resting = false
+    /// The page is asked whether it may rest: what it wants to say then is not shown.
+    @ObservationIgnored var askedToRest = false
     /// You muted this tab. It stays muted on every page it opens, until you unmute it.
     private(set) var muted = false
     /// Names this tab's kept way back and forward. It is the same after a restart.
@@ -301,7 +318,7 @@ final class WebTab: NSObject, Identifiable {
                 self?.trailChanged = true
                 if self?.loadError != nil { return }
                 // A page that stopped has no address in WebKit any more. The tab keeps showing where it was.
-                if view.url == nil, self?.stopped == true { return }
+                if view.url == nil, self?.stopped == true || self?.resting == true || self?.reloadWhenShown == true { return }
                 // A file shown with Quick Look is no page of WebKit's: the tab keeps the file's address.
                 if self?.fileShown != nil { return }
                 self?.url = view.url
@@ -310,7 +327,7 @@ final class WebTab: NSObject, Identifiable {
             webView.observe(\.estimatedProgress) { [weak self] view, _ in MainActor.assumeIsolated { self?.progress = view.estimatedProgress } },
             webView.observe(\.canGoBack) { [weak self] view, _ in MainActor.assumeIsolated { self?.canGoBack = view.canGoBack; self?.trailChanged = true } },
             webView.observe(\.canGoForward) { [weak self] view, _ in MainActor.assumeIsolated { self?.canGoForward = view.canGoForward; self?.trailChanged = true } },
-            webView.observe(\.themeColor) { [weak self] _, _ in MainActor.assumeIsolated { self?.refreshSiteColor() } },
+            webView.observe(\.themeColor) { [weak self] _, _ in MainActor.assumeIsolated { if self?.resting == false { self?.refreshSiteColor() } } },
             FullScreenGuard.watch(webView),
         ]
         soundWatch = FlagWatch(webView, key: "_isPlayingAudio") { [weak self] playing in self?.soundChanged(playing) }
@@ -358,6 +375,9 @@ final class WebTab: NSObject, Identifiable {
 
     private func titleChanged(_ new: String?) {
         if pluginPage != nil { refreshPluginPage(); return }
+        if nest != nil { refreshNest(); return }
+        // A page that rests has no title in WebKit. The tab keeps the one it had.
+        if resting, customTitle == nil { return }
         if let customTitle { title = customTitle }
         else if let new, !new.isEmpty { title = new } else if let host = url?.host { title = host }
         else if let url, url.isFileURL { title = url.lastPathComponent } else if isStartPage { title = "New Tab" }
@@ -373,8 +393,16 @@ final class WebTab: NSObject, Identifiable {
 
     func load(_ url: URL, plainFallback: URL? = nil) {
         cameBack = false
+        if resting { resting = false; endingHungPage = false }
         if let page = Self.pluginPage(in: url) { showPluginPage(page); return }
+        if let id = Self.nest(in: url) { showNest(id); return }
+        if let link = AppModel.shared.nests.sharing.link(in: url), let id = AppModel.shared.nests.sharing.known(link, in: desk) {
+            // A tab nothing was opened in shows the Nest itself. A page is not thrown away for it.
+            if webView.url == nil { showNest(id) } else { AppModel.shared.openNest(id) }
+            return
+        }
         pluginPage = nil
+        nest = nil
         isStartPage = false
         loadError = nil
         fileShown = nil
@@ -400,8 +428,42 @@ final class WebTab: NSObject, Identifiable {
         return id.isEmpty || id.count > 200 ? nil : id
     }
 
+    // MARK: A Nest
+
+    static let nestPrefix = "kea://nest/"
+
+    /// The Nest a `kea://nest/<id>` address names.
+    static func nest(in url: URL) -> String? {
+        let text = url.absoluteString
+        guard text.hasPrefix(nestPrefix) else { return nil }
+        let id = String(text.dropFirst(nestPrefix.count))
+        return NestFiles.isPlain(id) ? id : nil
+    }
+
+    /// Shows a Nest in this tab. The tab must be an empty one: a page is never thrown away for it.
+    func showNest(_ id: String) {
+        pluginPage = nil
+        nest = id
+        pendingURL = nil
+        fileShown = nil
+        loadError = nil
+        stopped = false
+        favicon = nil
+        refreshNest()
+    }
+
+    /// The Nest has another name.
+    func refreshNest() {
+        guard let nest else { return }
+        let shown = customTitle ?? AppModel.shared.nests.nest(nest)?.name ?? "Nest"
+        guard shown != title else { return }
+        title = shown
+        browser?.tabChanged(self)
+    }
+
     /// What this tab is saved as, to come back next time.
     var savedAddress: String? {
+        if let nest { return Self.nestPrefix + nest }
         if let pluginPage {
             return Self.pluginPagePrefix + (pluginPage.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? pluginPage)
         }
@@ -412,6 +474,7 @@ final class WebTab: NSObject, Identifiable {
     /// Shows a plugin's page in this tab. The tab must be an empty one: a page is never thrown away for it.
     func showPluginPage(_ id: String) {
         pluginPage = id
+        nest = nil
         pendingURL = nil
         fileShown = nil
         loadError = nil
@@ -450,6 +513,7 @@ final class WebTab: NSObject, Identifiable {
     /// Shows a file with Quick Look in the page area. The web view keeps the page it had.
     func showFile(_ file: URL) {
         pluginPage = nil
+        nest = nil
         fileShown = file
         isStartPage = false
         loadError = nil
@@ -495,14 +559,26 @@ final class WebTab: NSObject, Identifiable {
     /// Brings back a saved tab without loading it yet.
     func restore(_ url: URL) {
         if let page = Self.pluginPage(in: url) { showPluginPage(page); return }
+        if let id = Self.nest(in: url) { showNest(id); return }
         pendingURL = url
         isStartPage = false
         title = url.host.map { $0.hasPrefix("www.") ? String($0.dropFirst(4)) : $0 } ?? (url.isFileURL ? url.lastPathComponent : "Saved tab")
         if url.isFileURL { favicon = NSWorkspace.shared.icon(forFile: url.path) }
     }
 
-    /// Loads a saved tab the first time it is shown.
+    /// Loads a saved tab the first time it is shown, and a resting one when you come back to it.
     func wake() {
+        if resting {
+            resting = false
+            endingHungPage = false
+            quietSince = .now
+            // As after a restart: no form is sent again, and an old kept copy is loaded anew.
+            guard let url, webView.backForwardList.currentItem != nil else { if let url { load(url) }; return }
+            comingBack = url
+            cameBack = true
+            webView.reload()
+            return
+        }
         if reloadWhenShown {
             reloadWhenShown = false
             webView.reload()
@@ -521,6 +597,7 @@ final class WebTab: NSObject, Identifiable {
             webView.interactionState = trail
             if webView.backForwardList.currentItem?.url.absoluteString == url.absoluteString {
                 pluginPage = nil
+                nest = nil
                 isStartPage = false
                 loadError = nil
                 comingBack = url
@@ -534,7 +611,7 @@ final class WebTab: NSObject, Identifiable {
     /// The way back and forward, in the form WebKit hands out for keeping. Nil for a tab not shown yet
     /// this run: what was kept for it last time still stands.
     func trail() -> Data? {
-        guard pendingURL == nil else { return nil }
+        guard pendingURL == nil, !resting else { return nil }
         return webView.interactionState as? Data
     }
 
@@ -1008,12 +1085,14 @@ extension WebTab: WKNavigationDelegate, WKUIDelegate, WKDownloadDelegate {
         stopped = false
         fileShown = nil
         pluginPage = nil
+        nest = nil
         url = webView.url
         isStartPage = false
         // A file has no title of its own: its tab takes the file's name.
         if webView.url?.isFileURL == true { titleChanged(webView.title) }
         pageKindCommitted()
         browser?.tabChanged(self)
+        arrived?()
     }
 
     func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
@@ -1096,6 +1175,11 @@ extension WebTab: WKNavigationDelegate, WKUIDelegate, WKDownloadDelegate {
 
     private func policy(for action: WKNavigationAction) async -> WKNavigationActionPolicy {
         guard let url = action.request.url else { return .cancel }
+        // Clicked or not: a page's script can press its own links, and WebKit calls that a click too.
+        if staysOutside, action.targetFrame?.isMainFrame == true, ["http", "https"].contains(url.scheme?.lowercased() ?? ""), NestWeb.isNear(url) {
+            if Date().timeIntervalSince(lastUserInput) < 1 { AppModel.shared.toast("Live pages in a Nest cannot open addresses on your own network.") }
+            return .cancel
+        }
         // A mail account's sign-in page hands its answer to an address on this Mac. Kea takes it off the
         // tab here and never loads it.
         if action.targetFrame?.isMainFrame == true, MailSignIns.catches(url, in: self) { return .cancel }
@@ -1315,16 +1399,19 @@ extension WebTab: WKNavigationDelegate, WKUIDelegate, WKDownloadDelegate {
     }
 
     func webView(_ webView: WKWebView, runJavaScriptAlertPanelWithMessage message: String, initiatedByFrame frame: WKFrameInfo) async {
+        guard !askedToRest else { return }
         await Dialogs.alert(for: self, message: message)
     }
 
     func webView(_ webView: WKWebView, runJavaScriptConfirmPanelWithMessage message: String, initiatedByFrame frame: WKFrameInfo) async -> Bool {
-        await Dialogs.confirm(for: self, message: message)
+        guard !askedToRest else { return false }
+        return await Dialogs.confirm(for: self, message: message)
     }
 
     func webView(_ webView: WKWebView, runJavaScriptTextInputPanelWithPrompt prompt: String, defaultText: String?,
                  initiatedByFrame frame: WKFrameInfo) async -> String? {
-        await Dialogs.prompt(for: self, message: prompt, defaultText: defaultText ?? "")
+        guard !askedToRest else { return nil }
+        return await Dialogs.prompt(for: self, message: prompt, defaultText: defaultText ?? "")
     }
 
     func webView(_ webView: WKWebView, runOpenPanelWith parameters: WKOpenPanelParameters, initiatedByFrame frame: WKFrameInfo) async -> [URL]? {

@@ -28,6 +28,7 @@ enum DebugTools {
             if value == "ask" { ask.testAsk(true) } else if value == "hide" { ask.testAsk(false) } else if value == "no" { ask.notNow() } else { ask.refresh() }
             return ToolOutput("asking=\(ask.asking) default=\(ask.isDefault) now=\(ask.current) possible=\(ask.possible) times=\(app.settings.defaultAskTimes)")
         case "sync": return await SyncDebug.run(value)
+        case "nest": return await NestDebug.run(value)
         case "ui_parts": return await SyncDebug.parts(value)
         case "plugin_page":  // a plugin's page, by its id ("user.kanban/page")
             app.openPluginPage(value)
@@ -440,15 +441,24 @@ enum DebugTools {
             let tabs = browser.desk.tabs.map { "\($0.title.prefix(18))\($0.pinID != nil ? " pin" : "")\($0.pendingURL != nil ? " asleep" : "")" }
             let shown = browser.tab.map { "\($0.title.prefix(18))\($0.pinID != nil ? " (pin)" : "")\($0.isStartPage ? " (start)" : "")" } ?? "none"
             return ToolOutput("desk=\(browser.desk.name) shown=\(shown) tabs=[\(tabs.joined(separator: " | "))] pins=\(browser.desk.pinned.count)")
+        case "rest":
+            // "" or "look": why each tab stays awake; "now": as if the last hour had been quiet, then Kea looks
+            if value == "now" {
+                for desk in app.desks + [app.ghostDesk].compactMap({ $0 }) { for tab in desk.tabs { tab.quietSince = .now - TabRest.after - .seconds(1) } }
+                await TabRest.look()
+            }
+            return ToolOutput((app.desks + [app.ghostDesk].compactMap { $0 }).flatMap(\.tabs).map { "\($0.id) \($0.title.prefix(24)) \($0.resting ? "RESTS" : $0.awakeFor ?? ($0.isQuiet ? "quiet" : "seen lately")) url=\($0.url?.absoluteString.prefix(60) ?? "-") back=\($0.canGoBack)" }.joined(separator: "\n"))
         case "history": app.browser.historyOpen = value != "close"
         case "history_gone": app.browser.historyOfGoneDesks = value != "no"
         case "ghost": app.browser.toggleGhost()
         case "import": app.browser.importOpen = value != "close"
         case "click_at":
             // A click sent through the app at a point in the window (from its top left), without moving the pointer.
-            let parts = value.split(separator: ",").compactMap { Double($0) }
-            if parts.count == 2, let window = app.browser.window {
-                let point = NSPoint(x: parts[0], y: window.contentLayoutRect.maxY - parts[1])
+            // "x,y|popover" presses in the small window that is open.
+            let small = value.hasSuffix("|popover")
+            let parts = value.replacingOccurrences(of: "|popover", with: "").split(separator: ",").compactMap { Double($0) }
+            if parts.count == 2, let window = small ? NSApp.windows.first(where: { $0.isVisible && $0.className.contains("Popover") }) : app.browser.window {
+                let point = NSPoint(x: parts[0], y: (small ? window.frame.height : window.contentLayoutRect.maxY) - parts[1])
                 for type in [NSEvent.EventType.leftMouseDown, .leftMouseUp] {
                     if let event = NSEvent.mouseEvent(with: type, location: point, modifierFlags: [], timestamp: ProcessInfo.processInfo.systemUptime,
                                                       windowNumber: window.windowNumber, context: nil, eventNumber: 0, clickCount: 1, pressure: 1) {
@@ -1780,7 +1790,9 @@ enum DebugTools {
             let websOnTop = asked.count > 2 && asked[2] == "webs"
             let picked = asked.count > 1 && !asked[1].isEmpty ? NSApp.windows.first { $0.isVisible && $0.title.localizedCaseInsensitiveContains(asked[1]) } : app.browser.window
             // "path|Settings|sheet" draws the sheet that hangs on that window.
-            guard let window = asked.last == "sheet" ? picked?.attachedSheet : picked, let view = window.contentView?.superview ?? window.contentView,
+            // "path||popover" draws the small window that is open.
+            let popover = NSApp.windows.first { $0.isVisible && $0.className.contains("Popover") }
+            guard let window = asked.last == "sheet" ? picked?.attachedSheet : asked.last == "popover" ? popover : picked, let view = window.contentView?.superview ?? window.contentView,
                   let bitmap = view.bitmapImageRepForCachingDisplay(in: view.bounds) else { return .error("No window") }
             view.cacheDisplay(in: view.bounds, to: bitmap)
             let image = NSImage(size: view.bounds.size)
@@ -1889,8 +1901,9 @@ enum DebugTools {
             let stopped = tab.stoppedPopups.map { $0?.absoluteString ?? "(blank)" }
             let opened = desk.tabs.filter { $0 !== tab }.map { $0.url?.absoluteString ?? "(blank)" }
             return ToolOutput("stopped=\(stopped.count) \(stopped.suffix(3)) opened=\(opened) blocked=\(tab.blockedCount) notice=\(app.browser.popupNotice == tab.id) allowed=\(app.adBlocker.allowsPopups(forHost: tab.url?.host)) active=\(app.adBlocker.isActive(for: tab)) press[\(press)]")
-        case "find":  // opens the bar; "close"; "next" or "previous"; "state"
-            if value == "close" { app.browser.findOpen = false } else if value == "next" || value == "previous" { await app.browser.find.step(value == "next" ? 1 : -1) }
+        case "find":  // opens the bar; "close"; "next" or "previous"; "state"; "words:<text>": as if typed in it
+            if value.hasPrefix("words:") { app.browser.find.text = String(value.dropFirst(6)) }
+            else if value == "close" { app.browser.findOpen = false } else if value == "next" || value == "previous" { await app.browser.find.step(value == "next" ? 1 : -1) }
             else if value.isEmpty { app.browser.findOpen = true }
             let find = app.browser.find
             return ToolOutput("open=\(app.browser.findOpen) text=\(find.text) at=\(find.current.map { String($0 + 1) } ?? "-")/\(find.count.map(String.init) ?? "-") more=\(find.more) elsewhere=\(find.elsewhere) marks=\(find.marks.count) here=\(find.currentMark ?? -1) keys=\(String(describing: type(of: app.browser.window?.firstResponder)))")
