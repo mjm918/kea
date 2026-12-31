@@ -63,7 +63,7 @@ final class MessageRouter: NSObject, WKScriptMessageHandler {
 
     func userContentController(_ controller: WKUserContentController, didReceive message: WKScriptMessage) {
         guard let body = message.body as? [String: Any] else { return }
-        MainActor.assumeIsolated { tab?.received(body) }
+        MainActor.assumeIsolated { tab?.received(body, frame: message.frameInfo.securityOrigin.host) }
     }
 }
 
@@ -107,7 +107,9 @@ final class WebTab: NSObject, Identifiable {
     /// The pinned site this tab belongs to. The tab list leaves it out: its pin stands for it.
     var pinID: String?
     /// The window whose page area holds this tab's view. A view can be in one window at a time.
-    var shownBy: ObjectIdentifier?
+    var shownBy: ObjectIdentifier? {
+        didSet { if shownBy != nil, waitingAppLink != nil { askWaitingAppLink() } }
+    }
     var url: URL?
     var isLoading = false
     var progress = 0.0
@@ -131,6 +133,16 @@ final class WebTab: NSObject, Identifiable {
     var stoppedPopups: [URL?] = []
     /// What was last pressed in the page, as Kea's script saw it. The pop-up guard reads it.
     @ObservationIgnored var lastPress: PopupGuard.Press?
+    /// The web address the tab was sent to last, whether or not its page showed.
+    @ObservationIgnored private(set) var lastAddress: URL?
+    /// The host of the frame that press landed in.
+    @ObservationIgnored var lastPressFrame: String?
+    /// This page already asked by itself to open another app. The next time it needs a press from you.
+    @ObservationIgnored var askedForApp = false
+    /// Apps you said no to in this tab: a page that loads again does not ask again by itself.
+    @ObservationIgnored var refusedApps: Set<String> = []
+    /// A link to another app this page opened while its tab was out of sight.
+    @ObservationIgnored var waitingAppLink: (() -> Void)?
     /// Dev View keeps console messages and request details for this tab, not only errors.
     var devRecording = false
     /// Safari's Web Inspector is open on this tab.
@@ -174,6 +186,8 @@ final class WebTab: NSObject, Identifiable {
     @ObservationIgnored private var comingBackAnswer = false
     /// That answer was an old kept copy: the page loads again, fresh, as soon as it shows.
     @ObservationIgnored private var refreshOnShow = false
+    /// The page about to show is one from last time, not one you just opened.
+    @ObservationIgnored private var cameBack = false
     @ObservationIgnored private var soundWatch: FlagWatch?
     @ObservationIgnored private var soundEnded: Task<Void, Never>?
     /// Addresses this tab asked for with a form post: those downloads stay with WebKit, which can send the form again.
@@ -225,6 +239,7 @@ final class WebTab: NSObject, Identifiable {
         if !TestOff.has("passkeys") { config.userContentController.addScriptMessageHandler(passkeyBridge, contentWorld: .page, name: "keaPasskey") }
         webView = KeaWebView(frame: NSRect(x: 0, y: 0, width: 1000, height: 700), configuration: config)
         super.init()
+        if !TestOff.has("page-scheme") { PageScheme.follow(webView) }
         router.tab = self
         passkeyBridge.tab = self
         (webView as? KeaWebView)?.onUserInput = { [weak self] in
@@ -357,6 +372,7 @@ final class WebTab: NSObject, Identifiable {
     }
 
     func load(_ url: URL, plainFallback: URL? = nil) {
+        cameBack = false
         if let page = Self.pluginPage(in: url) { showPluginPage(page); return }
         pluginPage = nil
         isStartPage = false
@@ -495,6 +511,7 @@ final class WebTab: NSObject, Identifiable {
         guard let url = pendingURL else { return }
         pendingURL = nil
         open(url, trail: AppModel.shared.trails.read(trailKey))
+        cameBack = true
     }
 
     /// Opens a page together with the pages behind and ahead of it, so Back, Forward and a two-finger swipe
@@ -575,7 +592,8 @@ final class WebTab: NSObject, Identifiable {
         return found
     }
 
-    func received(_ body: [String: Any]) {
+    /// `frame`: the host of the frame that sent it.
+    func received(_ body: [String: Any], frame: String? = nil) {
         if body["type"] as? String == "video" {
             if !hasVideo { hasVideo = true }
             Casting.shared.noticed(self)
@@ -594,6 +612,7 @@ final class WebTab: NSObject, Identifiable {
                                          seen: body["seen"] as? Bool ?? true, overPlayer: body["player"] as? Bool ?? false,
                                          control: body["control"] as? Bool ?? false, big: body["big"] as? Bool ?? false,
                                          fillsPage: body["fills"] as? Bool ?? false)
+            lastPressFrame = frame
             return
         }
         if body["type"] as? String == "login" {
@@ -980,6 +999,10 @@ extension WebTab: WKNavigationDelegate, WKUIDelegate, WKDownloadDelegate {
         blockedSeen.removeAll()
         stoppedPopups = []
         lastPress = nil
+        waitingAppLink = nil
+        // A tab that comes back after a restart does not open its app again by itself.
+        askedForApp = cameBack
+        cameBack = false
         botCheck = .none
         loadError = nil
         stopped = false
@@ -1041,6 +1064,7 @@ extension WebTab: WKNavigationDelegate, WKUIDelegate, WKDownloadDelegate {
         let ns = error as NSError
         // Cancelled loads and loads that became downloads are not failures.
         if ns.code == NSURLErrorCancelled || ns.code == 102 || ns.domain == "WebKitErrorDomain" && ns.code == 104 { return }
+        cameBack = false
         // A video or sound file opened on its own: WebKit's player takes the load over and reports this code.
         // The player is on screen, so the page counts as open.
         if ns.domain == "WebKitErrorDomain" && ns.code == 204 {
@@ -1067,6 +1091,9 @@ extension WebTab: WKNavigationDelegate, WKUIDelegate, WKDownloadDelegate {
         return (await policy(for: action), preferences)
     }
 
+    /// Addresses a tab can show. Every other kind belongs to another app.
+    private static let pageSchemes: Set<String> = ["http", "https", "about", "blob", "data", "file"]
+
     private func policy(for action: WKNavigationAction) async -> WKNavigationActionPolicy {
         guard let url = action.request.url else { return .cancel }
         // A mail account's sign-in page hands its answer to an address on this Mac. Kea takes it off the
@@ -1081,7 +1108,10 @@ extension WebTab: WKNavigationDelegate, WKUIDelegate, WKDownloadDelegate {
             // A tab coming back never sends a form again by itself (an order, a payment). It opens the
             // page's address instead, as it did before tabs kept their trail.
             if action.navigationType == .formResubmitted || action.request.httpMethod == "POST" {
-                Task { @MainActor [weak self] in self?.load(back) }
+                Task { @MainActor [weak self] in
+                    self?.load(back)
+                    self?.cameBack = true
+                }
                 return .cancel
             }
             comingBackAnswer = true
@@ -1091,9 +1121,12 @@ extension WebTab: WKNavigationDelegate, WKUIDelegate, WKDownloadDelegate {
             guard await Dialogs.sendAgain(for: self) else { return .cancel }
         }
         let scheme = url.scheme?.lowercased() ?? ""
-        if ["http", "https", "about", "blob", "data", "file"].contains(scheme) {
+        if Self.pageSchemes.contains(scheme) {
             // Block rules follow the site being opened: off where the user switched them off.
-            if action.targetFrame?.isMainFrame == true { AppModel.shared.adBlocker.apply(to: self, host: url.host) }
+            if action.targetFrame?.isMainFrame == true {
+                AppModel.shared.adBlocker.apply(to: self, host: url.host)
+                lastAddress = url
+            }
             // ⌘-click opens a link in a new tab behind this one.
             if action.navigationType == .linkActivated, action.modifierFlags.contains(.command), action.targetFrame?.isMainFrame == true {
                 browser?.newTab(url: url, select: action.modifierFlags.contains(.shift))
@@ -1111,19 +1144,10 @@ extension WebTab: WKNavigationDelegate, WKUIDelegate, WKDownloadDelegate {
             }
             return .allow
         }
-        // mailto:, tel: and app links go to the app that handles them, but only after a real click, and
-        // most ask first. kea:// links run routines and switch desks: web pages may not use them.
-        if action.navigationType == .linkActivated, scheme != "kea" {
-            // A mail link you clicked opens Kea's own Mail, when it has an account. Nothing is sent by it.
-            if scheme == "mailto", MailModel.shared.enabled, !MailModel.shared.accounts.isEmpty, !desk.isGhost {
-                browser?.showMail()
-                MailActions.write(mailto: url, from: MailModel.shared.accounts.first { $0.deskID == desk.id }?.id)
-                return .cancel
-            }
-            let origin = action.sourceFrame.securityOrigin
-            ExternalLinks.open(url, from: self, origin: ExternalLinks.Origin(scheme: origin.protocol, host: origin.host, port: origin.port),
-                               mainFrame: action.sourceFrame.isMainFrame)
-        }
+        // mailto:, tel: and app links go to the app that handles them. Some pages open theirs by script, not by a
+        // link: a meeting page, a sign-in page that hands you back. kea:// links run routines and switch desks:
+        // web pages may not use them.
+        ExternalLinks.open(action, from: self)
         return .cancel
     }
 
@@ -1186,11 +1210,27 @@ extension WebTab: WKNavigationDelegate, WKUIDelegate, WKDownloadDelegate {
         AppModel.shared.toast("The download failed: \(error.localizedDescription)")
     }
 
+    /// The page opened another app's link while you could not see it. You came to the tab: now it may ask.
+    private func askWaitingAppLink() {
+        Task { @MainActor [weak self] in
+            // A moment later: the page is still being put on screen.
+            try? await Task.sleep(for: .milliseconds(400))
+            guard let self, let waiting = self.waitingAppLink else { return }
+            self.waitingAppLink = nil
+            waiting()
+        }
+    }
+
     // target=_blank and window.open go to a new tab, unless the pop-up guard says it is an ad.
     func webView(_ webView: WKWebView, createWebViewWith configuration: WKWebViewConfiguration,
                  for action: WKNavigationAction, windowFeatures: WKWindowFeatures) -> WKWebView? {
         guard let browser else { return nil }
         let target = action.request.url.flatMap { $0.absoluteString.isEmpty ? nil : $0 }
+        // A new window for another app's link would stay empty: the app opens from this page instead.
+        if let scheme = target?.scheme?.lowercased(), !Self.pageSchemes.contains(scheme) {
+            ExternalLinks.open(action, from: self)
+            return nil
+        }
         if AppModel.shared.adBlocker.popupStop(in: self, target: target, frame: action.sourceFrame.securityOrigin.host) != nil {
             stoppedPopup(target)
             return nil

@@ -615,18 +615,38 @@ enum DebugTools {
             let got = await tab.webView.run("return Array.from(document.querySelectorAll('input')).map(i => i.value).join('|');").stringValue ?? ""
             return ToolOutput("page has: \(got)")
         case "external":
-            // What Kea does with a link to another app; asks are noted, never shown, in test runs.
+            // What Kea does with a link to another app; asks are noted, never shown, in test runs. "" tells what
+            // was asked since the last time; "clear" forgets it; "no" is a Cancel to the last question.
             guard let tab = app.browser.tab else { return ToolOutput("No tab") }
+            if value == "no" { tab.refusedApps.formUnion(ExternalLinks.askedKeys) }
             // "url|frame-host" acts as if the link was in an embedded frame from that host.
-            ExternalLinks.lastAsked = ""
             let parts = value.split(separator: "|", maxSplits: 1).map(String.init)
-            guard let link = URL(string: parts[0]) else { return ToolOutput("Bad link") }
-            if parts.count == 2 {
-                ExternalLinks.open(link, from: tab, origin: .init(scheme: "https", host: parts[1], port: 443), mainFrame: false)
-            } else {
-                ExternalLinks.open(link, from: tab)
+            if value.contains(":") {
+                guard let link = URL(string: parts[0]) else { return ToolOutput("Bad link") }
+                ExternalLinks.asked = []
+                if parts.count == 2 {
+                    ExternalLinks.open(link, from: tab, origin: .init(scheme: "https", host: parts[1], port: 443), mainFrame: false)
+                } else {
+                    ExternalLinks.open(link, from: tab)
+                }
             }
-            return ToolOutput("asked=\(ExternalLinks.lastAsked)")
+            let asked = ExternalLinks.asked
+            ExternalLinks.asked = []
+            ExternalLinks.askedKeys = []
+            return ToolOutput("tabs=\(app.browser.desk.tabs.count) asked=\(asked.count) \(asked)")
+        case "page_scheme":
+            // Light or dark: what the page is told, what it shows, and what the window around it is. "dark", "light"
+            // and "mac" act as if the Mac (this copy only) was set so.
+            switch value {
+            case "dark": NSApp.appearance = NSAppearance(named: .darkAqua)
+            case "light": NSApp.appearance = NSAppearance(named: .aqua)
+            case "mac": NSApp.appearance = nil
+            default: break
+            }
+            if !value.isEmpty { try? await Task.sleep(for: .milliseconds(500)) }
+            guard let tab = app.browser.tab else { return ToolOutput("No tab") }
+            let told = await tab.webView.run("return (matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light') + ' body=' + getComputedStyle(document.body).backgroundColor + ' root=' + getComputedStyle(document.documentElement).backgroundColor;").stringValue ?? "?"
+            return ToolOutput("told=\(told) around=\(tab.webView.superview?.superview?.effectiveAppearance.name.rawValue ?? "-") app=\(NSApp.effectiveAppearance.name.rawValue) look=\(PageScheme.look.map { "\($0)" } ?? "mac")")
         case "tab_sound":
             // "" says how the current tab sounds; "mute", "unmute" and "toggle" change it; "all" lists every tab.
             guard let tab = app.browser.tab else { return ToolOutput("No tab") }

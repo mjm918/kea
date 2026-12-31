@@ -471,6 +471,7 @@ struct BrowserRoot: View {
         .animation(theme.spring, value: theme)
         .onChange(of: browser.tab?.title, initial: true) { _, title in browser.window?.title = title ?? AppInfo.name }
         .onChange(of: theme.look.layout) { _, _ in browser.settlePanels() }
+        .onChange(of: theme.scheme, initial: true) { _, scheme in PageScheme.look = scheme }
         .onChange(of: app.host.registry.panels(.sidePanel).map(\.0.id)) { _, ids in
             // A plugin with an open panel was switched off.
             if let id = browser.leftPanel, !ids.contains(id) { browser.leftPanel = nil }

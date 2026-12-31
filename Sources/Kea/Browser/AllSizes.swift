@@ -47,6 +47,7 @@ extension BrowserModel {
                 view.customUserAgent = "Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Mobile/15E148 Safari/604.1"
             }
             view.navigationDelegate = self
+            PageScheme.follow(view)
             view.underPageBackgroundColor = .clear
             views[size.name] = view
             view.load(URLRequest(url: url))

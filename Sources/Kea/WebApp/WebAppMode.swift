@@ -173,6 +173,7 @@ enum WebAppInfo {
         webView.allowsMagnification = true
         webView.isInspectable = true
         super.init()
+        PageScheme.follow(webView)
         webView.navigationDelegate = self
         webView.uiDelegate = self
         watchers = [
