@@ -159,6 +159,14 @@ import Testing
             let here = NestWeb.restored(bad, from: own, back: held), again = SyncJSON.value(NestWeb.holding(here, back: held))!.serialized()
             #expect(here.arrows[0].text.contains(home) && !again.contains("192.168"), "\(trick)")
         }
+        // Nor when they make a picture out of a page that was held back.
+        var page = own
+        page.pieces[0] = NestPiece(.live, id: own.pieces[0].id, x: 0, y: 0, w: 300, h: 200, url: home, title: "Inbox (3)")
+        var turned = NestWeb.holding(page, back: held)
+        #expect(NestWeb.restored(turned, from: page, back: held).pieces[0].title == "Inbox (3)")
+        turned.pieces[0].kind = .picture
+        let after = NestWeb.restored(turned, from: page, back: held)
+        #expect(after.pieces[0].url.isEmpty && !SyncJSON.value(NestWeb.holding(after, back: held))!.serialized().contains("Inbox"))
         #expect(NestWeb.addresses(in: "xhttps://a.example/http://localhost:1/x.") == ["https://a.example/http://localhost:1/x", "http://localhost:1/x"])
         // What the owner lets out stays in the words.
         #expect(NestWeb.holding(own, back: held.filter { !$0.lowercased().contains("abcdef123") }).blocks[1].plain.contains("abcdef123"))

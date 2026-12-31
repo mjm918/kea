@@ -411,7 +411,8 @@ public enum NestWeb {
         }
         guard !addresses.isEmpty else { return out }
         for i in out.pieces.indices where out.pieces[i].url.isEmpty && out.pieces[i].title == hidden {
-            guard let mine = here[out.pieces[i].id], addresses.contains(mine.url) else { continue }
+            // Only into the same kind of piece: in another one the page's title would go out with the next change.
+            guard let mine = here[out.pieces[i].id], mine.kind == out.pieces[i].kind, addresses.contains(mine.url) else { continue }
             out.pieces[i].url = mine.url
             out.pieces[i].title = mine.title
             out.pieces[i].mark = mine.mark

@@ -535,9 +535,9 @@ final class NestLinkContent: NestContent {
         card.asked = piece.url
         // No icon is fetched from an address at home that somebody else put here.
         guard let url = URL(string: piece.url), !AppModel.shared.nests.sharing.isFromOthers(piece, in: owner.session.id) else { return }
-        let card = card
+        let card = card, keeps = !AppModel.shared.isGhost(owner.session.doc.desk)
         Task { @MainActor in
-            card.icon = await Favicons.icon(for: url)
+            card.icon = await Favicons.icon(for: url, keeps: keeps)
             card.needsDisplay = true
         }
     }

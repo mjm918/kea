@@ -759,6 +759,14 @@ enum Favicons {
         return URLSession(configuration: config)
     }()
 
+    /// The same for addresses out there: one that sends on to an address at home gets no answer.
+    private static let outside: URLSession = {
+        let config = URLSessionConfiguration.ephemeral
+        config.httpCookieStorage = nil
+        config.httpShouldSetCookies = false
+        return URLSession(configuration: config, delegate: NotHome(), delegateQueue: nil)
+    }()
+
     @MainActor private static var memory: [String: NSImage] = [:]
     @MainActor private static var folder: URL { AppModel.shared.supportDir.appendingPathComponent("Favicons", isDirectory: true) }
     @MainActor private static func file(_ host: String) -> URL { folder.appendingPathComponent(host.lowercased() + ".img") }
@@ -772,8 +780,9 @@ enum Favicons {
         memory[host.lowercased()] = NSImage(data: data)
     }
 
-    /// The best icon for a site: from memory, from disk, else its touch icon (large) or favicon.
-    @MainActor static func icon(for url: URL) async -> NSImage? {
+    /// The best icon for a site: from memory, from disk, else its touch icon (large) or favicon. With `keeps` off it
+    /// leaves nothing behind, as in Ghost Mode.
+    @MainActor static func icon(for url: URL, keeps: Bool = true) async -> NSImage? {
         guard let host = url.host?.lowercased() else { return nil }
         if let image = memory[host] { return image }
         if let data = try? Data(contentsOf: file(host)), let image = NSImage(data: data), image.isValid {
@@ -785,8 +794,9 @@ enum Favicons {
             guard let iconURL = URL(string: "\(scheme)://\(host)\(path)") else { continue }
             var request = URLRequest(url: iconURL)
             request.timeoutInterval = 8
-            if let (data, response) = try? await session.data(for: request), (response as? HTTPURLResponse)?.statusCode == 200,
+            if let (data, response) = try? await (NestWeb.isNear(url) ? session : outside).data(for: request), (response as? HTTPURLResponse)?.statusCode == 200,
                let image = NSImage(data: data), image.isValid {
+                guard keeps else { return image }
                 store(data, for: host)
                 memory[host] = image
                 return image
