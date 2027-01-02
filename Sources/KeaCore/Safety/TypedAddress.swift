@@ -15,28 +15,30 @@ public struct TypedAddress {
 
     /// What is in the box came from an address, also when it no longer reads as one.
     public private(set) var held = false
-    /// The address it came from. Kept when the box starts over: undo can bring pieces of it back.
-    private var origin = ""
-    /// What was in the box last, to tell an address just put there from one being cut up.
+    /// Everything the box showed while it was held. Undo and paste can bring any of it back.
+    private var seen: Set<String> = []
+    private static let room = 2000
+    /// What was in the box last, to tell a row just put there from a change you made.
     private var last = ""
 
     public init() {}
 
-    /// The box went from `before` to `now`. An address is let go of only when the box starts over, or when nothing but
-    /// the front of its site's name is left. Never by what the last key did: any end of a key looks like a front then.
+    /// The box went from `before` to `now`. Once held it stays so until the box starts over, and words typed after that
+    /// are words again. Something put in at one go is held when it was there before, or is a piece of it.
     public mutating func change(from before: String, to now: String) {
-        if !held || before != last {
-            // Something else was put in the box meanwhile: that decides.
-            if Self.isIn(before) { hold(before) } else if before != last { held = false }
-        }
+        if before != last { held = false }
+        if held || Self.isIn(before) { hold(before) }
         last = now
         if Self.isIn(now) {
-            if !held { hold(now) }
-        } else if now.count <= 1 || Self.site(of: origin).hasPrefix(now.lowercased()) {
-            held = false
-        } else if now.count > before.count + 1, origin.lowercased().contains(now.lowercased()) {
             held = true
+        } else if now.count <= 1 {
+            held = false
+        } else if !held {
+            let put = Self.put(into: before, toMake: now).lowercased()
+            held = seen.contains(now.lowercased()) || put.count > 1 && seen.contains { $0.contains(put) }
         }
+        // With no room to remember more, nothing is let go of any more.
+        if held || seen.count >= Self.room { hold(now) }
     }
 
     /// Words of your own that were put in the box, like the name of a note: they stay home like an address does.
@@ -45,17 +47,16 @@ public struct TypedAddress {
         last = words
     }
 
-    private mutating func hold(_ address: String) {
+    private mutating func hold(_ words: String) {
         held = true
-        origin = address
+        if words.count > 1, seen.count < Self.room { seen.insert(words.lowercased()) }
     }
 
-    /// The name of the site, when the text is one plain address and nothing else.
-    private static func site(of address: String) -> String {
-        guard isIn(address) else { return "" }
-        var name = Substring(address.lowercased())
-        for scheme in ["https://", "http://"] where name.hasPrefix(scheme) { name = name.dropFirst(scheme.count) }
-        guard !name.contains(where: { $0.isWhitespace || $0 == "@" }) else { return "" }
-        return String(name.prefix { !"/?#:".contains($0) })
+    /// The part of `now` that was not in `before`: what was typed or pasted.
+    private static func put(into before: String, toMake now: String) -> String {
+        let front = zip(before, now).prefix { $0 == $1 }.count
+        let rest = now.dropFirst(front)
+        let back = zip(before.dropFirst(front).reversed(), rest.reversed()).prefix { $0 == $1 }.count
+        return String(rest.dropLast(back)).trimmingCharacters(in: .whitespaces)
     }
 }

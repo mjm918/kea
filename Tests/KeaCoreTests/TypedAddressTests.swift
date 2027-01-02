@@ -22,15 +22,6 @@ struct TypedAddressTests {
         #expect(held("see example.com/a?key=abc", "see", "key") == [true, true])
     }
 
-    @Test func anotherAddressPickedMeanwhile() {
-        var address = TypedAddress()
-        address.change(from: "token.example/a", to: "token.example/")
-        // Now a row is picked, and cut up: "token" is a piece of this one, not the front of the first site's name.
-        address.change(from: "other.example/x?token", to: "other.examplex?token")
-        address.change(from: "other.examplex?token", to: "token")
-        #expect(address.held)
-    }
-
     @Test func aNameOfYourOwnStaysHomeToo() {
         var address = TypedAddress()
         address.keep("Garden")
@@ -51,12 +42,22 @@ struct TypedAddressTests {
     @Test func startingOverIsWordsAgain() {
         #expect(held("example.com/reset?key=abc", "k", "ke", "kea") == [false, false, false])
         #expect(held("example.com/reset?key=abc", "", "kea") == [false, false])
-        // Undo brings a piece of it back.
-        #expect(held("example.com/reset?key=abc", "key=abc", "", "key=abc") == [true, false, true])
+        #expect(held("", "y", "yo", "you", "youtube.com", "youtube.com/w", "youtube.com/wa", "") == [false, false, false, false, true, true, false])
     }
 
-    @Test func deletingBackToTheSiteIsWordsAgain() {
-        #expect(held("example.com/re", "example.com/r", "example.com/", "example.com", "example", "examples") == [true, true, false, false, false])
-        #expect(held("", "y", "yo", "you", "youtube.com", "youtube.com/w", "youtube.com/wa") == [false, false, false, false, true, true])
+    @Test func undoBringsItBackHeld() {
+        #expect(held("example.com/reset?key=abc", "key=abc", "", "key=abc") == [true, false, true])
+        // After longer words, and to a piece that was cut up before.
+        #expect(held("example.com/reset?key=abc", "key=abc", "key=ab", "", "garden birds", "key=ab", "key=abc") == [true, true, false, false, true, true])
+        // Typed letter by letter.
+        #expect(held("example.com/", "example.com/k", "example.com/ke", "example.com/key", "", "key") == [true, true, true, false, true])
+    }
+
+    @Test func aPieceOfItPastedIsHeld() {
+        #expect(held("example.com/reset?key=abc", "", "my ", "my key=abc") == [false, false, true])
+        #expect(held("example.com/reset?key=abc", "", "garden birds") == [false, false])
+        // One address over another: pieces of both are known.
+        #expect(held("example.com/reset?key=abc", "other.example/x?code=77", "", "code=77") == [true, false, true])
+        #expect(held("example.com/reset?key=abc", "other.example/x?code=77", "", "key=abc") == [true, false, true])
     }
 }
