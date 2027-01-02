@@ -17,6 +17,8 @@ import SwiftUI
     private(set) var deleting = false
     /// What the box shows for the row picked with ↑ and ↓, in place of the words typed. Nil shows those.
     private(set) var shown: String?
+    /// What is in the box came from an address. It stays on this device, also while you change it.
+    @ObservationIgnored private var holdsAddress = false
 
     @ObservationIgnored private var raw = ""
     @ObservationIgnored private var text = ""
@@ -65,7 +67,11 @@ import SwiftUI
     /// `before` is what the box showed until this key, when that was not the words typed.
     func type(_ typed: String, after before: String? = nil, in browser: BrowserModel) {
         let app = AppModel.shared
-        if before != nil || typed != raw { deleting = typed.count < (before ?? raw).count; shown = nil }
+        if before != nil || typed != raw {
+            deleting = typed.count < (before ?? raw).count
+            holdsAddress = TypedAddress.isLeft(in: typed, of: before ?? raw, heldOne: holdsAddress)
+            shown = nil
+        }
         raw = typed
         let new = typed.trimmingCharacters(in: .whitespaces)
         let profile = browser.offeredProfile
@@ -94,7 +100,7 @@ import SwiftUI
 
         // Suggestions for other words do not stay, only those for the word being typed.
         if !(new.hasPrefix(suggestedFor) || suggestedFor.hasPrefix(new)) || new.count < 2 { suggestions = [] }
-        guard new.count >= 2, Self.suggests(in: browser) else { suggestions = []; suggesting = false; return }
+        guard new.count >= 2, !holdsAddress, Self.suggests(in: browser) else { suggestions = []; suggesting = false; return }
         suggesting = true
         looking.append(Task { [weak self] in
             try? await Task.sleep(for: .milliseconds(140))

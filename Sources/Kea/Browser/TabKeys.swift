@@ -50,13 +50,17 @@ enum TabKeys {
             const on = !!el && el !== document.body && el !== document.documentElement;
             let deep = el;
             while (deep && deep.shadowRoot && deep.shadowRoot.activeElement) deep = deep.shadowRoot.activeElement;
-            // A part a page made itself may hide its text box: it counts as one.
+            // A part a page made itself may hide its text box, and so may a frame: both count as one.
             const typing = on && (deep.isContentEditable || deep.localName === 'textarea' || deep.localName.includes('-')
+              || /^(iframe|frame|embed|object)$/.test(deep.localName)
               || (deep.localName === 'input' && !/^(button|submit|reset|checkbox|radio|range|color|file|image)$/.test(deep.type)));
             window.webkit.messageHandlers.kea.postMessage({type: 'focus', on, typing});
           };
           document.addEventListener('focusin', send, true);
           document.addEventListener('focusout', () => setTimeout(send, 0), true);
+          // Going into a frame, the page only hears that it lost the keyboard itself.
+          window.addEventListener('blur', () => setTimeout(send, 0));
+          window.addEventListener('focus', () => setTimeout(send, 0));
         })();
         """
 

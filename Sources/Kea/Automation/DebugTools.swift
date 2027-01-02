@@ -342,7 +342,7 @@ enum DebugTools {
                 slowest = max(slowest, Date().timeIntervalSince(start))
                 try? await Task.sleep(for: .milliseconds(90))
             }
-            return ToolOutput("slowest key \(Int(slowest * 1000)) ms, box=\((window.firstResponder as? NSTextView)?.string ?? "-"), caret=\((window.firstResponder as? NSTextView).map { "\($0.selectedRange().location)+\($0.selectedRange().length)" } ?? "-"), page=\(app.browser.tab?.url?.absoluteString ?? "start"), marked=\(BarPick.marked)")
+            return ToolOutput("slowest key \(Int(slowest * 1000)) ms, box=\((window.firstResponder as? NSTextView)?.string ?? "-"), caret=\((window.firstResponder as? NSTextView).map { "\($0.selectedRange().location)+\($0.selectedRange().length)" } ?? "-"), typing=\(app.browser.tab?.pageTyping ?? false), page=\(app.browser.tab?.url?.absoluteString ?? "start"), marked=\(BarPick.marked)")
         case "history_speed":
             guard let store = app.history else { return .error("No history") }
             let clock = ContinuousClock()

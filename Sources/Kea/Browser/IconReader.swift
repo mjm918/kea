@@ -19,16 +19,25 @@ import WebKit
         return Icon(image: image, data: made)
     }
 
-    /// An icon made of pixels. Only the readers for those are asked, never the one for drawings.
+    /// An icon made of pixels. Only the readers for those are asked, never the one for drawings. A file can hold the
+    /// icon in several sizes, and a small file can name huge ones: each is measured before it is opened.
     private static func picture(_ data: Data) -> NSImage? {
-        guard let source = CGImageSourceCreateWithData(data as CFData, nil), CGImageSourceGetCount(source) > 0,
-              let facts = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any],
-              let wide = facts[kCGImagePropertyPixelWidth] as? Int, let high = facts[kCGImagePropertyPixelHeight] as? Int,
-              (1...4096).contains(wide), (1...4096).contains(high) else { return nil }
-        let sizes = NSBitmapImageRep.imageReps(with: data)
-        guard let largest = sizes.max(by: { $0.pixelsWide < $1.pixelsWide }) else { return nil }
-        let image = NSImage(size: largest.size)
-        image.addRepresentations(sizes)
+        guard let source = CGImageSourceCreateWithData(data as CFData, nil) else { return nil }
+        // One of each size, the one with most colours. Of a moving icon that is where it starts.
+        var best: [Int: (index: Int, depth: Int, pixels: Int)] = [:]
+        for index in 0..<min(CGImageSourceGetCount(source), 32) {
+            guard let facts = CGImageSourceCopyPropertiesAtIndex(source, index, nil) as? [CFString: Any],
+                  let wide = facts[kCGImagePropertyPixelWidth] as? Int, let high = facts[kCGImagePropertyPixelHeight] as? Int else { continue }
+            guard (1...4096).contains(wide), (1...4096).contains(high) else { return nil }
+            let depth = facts[kCGImagePropertyDepth] as? Int ?? 0
+            if let known = best[wide], known.depth >= depth { continue }
+            best[wide] = (index, depth, wide * high)
+        }
+        guard best.values.reduce(0, { $0 + $1.pixels }) <= 4096 * 4096 else { return nil }
+        let made = best.values.compactMap { CGImageSourceCreateImageAtIndex(source, $0.index, nil) }
+        guard let largest = made.max(by: { $0.width < $1.width }) else { return nil }
+        let image = NSImage(size: NSSize(width: largest.width, height: largest.height))
+        image.addRepresentations(made.map { NSBitmapImageRep(cgImage: $0) })
         return image
     }
 

@@ -1,4 +1,5 @@
 import Foundation
+import KeaCore
 
 /// Search suggestions from the search engine the user picked, as Safari and Chrome show them.
 /// What is typed goes to that engine only, without cookies. Off in Settings › General.
@@ -17,7 +18,7 @@ enum SearchSuggestions {
     /// Up to `limit` suggestions. Nothing for addresses, or when the engine does not answer quickly.
     static func fetch(_ text: String, searchTemplate: String, limit: Int = 4) async -> [String] {
         let query = text.trimmingCharacters(in: .whitespaces)
-        guard !query.isEmpty, query.count < 120, !query.contains("://"),
+        guard !query.isEmpty, query.count < 120, !TypedAddress.isIn(query),
               let endpoint = endpoint(for: searchTemplate),
               let words = query.addingPercentEncoding(withAllowedCharacters: .urlQueryValueAllowed),
               let url = URL(string: endpoint.replacingOccurrences(of: "%s", with: words)) else { return [] }
