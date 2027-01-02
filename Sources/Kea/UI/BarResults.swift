@@ -17,8 +17,10 @@ import SwiftUI
     private(set) var deleting = false
     /// What the box shows for the row picked with ↑ and ↓, in place of the words typed. Nil shows those.
     private(set) var shown: String?
-    /// What is in the box came from an address. It stays on this device, also while you change it.
-    @ObservationIgnored private var holdsAddress = false
+    /// An address in the box stays on this device, also while you change it.
+    @ObservationIgnored private var address = TypedAddress()
+    /// The box shows a name, like that of a note or a tab, and not an address or a search.
+    @ObservationIgnored private var showsName = false
 
     @ObservationIgnored private var raw = ""
     @ObservationIgnored private var text = ""
@@ -53,6 +55,7 @@ import SwiftUI
     func show(_ picked: String?, in rows: [BarRow]) {
         let index = BarPick.index(picked, in: rows)
         shown = index > 0 ? rows[index].words : nil
+        showsName = index > 0 && rows[index].fill == nil
     }
 
     /// Makes sure what is here is for the words in the field now: ↩ may come right behind the last letter.
@@ -69,7 +72,8 @@ import SwiftUI
         let app = AppModel.shared
         if before != nil || typed != raw {
             deleting = typed.count < (before ?? raw).count
-            holdsAddress = TypedAddress.isLeft(in: typed, of: before ?? raw, heldOne: holdsAddress)
+            if let shown, showsName { address.keep(shown) }
+            address.change(from: before ?? raw, to: typed)
             shown = nil
         }
         raw = typed
@@ -100,7 +104,7 @@ import SwiftUI
 
         // Suggestions for other words do not stay, only those for the word being typed.
         if !(new.hasPrefix(suggestedFor) || suggestedFor.hasPrefix(new)) || new.count < 2 { suggestions = [] }
-        guard new.count >= 2, !holdsAddress, Self.suggests(in: browser) else { suggestions = []; suggesting = false; return }
+        guard new.count >= 2, !address.held, Self.suggests(in: browser) else { suggestions = []; suggesting = false; return }
         suggesting = true
         looking.append(Task { [weak self] in
             try? await Task.sleep(for: .milliseconds(140))
@@ -199,7 +203,7 @@ struct BarRow: Identifiable {
 
         // What the search engine suggests for the words so far.
         for words in found.suggestions where words.lowercased() != needle {
-            rows.append(BarRow(id: "suggest-" + words, group: "Search Suggestions", symbol: "magnifyingglass", title: words) {
+            rows.append(BarRow(id: "suggest-" + words, group: "Search Suggestions", symbol: "magnifyingglass", title: words, fill: words) {
                 // Always a search, even when the words look like a site name.
                 guard let query = words.addingPercentEncoding(withAllowedCharacters: .urlQueryValueAllowed),
                       let url = URL(string: app.settings.searchTemplate.replacingOccurrences(of: "%s", with: query)) else { return }

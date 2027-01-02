@@ -10,22 +10,53 @@ struct TypedAddressTests {
     @Test(arguments: ["", "you", "youtube.com", "example.com", "kea browser", "and/or", "24/7 shop", "what is 1.5", "node.js", "is it true?", "c#"])
     func words(text: String) { #expect(!TypedAddress.isIn(text)) }
 
-    @Test func aPickedAddressStaysHomeWhileItIsChanged() {
-        let picked = "example.com/reset?key=abc"
-        var held = false, before = picked
-        // Cut up until nothing in it reads as an address any more.
-        for now in ["example.com/reset?key=ab", "examplecom/reset?key=ab", "key=ab", "key=ab and more"] {
-            held = TypedAddress.isLeft(in: now, of: before, heldOne: held)
-            #expect(held, "\(now)")
-            before = now
-        }
-        // Starting over is typing words again.
-        #expect(!TypedAddress.isLeft(in: "k", of: before, heldOne: held))
+    /// Is it held after the box showed all of these, one after the other?
+    private func held(_ shown: String...) -> [Bool] {
+        var address = TypedAddress()
+        return zip(shown, shown.dropFirst()).map { address.change(from: $0, to: $1); return address.held }
+    }
+
+    @Test func aPickedAddressStaysHomeWhileItIsCutUp() {
+        #expect(held("example.com/reset?key=abc", "example.com/reset?key=ab", "examplecom/reset?key=ab", "key=ab", "key=a", "key=", "key", "key and more") == Array(repeating: true, count: 7))
+        #expect(held("https://example.com/a?key=abc", "ttps//examplecom/a?key=abc", "abc", "ab") == [true, true, true])
+        #expect(held("see example.com/a?key=abc", "see", "key") == [true, true])
+    }
+
+    @Test func anotherAddressPickedMeanwhile() {
+        var address = TypedAddress()
+        address.change(from: "token.example/a", to: "token.example/")
+        // Now a row is picked, and cut up: "token" is a piece of this one, not the front of the first site's name.
+        address.change(from: "other.example/x?token", to: "other.examplex?token")
+        address.change(from: "other.examplex?token", to: "token")
+        #expect(address.held)
+    }
+
+    @Test func aNameOfYourOwnStaysHomeToo() {
+        var address = TypedAddress()
+        address.keep("Garden")
+        address.change(from: "Garden", to: "Garde")
+        #expect(address.held)
+        address.change(from: "Garde", to: "")
+        address.change(from: "", to: "tulips")
+        #expect(!address.held)
+    }
+
+    @Test func aPickedSuggestionIsWords() {
+        var address = TypedAddress()
+        address.change(from: "example.com/a?key=abc", to: "example.com/a?key=ab")
+        address.change(from: "garden birds", to: "garden bird")
+        #expect(!address.held)
+    }
+
+    @Test func startingOverIsWordsAgain() {
+        #expect(held("example.com/reset?key=abc", "k", "ke", "kea") == [false, false, false])
+        #expect(held("example.com/reset?key=abc", "", "kea") == [false, false])
+        // Undo brings a piece of it back.
+        #expect(held("example.com/reset?key=abc", "key=abc", "", "key=abc") == [true, false, true])
     }
 
     @Test func deletingBackToTheSiteIsWordsAgain() {
-        #expect(TypedAddress.isLeft(in: "example.com/r", of: "example.com/re", heldOne: true))
-        #expect(!TypedAddress.isLeft(in: "example.com", of: "example.com/", heldOne: true))
-        #expect(!TypedAddress.isLeft(in: "youtube", of: "youtub", heldOne: false))
+        #expect(held("example.com/re", "example.com/r", "example.com/", "example.com", "example", "examples") == [true, true, false, false, false])
+        #expect(held("", "y", "yo", "you", "youtube.com", "youtube.com/w", "youtube.com/wa") == [false, false, false, false, true, true])
     }
 }
