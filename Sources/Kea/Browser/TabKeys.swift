@@ -41,13 +41,19 @@ enum TabKeys {
         batch = nil
     }
 
-    /// Notes whether something in the page has focus (a box, a button tabbed to), so ⌘Z and ⇧Tab stay the page's.
+    /// Notes whether something in the page has focus (a box, a button tabbed to), so ⌘Z and ⇧Tab stay the page's,
+    /// and whether it is a box you type in.
     static let focusScript = """
         (() => {
           const send = () => {
             const el = document.activeElement;
             const on = !!el && el !== document.body && el !== document.documentElement;
-            window.webkit.messageHandlers.kea.postMessage({type: 'focus', on});
+            let deep = el;
+            while (deep && deep.shadowRoot && deep.shadowRoot.activeElement) deep = deep.shadowRoot.activeElement;
+            // A part a page made itself may hide its text box: it counts as one.
+            const typing = on && (deep.isContentEditable || deep.localName === 'textarea' || deep.localName.includes('-')
+              || (deep.localName === 'input' && !/^(button|submit|reset|checkbox|radio|range|color|file|image)$/.test(deep.type)));
+            window.webkit.messageHandlers.kea.postMessage({type: 'focus', on, typing});
           };
           document.addEventListener('focusin', send, true);
           document.addEventListener('focusout', () => setTimeout(send, 0), true);

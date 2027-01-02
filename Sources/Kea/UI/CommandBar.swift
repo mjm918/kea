@@ -16,12 +16,12 @@ struct CommandBar: View {
     var body: some View {
         @Bindable var bound = browser
         let rows = makeRows(browser.commandBarText)
-        let rest = completionRest(found.top)
+        let rest = BarPick.index(picked, in: rows) == 0 ? completionRest(found.top) : ""
         let shape = RoundedRectangle(cornerRadius: 18, style: .continuous)
         VStack(spacing: 0) {
             HStack(spacing: 12) {
                 Image(systemName: "magnifyingglass").font(.system(size: 16, weight: .medium)).foregroundStyle(theme.ink.opacity(0.7))
-                TextField("Search, open a site, run a command or ask", text: $bound.commandBarText)
+                TextField("Search, open a site, run a command or ask", text: found.box($bound.commandBarText, picked: $picked, in: browser))
                     .textFieldStyle(.plain)
                     .font(.system(size: theme.size + 4))
                     .focused($focused)
@@ -83,6 +83,8 @@ struct CommandBar: View {
             picked = nil
             found.type(new, in: browser)
         }
+        // The box shows the row you are on, as other browsers do: ↩ opens it, typing goes on from it.
+        .onChange(of: picked) { _, new in found.show(new, in: current()) }
         .onKeyPress(.downArrow) { picked = BarPick.moved(picked, by: 1, in: current()); return .handled }
         .onKeyPress(.upArrow) { picked = BarPick.moved(picked, by: -1, in: current()); return .handled }
         .onKeyPress(.escape) { browser.commandBarOpen = false; return .handled }
@@ -110,9 +112,9 @@ struct CommandBar: View {
         return makeRows(browser.commandBarText)
     }
 
-    /// Takes the dimmed rest of the address, if there is one.
+    /// Takes the dimmed rest of the address, if there is one. It belongs to the first row.
     private func complete() -> Bool {
-        found.catchUp(with: browser.commandBarText, in: browser)
+        guard BarPick.index(picked, in: current()) == 0 else { return false }
         let rest = completionRest(found.top)
         browser.commandBarText += rest
         return !rest.isEmpty
@@ -129,7 +131,7 @@ struct CommandBar: View {
         let text = browser.commandBarText.trimmingCharacters(in: .whitespaces)
         let row = BarPick.row(picked, in: current())
         if ask, canAsk {
-            let question = row?.ask ?? text
+            let question = row?.ask ?? found.shown ?? text
             guard !question.isEmpty else { return }
             browser.commandBarOpen = false
             browser.showPanel(Builtins.assistantPanel)

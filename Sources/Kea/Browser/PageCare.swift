@@ -14,6 +14,21 @@ enum Hidden {
         unsafeBitCast(method_getImplementation(method), to: Call.self)(object, call, on)
         return true
     }
+
+    /// Reads a yes/no value, such as `_isRedirect`. False when this WebKit does not have it.
+    static func isOn(_ object: NSObject, _ name: String) -> Bool {
+        object.responds(to: NSSelectorFromString(name)) && object.value(forKey: name) as? Bool == true
+    }
+
+    /// Reads an object, such as `_mainFrameNavigation`. Nil when this WebKit does not have it.
+    static func object(_ object: NSObject, _ name: String) -> AnyObject? {
+        object.responds(to: NSSelectorFromString(name)) ? object.value(forKey: name) as AnyObject? : nil
+    }
+
+    /// Reads an address, such as `_originalURL`. Nil when this WebKit does not have it.
+    static func url(_ object: NSObject, _ name: String) -> URL? {
+        object.responds(to: NSSelectorFromString(name)) ? object.value(forKey: name) as? URL : nil
+    }
 }
 
 // MARK: - A page that stopped

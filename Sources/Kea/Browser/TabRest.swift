@@ -129,6 +129,7 @@ extension WebTab {
         hasVideo = false
         castable = false
         pageFocused = false
+        pageTyping = false
         browser?.tabChanged(self)
     }
 }

@@ -247,7 +247,8 @@ enum PageScripts {
     """#
 
     /// Reports things that failed to load and things that point at blocked hosts, so the app can count them.
-    /// Tells Kea what was pressed, so a new window the page opens right after can be judged (`PopupGuard`).
+    /// Tells Kea what was pressed, so a new window (`PopupGuard`) or another app (`AppLinkRule`) the page opens right
+    /// after can be judged.
     /// Runs in every frame, in Kea's own world, before the page's scripts: the page cannot change what it says.
     /// It reads only shape and kind (a link, a video, something to see or not), never words or values.
     static let pressWatch = #"""
@@ -268,8 +269,21 @@ enum PageScripts {
         const a = parts[3];
         return a.endsWith('%') ? parseFloat(a) / 100 : parseFloat(a);
       }
+      // One press sends several events. The first one starts it: the mouse button going down, or the click WebKit makes
+      // of a key or of a press by VoiceOver. A click on a label makes a second one like that, right after the first.
+      let counted = false, at = 0;
+      function part(e) {
+        const now = Date.now(), fresh = !counted || now - at > 1000;
+        if (e.type === 'keydown') { if (e.repeat) at = now; else counted = false; return ''; }
+        at = now;
+        const made = e.type === 'click' && e.detail === 0;
+        if (made && !fresh) return '';
+        if (made || e.type === 'pointerdown') { counted = true; return 'start'; }
+        return 'more';
+      }
       function note(e) {
         if (!e.isTrusted) return;
+        const which = part(e);
         const key = e.type === 'keydown';
         if (key && e.key !== 'Enter' && e.key !== ' ') return;
         try {
@@ -354,7 +368,8 @@ enum PageScripts {
               if (w > 0 && h > 0 && w * h >= 0.5 * vw * vh) { player = true; break; }
             }
           }
-          kea.postMessage({ type: 'press', link: link, seen: !!seen, player: !!player, control: (!!control && !isBig(control)) || !!surface, big: !!big, fills: !!fills });
+          kea.postMessage({ type: 'press', link: link, seen: !!seen, player: !!player, control: (!!control && !isBig(control)) || !!surface, big: !!big, fills: !!fills,
+                             part: which, key: e.type === 'click' && e.detail === 0 });
         } catch (err) {}
       }
       for (const type of ['pointerdown', 'mousedown', 'mouseup', 'click', 'auxclick', 'keydown']) window.addEventListener(type, note, true);

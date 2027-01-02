@@ -998,7 +998,7 @@ struct StartPage: View {
             VStack(alignment: .leading, spacing: 0) {
                 HStack(spacing: 12) {
                     Image(systemName: "magnifyingglass").font(.system(size: 17, weight: .semibold)).foregroundStyle(theme.ink.opacity(0.55))
-                    TextField("Search, open a site, or ask…", text: $text)
+                    TextField("Search, open a site, or ask…", text: found.box($text, picked: $picked, in: browser))
                         .textFieldStyle(.plain)
                         .font(.system(size: theme.size + 5, design: .rounded))
                         .foregroundStyle(theme.ink)
@@ -1013,7 +1013,8 @@ struct StartPage: View {
                         .onKeyPress(.upArrow) { move(-1) }
                         .onKeyPress(.escape) {
                             guard !text.trimmingCharacters(in: .whitespaces).isEmpty else { return .ignored }
-                            if listAway { text = "" } else { listAway = true }
+                            // The list goes, and with it what it had put in the box: your own words come back.
+                            if listAway { text = "" } else { listAway = true; picked = nil }
                             return .handled
                         }
                 }
@@ -1089,6 +1090,8 @@ struct StartPage: View {
             listAway = false
             found.type(new, in: browser)
         }
+        // The box shows the row you are on, as other browsers do: ↩ opens it, typing goes on from it.
+        .onChange(of: picked) { _, new in found.show(new, in: current(share)) }
         // The same box on a desk of another profile offers that profile's pages.
         .onChange(of: browser.offeredProfile) { picked = nil; found.catchUp(with: text, in: browser) }
         // Whenever this page shows, typing goes straight into the box: a new tab, a tab you come back to,
@@ -1159,7 +1162,7 @@ struct StartPage: View {
 
     /// ⌘↩: the Assistant answers.
     private func ask() {
-        let question = text.trimmingCharacters(in: .whitespaces)
+        let question = (found.shown ?? text).trimmingCharacters(in: .whitespaces)
         guard !question.isEmpty else { return }
         browser.showPanel(Builtins.assistantPanel)
         if app.canAsk { app.assistant.send(question); text = "" }

@@ -15,6 +15,8 @@ import SwiftUI
     private(set) var suggesting = false
     /// Set while the user deletes, so the address is not completed again under them.
     private(set) var deleting = false
+    /// What the box shows for the row picked with ↑ and ↓, in place of the words typed. Nil shows those.
+    private(set) var shown: String?
 
     @ObservationIgnored private var raw = ""
     @ObservationIgnored private var text = ""
@@ -32,6 +34,25 @@ import SwiftUI
         return settings.searchSuggestions && !browser.ghost && SearchSuggestions.endpoint(for: settings.searchTemplate) != nil
     }
 
+    /// The words in the box. With a row picked these are the row's, and the list stays the one for the words typed.
+    /// Changing them is typing again, from what the box shows.
+    func box(_ typed: Binding<String>, picked: Binding<String?>, in browser: BrowserModel) -> Binding<String> {
+        Binding { self.shown ?? typed.wrappedValue } set: { new in
+            // The field also hands back its words unchanged, when ↩ is pressed or it loses the keyboard.
+            let before = self.shown ?? typed.wrappedValue
+            guard new != before else { return }
+            picked.wrappedValue = nil
+            self.type(new, after: before, in: browser)
+            typed.wrappedValue = new
+        }
+    }
+
+    /// Puts the words of the picked row in the box. The first row is where you start, with your own words.
+    func show(_ picked: String?, in rows: [BarRow]) {
+        let index = BarPick.index(picked, in: rows)
+        shown = index > 0 ? rows[index].words : nil
+    }
+
     /// Makes sure what is here is for the words in the field now: ↩ may come right behind the last letter.
     func catchUp(with typed: String, in browser: BrowserModel) {
         if typed != raw || profile != browser.offeredProfile { type(typed, in: browser) }
@@ -40,9 +61,11 @@ import SwiftUI
     /// Looks for what fits `typed`. The site to complete is there at once; history follows a moment after typing
     /// stops, and the search engine after that. What was found for the letters before stays until then: a list
     /// that empties at every key never gets read by someone who types fast.
-    func type(_ typed: String, in browser: BrowserModel) {
+    ///
+    /// `before` is what the box showed until this key, when that was not the words typed.
+    func type(_ typed: String, after before: String? = nil, in browser: BrowserModel) {
         let app = AppModel.shared
-        deleting = typed.count < raw.count
+        if before != nil || typed != raw { deleting = typed.count < (before ?? raw).count; shown = nil }
         raw = typed
         let new = typed.trimmingCharacters(in: .whitespaces)
         let profile = browser.offeredProfile
@@ -95,7 +118,11 @@ struct BarRow: Identifiable {
     var meta: String?
     /// A question for the Assistant: ⌘↩ and ↩ both ask it.
     var ask: String?
+    /// What the box shows when the row is picked with the keys: an address or a search. Nil shows the title.
+    var fill: String?
     var run: @MainActor () -> Void
+
+    var words: String { fill ?? title }
 
     /// Where to go for what was typed: the site you use most, the address or search itself, open tabs, pages you
     /// saw before and what the search engine suggests. In this order, because what comes late goes last: rows
@@ -117,14 +144,14 @@ struct BarRow: Identifiable {
         func addTyped() {
             guard let url else { return }
             rows.append(BarRow(id: "go", group: rows.isEmpty ? "Open" : "Top Hit", symbol: isSearch ? "magnifyingglass" : "globe",
-                               title: isSearch ? "Search for “\(text)”" : "Go to \(exact ? text : url.host ?? text)", meta: rows.isEmpty ? "↩" : nil) { browser.open(text) })
+                               title: isSearch ? "Search for “\(text)”" : "Go to \(exact ? text : url.host ?? text)", meta: rows.isEmpty ? "↩" : nil, fill: raw) { browser.open(text) })
         }
         if exact { addTyped() }
 
         // The site you go to most that starts with what you typed: ↩ opens it.
         let top = found.deleting ? nil : found.top
         if let top {
-            rows.append(BarRow(id: "top-" + top.url, group: "Top Hit", symbol: "globe", title: top.title.isEmpty ? top.address : top.title, meta: top.address) {
+            rows.append(BarRow(id: "top-" + top.url, group: "Top Hit", symbol: "globe", title: top.title.isEmpty ? top.address : top.title, meta: top.address, fill: top.address) {
                 guard let url = URL(string: top.url) else { return }
                 if browser.tab == nil { browser.newTab(url: url) } else { browser.tab?.load(url) }
             })
@@ -156,7 +183,8 @@ struct BarRow: Identifiable {
             let host = URL(string: hit.url)?.host?.replacingOccurrences(of: "www.", with: "") ?? hit.url
             let snippet = hit.snippet.replacingOccurrences(of: "⟨", with: "").replacingOccurrences(of: "⟩", with: "")
             rows.append(BarRow(id: "history-" + hit.url, group: "History", symbol: "clock", title: hit.title.isEmpty ? host : hit.title,
-                               meta: snippet.isEmpty ? host + " · " + hit.time.formatted(.relative(presentation: .named)) : snippet) {
+                               meta: snippet.isEmpty ? host + " · " + hit.time.formatted(.relative(presentation: .named)) : snippet,
+                               fill: Navigation.short(hit.url, search: app.settings.searchTemplate)) {
                 guard let url = URL(string: hit.url) else { return }
                 // An empty tab is there to be used; a page you are on stays.
                 if let tab = browser.tab, tab.isStartPage { tab.load(url) } else { browser.newTab(url: url) }
@@ -185,7 +213,8 @@ struct BarRow: Identifiable {
     @MainActor static func forTab(_ tab: WebTab, desk: Desk, in browser: BrowserModel) -> BarRow {
         let agents = AppModel.shared.agents
         let working = agents.session != nil && tab.id == agents.workingTabID ? "\(agents.session ?? "Agent") working · " : ""
-        return BarRow(id: "tab-" + tab.id, group: "Tabs", favicon: tab, title: tab.title, meta: working + desk.name) { browser.select(tab) }
+        let address = tab.isStartPage ? nil : tab.url.map { Navigation.short($0.absoluteString, search: AppModel.shared.settings.searchTemplate) }
+        return BarRow(id: "tab-" + tab.id, group: "Tabs", favicon: tab, title: tab.title, meta: working + desk.name, fill: address) { browser.select(tab) }
     }
 }
 

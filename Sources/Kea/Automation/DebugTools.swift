@@ -316,14 +316,14 @@ enum DebugTools {
             return ToolOutput(BarRow.places(parts.last ?? "", found: finder, in: app.browser, tabs: 4, allTabs: parts.first == "command")
                 .filter { $0.group != "Search Suggestions" }.map { "\($0.group): \($0.title) · \($0.meta ?? "")" }.joined(separator: "\n"))
         case "field":
-            // Types into the box that has the focus, as keys do: "type:words" one letter at a time, "key:down|up|return|esc|delete".
+            // Types into the box that has the focus, as keys do: "type:words" one letter at a time, "key:down|up|return|esc|delete|ask" (ask is ⌘↩).
             guard let window = app.browser.window else { return .error("No window") }
             let parts = value.split(separator: ":", maxSplits: 1).map(String.init)
             let keys: [(String, UInt16)] = parts.first == "type" ? (parts.last ?? "").map { (String($0), 0) } : {
                 switch parts.last {
                 case "down": [("\u{F701}", 125)]
                 case "up": [("\u{F700}", 126)]
-                case "return": [("\r", 36)]
+                case "return", "ask": [("\r", 36)]
                 case "tab": [("\t", 48)]
                 case "right": [("\u{F703}", 124)]
                 case "esc": [("\u{1B}", 53)]
@@ -334,7 +334,7 @@ enum DebugTools {
             for (chars, code) in keys {
                 let start = Date()
                 for type in [NSEvent.EventType.keyDown, .keyUp] {
-                    if let event = NSEvent.keyEvent(with: type, location: .zero, modifierFlags: [], timestamp: ProcessInfo.processInfo.systemUptime,
+                    if let event = NSEvent.keyEvent(with: type, location: .zero, modifierFlags: parts == ["key", "ask"] ? .command : [], timestamp: ProcessInfo.processInfo.systemUptime,
                                                     windowNumber: window.windowNumber, context: nil, characters: chars,
                                                     charactersIgnoringModifiers: chars, isARepeat: false, keyCode: code) { window.sendEvent(event) }
                 }
@@ -342,7 +342,7 @@ enum DebugTools {
                 slowest = max(slowest, Date().timeIntervalSince(start))
                 try? await Task.sleep(for: .milliseconds(90))
             }
-            return ToolOutput("slowest key \(Int(slowest * 1000)) ms, box=\((window.firstResponder as? NSTextView)?.string ?? "-"), page=\(app.browser.tab?.url?.absoluteString ?? "start"), marked=\(BarPick.marked)")
+            return ToolOutput("slowest key \(Int(slowest * 1000)) ms, box=\((window.firstResponder as? NSTextView)?.string ?? "-"), caret=\((window.firstResponder as? NSTextView).map { "\($0.selectedRange().location)+\($0.selectedRange().length)" } ?? "-"), page=\(app.browser.tab?.url?.absoluteString ?? "start"), marked=\(BarPick.marked)")
         case "history_speed":
             guard let store = app.history else { return .error("No history") }
             let clock = ContinuousClock()
@@ -626,9 +626,36 @@ enum DebugTools {
             return ToolOutput("page has: \(got)")
         case "external":
             // What Kea does with a link to another app; asks are noted, never shown, in test runs. "" tells what
-            // was asked since the last time; "clear" forgets it; "no" is a Cancel to the last question.
+            // was asked since the last time; "clear" forgets it; "no" is a Cancel to the last question. "show" really
+            // shows the questions from now on (nothing is opened), "esc" presses that key in the one on screen.
             guard let tab = app.browser.tab else { return ToolOutput("No tab") }
             if value == "no" { tab.refusedApps.formUnion(ExternalLinks.askedKeys) }
+            if value == "show" || value == "hide" { ExternalLinks.testsShow = value == "show" }
+            if value == "key", let window = tab.webView.window {
+                // Return, pressed in the page.
+                window.makeFirstResponder(tab.webView)
+                for type in [NSEvent.EventType.keyDown, .keyUp] {
+                    if let event = NSEvent.keyEvent(with: type, location: .zero, modifierFlags: [], timestamp: ProcessInfo.processInfo.systemUptime,
+                                                    windowNumber: window.windowNumber, context: nil, characters: "\r", charactersIgnoringModifiers: "\r",
+                                                    isARepeat: false, keyCode: 36) {
+                        if type == .keyDown { tab.webView.keyDown(with: event) } else { tab.webView.keyUp(with: event) }
+                    }
+                }
+                try? await Task.sleep(for: .milliseconds(700))
+            }
+            var sheet = ""
+            if let window = tab.webView.window?.attachedSheet {
+                // The Mac keeps the button Return presses on the window. It works only while the window is the active one.
+                sheet = " sheet return=\(window.defaultButtonCell?.title ?? "-") first=\((window.initialFirstResponder as? NSButton)?.title ?? "-") why=\(ExternalLinks.why)"
+                if value == "esc",
+                   let event = NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [], timestamp: ProcessInfo.processInfo.systemUptime,
+                                                windowNumber: window.windowNumber, context: nil, characters: "\u{1b}", charactersIgnoringModifiers: "\u{1b}",
+                                                isARepeat: false, keyCode: 53) {
+                    _ = window.performKeyEquivalent(with: event)
+                    try? await Task.sleep(for: .milliseconds(600))
+                    sheet += " still=\(tab.webView.window?.attachedSheet != nil)"
+                }
+            }
             // "url|frame-host" acts as if the link was in an embedded frame from that host.
             let parts = value.split(separator: "|", maxSplits: 1).map(String.init)
             if value.contains(":") {
@@ -637,13 +664,13 @@ enum DebugTools {
                 if parts.count == 2 {
                     ExternalLinks.open(link, from: tab, origin: .init(scheme: "https", host: parts[1], port: 443), mainFrame: false)
                 } else {
-                    ExternalLinks.open(link, from: tab)
+                    ExternalLinks.open(link, from: tab, byItself: true)
                 }
             }
             let asked = ExternalLinks.asked
             ExternalLinks.asked = []
             ExternalLinks.askedKeys = []
-            return ToolOutput("tabs=\(app.browser.desk.tabs.count) asked=\(asked.count) \(asked)")
+            return ToolOutput("tabs=\(app.browser.desk.tabs.count) asked=\(asked.count) \(asked)\(sheet)")
         case "page_scheme":
             // Light or dark: what the page is told, what it shows, and what the window around it is. "dark", "light"
             // and "mac" act as if the Mac (this copy only) was set so.

@@ -142,12 +142,31 @@ final class WebTab: NSObject, Identifiable {
     var stoppedPopups: [URL?] = []
     /// What was last pressed in the page, as Kea's script saw it. The pop-up guard reads it.
     @ObservationIgnored var lastPress: PopupGuard.Press?
-    /// The web address the tab was sent to last, whether or not its page showed.
-    @ObservationIgnored private(set) var lastAddress: URL?
-    /// The host of the frame that press landed in.
-    @ObservationIgnored var lastPressFrame: String?
-    /// This page already asked by itself to open another app. The next time it needs a press from you.
-    @ObservationIgnored var askedForApp = false
+    /// The same press, for links to other apps: it counts for one of them.
+    @ObservationIgnored var appPress: AppPress?
+    /// This page already asked to open another app. The next time it needs a press from you.
+    @ObservationIgnored private(set) var askedForApp = false
+    /// You pressed something in the page, or opened a page here yourself, since it asked. Without that a page that
+    /// loads itself again, or sends you on to another one, would get to ask again and again.
+    @ObservationIgnored private var actedSinceAsked = false
+    func askedForAnApp() {
+        askedForApp = true
+        actedSinceAsked = false
+    }
+    /// The page on its way: which load it is, and the addresses it went through so far.
+    @ObservationIgnored private var way: (load: AnyObject, stops: [URL])?
+    private func noteStop(_ action: WKNavigationAction, at url: URL) {
+        guard let load = Hidden.object(action, "_mainFrameNavigation") else { way = nil; return }
+        let before = Hidden.isOn(action, "_isRedirect") ? stops(of: action) : []
+        // Sent on by a load Kea did not see begin: nothing is known about where it was.
+        way = Hidden.isOn(action, "_isRedirect") && before.isEmpty ? nil : (load, before + [url])
+    }
+    /// The addresses this very load went through. Empty when they are not known. WebKit's own `_originalURL` is no
+    /// help here: it is the first one since the load last changed sites, not the last one.
+    func stops(of action: WKNavigationAction) -> [URL] {
+        guard let way, let load = Hidden.object(action, "_mainFrameNavigation"), load === way.load else { return [] }
+        return way.stops
+    }
     /// Apps you said no to in this tab: a page that loads again does not ask again by itself.
     @ObservationIgnored var refusedApps: Set<String> = []
     /// A link to another app this page opened while its tab was out of sight.
@@ -179,6 +198,8 @@ final class WebTab: NSObject, Identifiable {
     private(set) var nest: String?
     /// Something in the page has focus (a box, or a button tabbed to): ⌘Z and ⇧Tab are the page's then.
     @ObservationIgnored var pageFocused = false
+    /// That something is a box you type in.
+    @ObservationIgnored var pageTyping = false
     /// The page has a video Kea may be able to save.
     var hasVideo = false
     /// The video this page plays is one a TV can take (see Casting).
@@ -393,6 +414,7 @@ final class WebTab: NSObject, Identifiable {
 
     func load(_ url: URL, plainFallback: URL? = nil) {
         cameBack = false
+        actedSinceAsked = true
         if resting { resting = false; endingHungPage = false }
         if let page = Self.pluginPage(in: url) { showPluginPage(page); return }
         if let id = Self.nest(in: url) { showNest(id); return }
@@ -616,10 +638,15 @@ final class WebTab: NSObject, Identifiable {
     }
 
     func goBack() {
+        actedSinceAsked = true
         if fileShown != nil, pageUnderFile { hideFile() } else { webView.goBack() }
     }
-    func goForward() { webView.goForward() }
+    func goForward() {
+        actedSinceAsked = true
+        webView.goForward()
+    }
     func reload() {
+        actedSinceAsked = true
         if hangs { reloadHungPage(); return }
         stopped = false
         if let fileShown { showFile(fileShown) }
@@ -682,6 +709,7 @@ final class WebTab: NSObject, Identifiable {
         }
         if body["type"] as? String == "focus" {
             pageFocused = body["on"] as? Bool ?? false
+            pageTyping = body["typing"] as? Bool ?? false
             return
         }
         if body["type"] as? String == "press" {
@@ -689,7 +717,13 @@ final class WebTab: NSObject, Identifiable {
                                          seen: body["seen"] as? Bool ?? true, overPlayer: body["player"] as? Bool ?? false,
                                          control: body["control"] as? Bool ?? false, big: body["big"] as? Bool ?? false,
                                          fillsPage: body["fills"] as? Bool ?? false)
-            lastPressFrame = frame
+            let part = body["part"] as? String ?? "", link = body["link"] as? String ?? ""
+            if part == "start" {
+                appPress = AppPress(at: Date(), frame: frame ?? "", link: link, byKey: body["key"] as? Bool ?? false)
+                actedSinceAsked = true
+            } else if part == "more" {
+                appPress?.goesOn(at: Date(), frame: frame ?? "", link: link)
+            }
             return
         }
         if body["type"] as? String == "login" {
@@ -738,14 +772,19 @@ final class WebTab: NSObject, Identifiable {
             guard let self else { return }
             let found = await self.webView.run(
                 "var l=document.querySelector('link[rel~=\"icon\"],link[rel=\"shortcut icon\"],link[rel=\"apple-touch-icon\"]');return l?l.href:''").stringValue
-            let iconURL = found.flatMap { $0.isEmpty ? nil : URL(string: $0) } ?? URL(string: "\(pageURL.scheme ?? "https")://\(host)/favicon.ico")
-            guard let iconURL, iconURL.scheme == "https" || iconURL.scheme == "http" else { return }
-            var request = URLRequest(url: iconURL)
-            request.timeoutInterval = 8
-            guard let (data, _) = try? await Favicons.session.data(for: request), let image = NSImage(data: data), image.isValid else { return }
-            if self.url?.host == host { self.favicon = image }
+            // Some pages hold their icon themselves, as a small drawing in the address.
+            var data = found.flatMap { InlinePicture.data(from: $0) }
+            if data == nil {
+                let iconURL = found.flatMap { $0.isEmpty ? nil : URL(string: $0) } ?? URL(string: "\(pageURL.scheme ?? "https")://\(host)/favicon.ico")
+                guard let iconURL, iconURL.scheme == "https" || iconURL.scheme == "http" else { return }
+                var request = URLRequest(url: iconURL)
+                request.timeoutInterval = 8
+                data = try? await Favicons.session.data(for: request).0
+            }
+            guard let data, let icon = await IconReader.read(data) else { return }
+            if self.url?.host == host { self.favicon = icon.image }
             // Ghost Mode leaves no icons on disk.
-            if !self.desk.isGhost { Favicons.store(data, for: host) }
+            if !self.desk.isGhost { Favicons.store(icon, for: host) }
         }
     }
 }
@@ -771,13 +810,13 @@ enum Favicons {
     @MainActor private static var folder: URL { AppModel.shared.supportDir.appendingPathComponent("Favicons", isDirectory: true) }
     @MainActor private static func file(_ host: String) -> URL { folder.appendingPathComponent(host.lowercased() + ".img") }
 
-    @MainActor static func store(_ data: Data, for host: String) {
+    @MainActor static func store(_ icon: IconReader.Icon, for host: String) {
         try? FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
         let target = file(host)
-        // A bigger icon already saved (from a pinned site) is kept.
-        if let old = try? Data(contentsOf: target), old.count >= data.count { return }
-        try? data.write(to: target, options: .atomic)
-        memory[host.lowercased()] = NSImage(data: data)
+        // A bigger icon already saved (from a pinned site) is kept. A drawing saved by an older Kea is not.
+        if let old = try? Data(contentsOf: target), old.count >= icon.data.count, !IconReader.isDrawing(old) { return }
+        try? icon.data.write(to: target, options: .atomic)
+        memory[host.lowercased()] = icon.image
     }
 
     /// The best icon for a site: from memory, from disk, else its touch icon (large) or favicon. With `keeps` off it
@@ -785,20 +824,24 @@ enum Favicons {
     @MainActor static func icon(for url: URL, keeps: Bool = true) async -> NSImage? {
         guard let host = url.host?.lowercased(), NestWeb.isPlainHost(host) else { return nil }
         if let image = memory[host] { return image }
-        if let data = try? Data(contentsOf: file(host)), let image = NSImage(data: data), image.isValid {
-            memory[host] = image
-            return image
+        if let data = try? Data(contentsOf: file(host)) {
+            if let icon = await IconReader.read(data) {
+                if keeps, icon.data != data { store(icon, for: host) }
+                memory[host] = icon.image
+                return icon.image
+            }
+            try? FileManager.default.removeItem(at: file(host))
         }
         for path in ["/apple-touch-icon.png", "/favicon.ico"] {
             guard let iconURL = NestWeb.file(path, onSiteOf: url) else { continue }
             var request = URLRequest(url: iconURL)
             request.timeoutInterval = 8
             if let (data, response) = try? await (NestWeb.isNear(iconURL) ? session : outside).data(for: request), (response as? HTTPURLResponse)?.statusCode == 200,
-               let image = NSImage(data: data), image.isValid {
-                guard keeps else { return image }
-                store(data, for: host)
-                memory[host] = image
-                return image
+               let icon = await IconReader.read(data) {
+                guard keeps else { return icon.image }
+                store(icon, for: host)
+                memory[host] = icon.image
+                return icon.image
             }
         }
         return nil
@@ -821,6 +864,16 @@ enum Navigation {
         if looksLikeSite { return URL(string: "https://" + t) }
         let query = t.addingPercentEncoding(withAllowedCharacters: .urlQueryValueAllowed) ?? t
         return URL(string: search.replacingOccurrences(of: "%s", with: query))
+    }
+
+    /// An address as people read and type it: no "https://", no lone "/" at the end. Typed like this it must open the
+    /// very same page; when it would not, the whole address stays.
+    static func short(_ address: String, search: String) -> String {
+        guard address.hasPrefix("https://") else { return address }
+        var short = String(address.dropFirst(8))
+        if short.hasSuffix("/"), short.firstIndex(of: "/") == short.index(before: short.endIndex) { short.removeLast() }
+        guard let opened = url(from: short, search: search)?.absoluteString else { return address }
+        return opened == address || opened + "/" == address ? short : address
     }
 
     /// When a site name was typed with no http:// or https:// and Kea chose https://, the http://
@@ -1077,6 +1130,7 @@ extension WebTab: WKNavigationDelegate, WKUIDelegate, WKDownloadDelegate {
         Passkeys.shared.pageChanged(self)
         browser?.find.pageChanged(self, new: true)
         pageFocused = false
+        pageTyping = false
         hasVideo = false
         castable = false
         Casting.shared.left(self)
@@ -1085,9 +1139,12 @@ extension WebTab: WKNavigationDelegate, WKUIDelegate, WKDownloadDelegate {
         blockedSeen.removeAll()
         stoppedPopups = []
         lastPress = nil
+        appPress = nil
+        way = nil
         waitingAppLink = nil
-        // A tab that comes back after a restart does not open its app again by itself.
-        askedForApp = cameBack
+        // A tab that comes back after a restart does not open its app again by itself, and a page that asked does not
+        // get to ask again by loading again.
+        if cameBack { askedForAnApp() } else if actedSinceAsked { askedForApp = false }
         cameBack = false
         botCheck = .none
         loadError = nil
@@ -1218,7 +1275,7 @@ extension WebTab: WKNavigationDelegate, WKUIDelegate, WKDownloadDelegate {
             // Block rules follow the site being opened: off where the user switched them off.
             if action.targetFrame?.isMainFrame == true {
                 AppModel.shared.adBlocker.apply(to: self, host: url.host)
-                lastAddress = url
+                noteStop(action, at: url)
             }
             // ⌘-click opens a link in a new tab behind this one.
             if action.navigationType == .linkActivated, action.modifierFlags.contains(.command), action.targetFrame?.isMainFrame == true {
@@ -1330,6 +1387,9 @@ extension WebTab: WKNavigationDelegate, WKUIDelegate, WKDownloadDelegate {
         }
         let tab = WebTab(desk: desk, configuration: configuration)
         tab.isStartPage = false
+        // A page that asked to open an app does not get to ask again through a new tab.
+        tab.askedForApp = askedForApp && !actedSinceAsked
+        tab.refusedApps = refusedApps
         // An agent's click opened it: the agent goes along. When it works out of sight, so does the new tab.
         let agents = AppModel.shared.agents, byAgent = agents.isActing(in: self)
         browser.add(tab, select: !byAgent || agents.shows(in: browser))
